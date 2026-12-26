@@ -1,4 +1,4 @@
-"""推荐按真实离线表验证。只有控制小样本对比时替换单个英雄的统计。"""
+"""用离线表验证推荐，并用可手算的统计验证排序、分界值和聚合。"""
 
 from dataclasses import replace
 
@@ -54,6 +54,105 @@ def test_small_sample_perfect_record_loses_to_reliable_gain(repo, monkeypatch):
     assert low.smoothed_win_rate == smoothed_win_rate(2, 2, repo.get_hero(1).win_rate)
 
 
+@pytest.fixture
+def controlled_engine(repo, monkeypatch):
+    band = repo.bundle.bands["all"]
+    monkeypatch.setitem(band.heroes, 1, replace(band.heroes[1], win_rate=0.5))
+    # 两张黄金卡分别有 +3 和 +2.5 个百分点的平滑涨幅。
+    samples = [
+        (1002, 2700, 1440), (1005, 100, 60), (1001, 100, 60), (1004, 49, 49),
+        (1013, 700, 335), (1020, 700, 334), (1029, 700, 325),
+        (1036, 700, 324), (1038, 700, 300), (1041, 0, 0),
+        (1007, 50, 32), (1022, 50, 31),
+    ]
+    rows = [HeroAugmentStat(games, wins, wins / games if games else 0, games < 50, 1, aid)
+            for aid, games, wins in samples]
+    monkeypatch.setitem(band.hero_augments, 1, rows)
+    return Recommender(repo)
+
+
+def test_strategy_changes_ranking_without_changing_displayed_stats(controlled_engine):
+    recommend = controlled_engine.recommend_augments
+    steady, upside = recommend(1, [1002, 1005])
+    assert steady.augment_id == 1002 and steady.strategy == "balanced"
+    assert steady.action_label == "首选" and steady.tier_cn == "强"
+    assert upside.action_label == "可选" and upside.tier_cn == "稳"
+    chased = recommend(1, [1002, 1005], strategy="highroll")
+    assert [row.augment_id for row in chased] == [1005, 1002]
+    assert all(row.strategy == "highroll" and row.score > row.smoothed_win_rate for row in chased)
+    assert chased[0].smoothed_win_rate == upside.smoothed_win_rate
+    assert chased[0].action_label == "首选" and chased[1].action_label == "可选"
+    prism, gold, low = recommend(1, [1005, 1004, 1001], strategy="highroll")
+    assert prism.augment_id == 1001 and prism.score > gold.score
+    assert prism.delta_win_rate == gold.delta_win_rate
+    assert low.games == 49 and low.score <= 0.5 and not low.is_best
+    exact, below = recommend(1, [1007, 1022], strategy="highroll")
+    assert exact.delta_win_rate == pytest.approx(0.02)
+    assert exact.score == pytest.approx(exact.smoothed_win_rate + 7 / 150 + 0.01)
+    assert below.score == pytest.approx(below.smoothed_win_rate + 6 / 150)
+    with pytest.raises(ValueError, match="策略"):
+        recommend(1, [1001], strategy="unknown")
+
+
+def test_action_thresholds_and_all_weak(controlled_engine):
+    recommend = controlled_engine.recommend_augments
+    best, ok, bad = recommend(1, [1013, 1020, 1029])
+    assert [row.action_label for row in (best, ok, bad)] == ["首选", "可选", "建议重随"]
+    assert best.delta_win_rate == pytest.approx(-0.015)
+    assert bad.delta_win_rate == pytest.approx(-0.025)
+    assert recommend(1, [1020])[0].action_label == "可选"
+    weak = recommend(1, [1038, 1029, 1036])
+    assert all(row.action_label == "建议重随" for row in weak)
+    assert "三张整体偏弱，有刷新机会建议重随" in weak[0].reasons
+    assert weak[-1].tier == "D" and weak[-1].tier_cn == "避"
+    empty = recommend(1, [1041, 99999])
+    assert all(row.action_label == "暂无样本" and not row.tier_cn and not row.is_best for row in empty)
+
+
+def test_global_augment_aggregation_and_top_ten(repo, monkeypatch):
+    # 两个不同基准的英雄同为 +5 个百分点，第三名起依次为 +3.9 到 +3 个百分点。
+    data = [(0.4, 700, 330), (0.6, 300, 210)]
+    data.extend((0.5, 700, wins) for wins in range(389, 379, -1))
+    data.extend([(0.5, 49, 49), (0.5, 0, 0)])
+    heroes, stats = {}, {}
+    for hid, (base, games, wins) in enumerate(data, 1):
+        heroes[hid] = replace(repo.get_hero(1), hero_id=hid, win_rate=base)
+        stats[hid] = [HeroAugmentStat(games, wins, wins / games if games else 0, games < 50, hid, 1002)]
+    band = replace(repo.bundle.bands["all"], heroes=heroes, hero_augments=stats)
+    monkeypatch.setitem(repo.bundle.bands, "all", band)
+    engine = Recommender(repo)
+    board = engine.list_global_augments()
+    first = board[0]
+    assert len(board) == len(repo.get_all_augments())
+    assert first.augment_id == 1002 and first.name == "尖端发明家" and first.rarity == "gold"
+    assert first.total_games == 8049
+    assert first.weighted_win_rate == pytest.approx((330 + 210 + 3845 + 49) / 8049)
+    assert first.avg_delta_win_rate == pytest.approx((0.1 + 0.345 + 24.5 / 349) / 13)
+    assert first.tier == "S"
+    assert [entry[0] for entry in first.top_heroes] == list(range(1, 11))
+    assert first.top_heroes[0] == pytest.approx((1, 0.45, 0.05, 700))
+    assert first.top_heroes[1] == pytest.approx((2, 0.65, 0.05, 300))
+    assert all(not row.total_games and not row.tier and not row.top_heroes for row in board[1:])
+    assert engine.list_global_augments(rarity="silver", query="1002") == []
+    assert engine.list_global_augments(rarity="gold", query=" 发明 ") == [first]
+
+
+def test_global_cache_per_band_refreshes_on_new_snapshot(repo, monkeypatch):
+    engine = Recommender(repo)
+    board = engine.list_global_augments()
+    first = board[0]
+    board.clear()
+    high = engine.list_global_augments("high")
+    assert repo.band == "all" and engine.list_global_augments()[0] is first
+    monkeypatch.setattr(repo, "band", "high")
+    assert engine.list_global_augments()[0] is high[0]
+    assert high[0] is not first
+    monkeypatch.setattr(repo, "snapshot", replace(repo.snapshot, bundle=replace(repo.bundle)))
+    assert engine.list_global_augments("all")[0] is not first
+    with pytest.raises(ValueError, match="分段"):
+        engine.list_global_augments("unknown")
+
+
 def test_augments_band_links_picks_and_no_data(repo):
     engine = Recommender(repo)
     choices = engine.recommend_augments(1, [3081, 1048, 3055], band="high")
@@ -87,6 +186,9 @@ def test_selection_assesses_replacement_instead_of_adding_sixth_hero(repo):
     assert "AP" in "".join(result.weaknesses)
     assert [entry.target_hero_id for entry in result.bench] == [36, 103, 22, 266]
     best = result.swaps[0]
+    assert best.action_label == "必换" and result.bench[-1].action_label == "留着"
+    patch = engine.recommend_champ_select(replace(state, bench=(BenchChampionInfo(126),)))
+    assert patch.swaps[0].action_label == "可补"
     assert best.target_hero_id == 36 and best.current_hero_id == 1
     assert best.delta_win_rate == pytest.approx(repo.get_hero(36).win_rate - repo.get_hero(1).win_rate)
     assert best.score_delta > best.delta_win_rate and "前排" in "".join(best.reasons)
@@ -95,6 +197,7 @@ def test_selection_assesses_replacement_instead_of_adding_sixth_hero(repo):
     assert result.bench[-1].target_win_rate is None
     reverse = engine.recommend_champ_select(replace(state, hero_id=36, bench=(BenchChampionInfo(103),)))
     assert reverse.bench[0].delta_win_rate > 0 > reverse.bench[0].score_delta
+    assert reverse.bench[0].action_label == "留着"
     assert not reverse.swaps
     ad = engine.recommend_champ_select(ChampSelectState(22, (51, 222, 119, 104)))
     assert "AD" in "".join(ad.weaknesses) and ad.composition["Marksman"] == 5

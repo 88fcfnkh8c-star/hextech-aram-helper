@@ -37,6 +37,21 @@ def _restore_cli_output() -> None:
             setattr(sys, name, stream)
 
 
+def _check_ocr_dependencies() -> None:
+    """用内存中的小图走一次标题预处理，不访问玩家屏幕。"""
+    import cv2
+    import mss
+    from PIL import Image
+    from hextech_aram.ocr.preprocess import compute_frame_signature
+
+    if os.name == "nt":
+        import mss.windows.gdi  # 与实机截图相同的延迟加载后端
+    with Image.new("L", (160, 48), 128) as sample:
+        if not compute_frame_signature(sample):
+            raise RuntimeError("标题预处理失败")
+    print(f"mss {mss.__version__}  cv2 {cv2.__version__}  标题预处理通过")
+
+
 def main() -> int:
     if any(arg in {"--sync-only", "--sync", "--check", "--import", "--export", "--help", "-h"}
            for arg in sys.argv[1:]):
@@ -50,7 +65,7 @@ def main() -> int:
     actions.add_argument("--offline", action="store_true", help="仅使用内置离线样本")
     parser.add_argument("--demo", action="store_true", default=None, help="从选人演练开始")
     parser.add_argument("--overlay", action="store_true", help="启动时显示置顶浮窗")
-    parser.add_argument("--check", action="store_true", help="打印数据概况，不打开窗口")
+    parser.add_argument("--check", action="store_true", help="打印数据概况并检查截图与图像处理依赖，不打开窗口")
     args = parser.parse_args()
 
     settings = load_settings()
@@ -79,6 +94,12 @@ def main() -> int:
         source = "离线样本" if repo.using_fallback else "完整缓存"
         print(f"{source}  {repo.meta.patch} 常规  {len(repo.list_heroes())} 名英雄  "
               f"{len(repo.get_all_augments())} 个海克斯  {len(repo.bundle.items)} 件装备")
+        if args.check:
+            try:
+                _check_ocr_dependencies()
+            except Exception as exc:
+                print(f"截图或图像处理依赖检查失败。{exc}", file=sys.stderr)
+                return 1
         if args.sync or args.package:
             return int(repo.using_fallback)
         return 0

@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile
 from typing import Literal, Self, get_args
 from urllib.parse import urlsplit
 
-APP_VERSION = "0.3.1"
+APP_VERSION = "1.0.0"
 DEFAULT_UPDATE_SOURCE = "88fcfnkh8c-star/hextech-aram-helper"
 DEFAULT_UPDATE_REPO_URL = f"https://github.com/{DEFAULT_UPDATE_SOURCE}"
 UPDATE_CHECK_MINUTES_RANGE = (5, 1440)
@@ -68,6 +68,17 @@ USER_AGENT = (
 
 DataMirror = Literal["auto", "github", "jsdelivr", "fastly", "custom"]
 Band = Literal["all", "casual", "mid", "high"]
+Strategy = Literal["balanced", "highroll"]
+HudLabelPosition = Literal["above", "inside_top", "below"]
+HudBackgroundMode = Literal["transparent", "translucent", "solid"]
+CornerPosition = Literal["top_right", "top_left"]
+HUD_CHOICES = {
+    "strategy": get_args(Strategy),
+    "hud_label_position": get_args(HudLabelPosition),
+    "hud_background_mode": get_args(HudBackgroundMode),
+    "corner_position": get_args(CornerPosition),
+}
+HUD_SWITCHES = ("hud_overlay_enabled", "hud_auto_scan", "corner_trigger_enabled", "dock_to_client")
 BANDS: tuple[Band, ...] = ("all", "casual", "mid", "high")
 VISIBILITY_SETTINGS = (
     "hide_main_on_game_start", "show_overlay_on_game_start",
@@ -79,6 +90,12 @@ DEFAULT_OCR_REGIONS: tuple[OcrRegion, ...] = (
     (0.19, 0.25, 0.19, 0.50),
     (0.405, 0.25, 0.19, 0.50),
     (0.62, 0.25, 0.19, 0.50),
+)
+# 游戏客户区内的标题带。旧版手动识别仍使用独立的整卡校准区域。
+DEFAULT_CARD_TITLE_REGIONS: tuple[OcrRegion, ...] = (
+    (0.19, 0.40, 0.19, 0.085),
+    (0.405, 0.40, 0.19, 0.085),
+    (0.62, 0.40, 0.19, 0.085),
 )
 
 
@@ -104,6 +121,12 @@ def parse_hotkey(text: str) -> tuple[int, int]:
     if key not in _KEYS:
         raise ValueError(f"快捷键「{text}」无效，请使用 F8、Alt+Q 或 Ctrl+Shift+X 等组合")
     return flags, _KEYS[key]
+
+
+def peek_key_code(name: str) -> int | None:
+    """按住查看仅支持单个功能键，空串表示禁用。"""
+    key = name.strip().lower() if isinstance(name, str) else ""
+    return _KEYS[key] if re.fullmatch(r"f(?:[1-9]|10|11)", key) else None
 
 
 def _is_ratio(value: object) -> bool:
@@ -145,9 +168,9 @@ def normalize_update_source(value: object) -> str:
     return source
 
 
-def _parse_regions(regions: object) -> list[OcrRegion]:
+def _parse_regions(regions: object, default=DEFAULT_OCR_REGIONS) -> list[OcrRegion]:
     if not isinstance(regions, list) or len(regions) != 3:
-        return list(DEFAULT_OCR_REGIONS)
+        return list(default)
     parsed: list[OcrRegion] = []
     for region in regions:
         if (
@@ -155,10 +178,10 @@ def _parse_regions(regions: object) -> list[OcrRegion]:
             or len(region) != 4
             or not all(map(_is_ratio, region))
         ):
-            return list(DEFAULT_OCR_REGIONS)
+            return list(default)
         x, y, width, height = region
         if width <= 0 or height <= 0 or x + width > 1 or y + height > 1:
-            return list(DEFAULT_OCR_REGIONS)
+            return list(default)
         parsed.append((x, y, width, height))
     return parsed
 
@@ -186,6 +209,23 @@ class AppSettings:
     show_overlay_on_game_start: bool = False
     restore_main_on_game_end: bool = True
     close_to_tray: bool = True
+    strategy: Strategy = "balanced"
+    hud_overlay_enabled: bool = True
+    hud_auto_scan: bool = True
+    hud_label_position: HudLabelPosition = "above"
+    hud_background_mode: HudBackgroundMode = "translucent"
+    peek_hotkey: str = "F1"
+    corner_trigger_enabled: bool = True
+    corner_position: CornerPosition = "top_right"
+    dock_to_client: bool = True
+    card_title_regions: list[OcrRegion] = field(default_factory=lambda: list(DEFAULT_CARD_TITLE_REGIONS))
+
+    def resolve_peek_hotkey(self) -> None:
+        # GetAsyncKeyState 也会感知组合键中的 F 键，发生冲突时保留原有全局快捷键。
+        vk = peek_key_code(self.peek_hotkey)
+        if vk is None or any(parse_hotkey(key)[1] == vk for key in (
+                self.ocr_hotkey, self.overlay_hotkey, self.hide_hotkey)):
+            self.peek_hotkey = ""
 
     @classmethod
     def load(cls, path: Path | str = SETTINGS_PATH) -> Self:
@@ -219,7 +259,15 @@ class AppSettings:
         used = {parse_hotkey(settings.ocr_hotkey), parse_hotkey(settings.overlay_hotkey)}
         if parse_hotkey(settings.hide_hotkey) in used:
             settings.hide_hotkey = next(k for k in ("F10", "F9", "F8") if parse_hotkey(k) not in used)
-        for key in ("auto_ocr", "demo_mode", "auto_sync_data", "auto_check_app_update", *VISIBILITY_SETTINGS):
+        peek = raw.get("peek_hotkey")
+        if isinstance(peek, str) and (not peek.strip() or peek_key_code(peek) is not None):
+            settings.peek_hotkey = peek.strip().upper()
+        settings.resolve_peek_hotkey()
+        for key, choices in HUD_CHOICES.items():
+            if raw.get(key) in choices:
+                setattr(settings, key, raw[key])
+        for key in ("auto_ocr", "demo_mode", "auto_sync_data", "auto_check_app_update",
+                    *HUD_SWITCHES, *VISIBILITY_SETTINGS):
             if isinstance(raw.get(key), bool):
                 setattr(settings, key, raw[key])
         hours = raw.get("auto_sync_interval_hours")
@@ -247,6 +295,7 @@ class AppSettings:
             except (ValueError, OSError, OverflowError):
                 pass
         settings.ocr_regions = _parse_regions(raw.get("ocr_regions"))
+        settings.card_title_regions = _parse_regions(raw.get("card_title_regions"), DEFAULT_CARD_TITLE_REGIONS)
         return settings
 
     def save(self, path: Path | str = SETTINGS_PATH) -> None:

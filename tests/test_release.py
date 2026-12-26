@@ -36,6 +36,10 @@ def test_release_uses_versioned_portable_layout_and_sample_allowlist(tmp_path, m
 
     def fake_build(cmd, **kwargs):
         assert "--onedir" in cmd and "--windowed" in cmd and "pytest" in cmd and kwargs["check"]
+        hidden = {cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--hidden-import"}
+        assert {"mss", "mss.windows.gdi", "cv2"} <= hidden
+        excluded = {cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--exclude-module"}
+        assert {"pytest", "torch", "matplotlib", "PySide6.QtWebEngineCore"} <= excluded
         data = {cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--add-data"}
         assert data == {
             f"{ROOT / 'data/fallback' / name}:data/fallback"
@@ -46,6 +50,8 @@ def test_release_uses_versioned_portable_layout_and_sample_allowlist(tmp_path, m
         assert f"StringStruct('ProductVersion', '{APP_VERSION}')" in version
         folder = Path(cmd[cmd.index("--distpath") + 1]) / release.NAME
         (folder / "_internal/assets").mkdir(parents=True)
+        (folder / "_internal/cv2").mkdir()
+        (folder / "_internal/cv2/opencv_videoio_ffmpeg510_64.dll").write_bytes(b"video")
         for asset in (release.ICON, release.EMBLEM):
             (folder / "_internal/assets" / asset.name).write_bytes(asset.read_bytes())
         (folder / release.EXE).write_bytes(b"EXE")
@@ -54,7 +60,8 @@ def test_release_uses_versioned_portable_layout_and_sample_allowlist(tmp_path, m
     monkeypatch.setattr(subprocess, "run", fake_build)
     app = release.freeze(tmp_path)
     guide = (app / "使用说明.txt").read_text(encoding="utf-8")
-    assert all(term in guide for term in (APP_VERSION, "F8", "F9", "F10", "托盘", "进游戏",
+    assert all(term in guide for term in (APP_VERSION, "竖版伴侣窗", "三卡直贴 HUD", "按住 F1", "角落热区",
+                                          "Top 4", "F8", "F9", "F10", "托盘", "进游戏",
                                           DEFAULT_UPDATE_SOURCE, "本地包更新", "30 分钟"))
     release.package(app, "", "测试说明")
     dist = tmp_path / "dist"
@@ -130,8 +137,9 @@ def test_release_cli_rejects_invalid_repo(release, monkeypatch, capsys):
     assert exc.value.code == 2 and "owner/repo" in capsys.readouterr().err
 
 
-def test_remove_only_verified_previous_archive(tmp_path, release):
-    archive = tmp_path / "HextechAramHelper-v0.3.0-win64.zip"
+@pytest.mark.parametrize("previous", ["0.3.0", "0.3.1"])
+def test_remove_only_verified_previous_archive(tmp_path, release, previous):
+    archive = tmp_path / f"HextechAramHelper-v{previous}-win64.zip"
     sha = archive.with_suffix(".zip.sha256")
     source = tmp_path / "hextech-aram-helper.zip"
     source.write_bytes(b"source")
@@ -187,7 +195,7 @@ def test_windowed_check_prints_utf8_to_pipe(tmp_path):
         python = python.with_name("pythonw.exe")
     result = subprocess.run([python, ROOT / "run.py", "--offline", "--check"], cwd=tmp_path,
                             capture_output=True, encoding="utf-8", timeout=30, check=True)
-    assert all(name in result.stdout for name in ("离线样本", "英雄", "海克斯", "装备"))
+    assert all(name in result.stdout for name in ("离线样本", "英雄", "海克斯", "装备", "mss ", "cv2 ", "标题预处理通过"))
     assert not result.stderr
 
 

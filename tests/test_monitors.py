@@ -1,8 +1,10 @@
 """本地只读接口、身份映射和从选人到写入战绩的完整流程。"""
 
+import ctypes
 import json
 import subprocess
 import warnings
+from ctypes import wintypes
 from dataclasses import replace
 from urllib.parse import urlparse
 
@@ -12,7 +14,7 @@ from urllib3.exceptions import InsecureRequestWarning
 
 from hextech_aram.data.repository import DataRepository
 from hextech_aram.models import BenchChampionInfo, ChampSelectState
-from hextech_aram.monitor import lcu_client
+from hextech_aram.monitor import lcu_client, window_tracker
 from hextech_aram.monitor.lcu_client import LcuClient
 from hextech_aram.monitor.live_client import LiveClientMonitor
 from hextech_aram.monitor.orchestrator import MatchOrchestrator
@@ -470,3 +472,96 @@ def test_no_store_still_reports_lifecycle(repo, clients):
     }})
     result = MatchOrchestrator(repo, None, lcu, live).poll_once()
     assert result.phase == "EndOfGame" and result.game_mode == "KIWI" and not result.record
+
+
+class FakeUser32:
+    windows = {
+        1: ("RiotWindowClass", "已隐藏"),
+        2: ("RCLIENT", "已最小化"),
+        3: ("RiotWindowClass", "正在创建"),
+        4: ("RCLIENT", "定位失败"),
+        5: ("RiotWindowClass", "League of Legends"),
+        6: ("RCLIENT", "英雄联盟"),
+        7: ("RCLIENT", "国际服 League of Legends (TM) Client v1"),
+        8: ("", "League of Legends"),
+    }
+    foreground = 7
+    enumerations = 0
+
+    def EnumWindows(self, callback, param):
+        self.enumerations += 1
+        return all(callback(hwnd, param) for hwnd in self.windows)
+
+    def GetForegroundWindow(self):
+        return self.foreground
+
+    def IsWindowVisible(self, hwnd):
+        return hwnd != 1
+
+    def IsIconic(self, hwnd):
+        return hwnd == 2
+
+    def GetClassNameW(self, hwnd, name, size):
+        name.value = self.windows[hwnd][0]
+        return len(name.value)
+
+    def GetWindowTextW(self, hwnd, title, size):
+        title.value = self.windows[hwnd][1]
+        return len(title.value)
+
+    def GetClientRect(self, hwnd, out):
+        rect = ctypes.cast(out, wintypes.LPRECT).contents
+        rect.right = 0 if hwnd == 3 else 1600
+        rect.bottom = 900
+        return True
+
+    def ClientToScreen(self, hwnd, out):
+        origin = ctypes.cast(out, wintypes.LPPOINT).contents
+        origin.x, origin.y = -1824, 76
+        return hwnd != 4
+
+    def GetCursorPos(self, out):
+        cursor = ctypes.cast(out, wintypes.LPPOINT).contents
+        cursor.x, cursor.y = -1918, 2
+        return True
+
+    def GetAsyncKeyState(self, code):
+        return {0x70: -32768, 0x71: 1, 0x7A: 0x8001}[code]
+
+
+def test_game_and_client_window_detection():
+    api = FakeUser32()
+    rect = window_tracker.WindowRect(-1824, 76, 1600, 900)
+    assert window_tracker.find_lol_game_window(api) == (7, rect, True)
+    assert not api.enumerations
+    assert window_tracker.find_lol_client_window(api) == (6, rect, False)
+    api.foreground = 8
+    assert window_tracker.find_lol_client_window(api) == (8, rect, True)
+    assert window_tracker.find_lol_game_window(api) == (5, rect, False)
+    api.foreground = None
+    api.windows = {7: api.windows[7]}
+    assert window_tracker.find_lol_client_window(api) is None
+    assert window_tracker.find_lol_game_window(api) == (7, rect, False)
+
+
+def test_peek_press_release_and_cursor():
+    api = FakeUser32()
+    for n in range(1, 12):
+        assert window_tracker.peek_key_code(f" f{n} ") == 0x6F + n
+    for value in ("", "F0", "F12", "Ctrl+F1", "A"):
+        assert window_tracker.peek_key_code(value) is None
+    assert window_tracker.is_virtual_key_pressed(0x70, api)
+    assert not window_tracker.is_virtual_key_pressed(0x71, api)
+    assert window_tracker.is_virtual_key_pressed(0x7A, api)
+    assert not window_tracker.is_virtual_key_pressed(0, api)
+    assert window_tracker.get_cursor_pos(api) == (-1918, 2)
+    api.GetCursorPos = lambda point: False
+    assert window_tracker.get_cursor_pos(api) is None
+
+
+def test_unavailable_desktop(monkeypatch):
+    monkeypatch.setattr(window_tracker, "_user32", lambda: None)
+    assert window_tracker.find_lol_game_window() is None
+    assert window_tracker.find_lol_client_window() is None
+    assert window_tracker.get_cursor_pos() is None
+    assert not window_tracker.is_virtual_key_pressed(0x70)

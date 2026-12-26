@@ -30,8 +30,14 @@ EXE = f"{NAME}.exe"
 ARCHIVE = f"{NAME}-v{APP_VERSION}-win64.zip"
 MANIFEST = "update-manifest.json"
 DEFAULT_NOTES = (
-    f"海克斯大乱斗助手 v{APP_VERSION} 支持后台定时检查新版，局内延后提醒，"
-    "局外可从托盘打开助手一键更新。新增备用更新源、下载加速和本地包更新。"
+    f"海克斯大乱斗助手 v{APP_VERSION} 采用极简竖版伴侣窗和三卡直贴 HUD。"
+    "按住 F1 或移入角落热区查看出装。局内没有候选卡时展示本英雄优选海克斯 Top 4。"
+    "优化贴片排版，修复数据同步后图标停留在占位字的问题。"
+)
+EXCLUDED_MODULES = (
+    "pytest", "_pytest", "tkinter", "IPython", "jupyter", "matplotlib", "pandas",
+    "scipy", "torch", "tensorflow", "PySide6.QtTest", "PySide6.QtWebEngineCore",
+    "PySide6.QtWebEngineWidgets", "PySide6.QtWebEngineQuick",
 )
 ASSETS = ROOT / "assets"
 ICON = ASSETS / "hextech_icon.ico"
@@ -42,16 +48,24 @@ GUIDE = f"""海克斯大乱斗助手 v{APP_VERSION}  ·  Windows x64 绿色便�
 请将整个压缩包解压到有写入权限的目录，保留 _internal 文件夹，双击 {EXE}。
 无需安装 Python。请勿直接在压缩包里运行或仅复制 exe。
 
-首次使用
-• 默认使用内置离线样本，正常启动后自动同步统计。若网络较慢，可在「设置与数据」
-  中更换数据源或导入朋友导出的统计包。演练模式无需启动游戏。
-• 建议使用无边框窗口。实机进游戏时默认隐藏主窗口和浮窗，回到选人或结算时
-  恢复主窗口。演练不触发自动隐藏。可在「设置与数据」中调整这几项行为。
-• F8 截屏识别，主窗口已隐藏时只弹出迷你浮窗。F9 切换浮窗。F10 隐藏全部，
-  再按恢复，局内优先只显示浮窗。识别需 Windows PowerShell 和系统简体中文
-  OCR 功能。请在实际选择前核对结果。
+极简竖版伴侣窗
+• 默认 384 × 630，可切换「对局 / 榜单 / 战绩」。在「设置 → 演练与声明」可
+  不开游戏体验选人、三选一和局内场景。实机前请关闭演练模式。
+• 首次使用内置样本，正常启动后自动同步统计。可在「设置 → 数据与更新」切换
+  数据源或导入统计包。图标按需下载，同步后自动刷新。
+• 局内没有三选一候选时，可查看本英雄优选海克斯 Top 4、稀有度色点和平滑胜率。
+  点「敌我 10 人实时战况」展开双方装备与战绩。
+
+三卡直贴 HUD 与出装
+• 建议使用无边框窗口。实机进游戏时默认收起主窗口和浮窗。游戏在前台时自动
+  识别三张卡的标题，贴片显示首选、可选或重随、梯队和胜率。贴片可点击穿透，
+  请核对名称后自行选择。可在「设置 → 游戏 HUD」预览或调整贴片。
+• 按住 F1 查看核心装备、下一件和针对出装，松开收起。也可将鼠标移入游戏
+  右上角 48 × 48 的角落热区，移出 1.8 秒后收起。可在设置中切换到左上角。
+• F8 手动截屏识别，F9 切换浮窗，F10 隐藏全部或恢复。识别需 Windows
+  PowerShell 和系统简体中文 OCR 功能。区域不准时在「设置 → 热键与识别」校准。
 • 点击关闭按钮默认隐藏到系统托盘。双击托盘图标切换主窗口，右键可识别、
-  切换浮窗或选择「退出程序」。三组热键均可在设置中更改。
+  预览 HUD 或选择「退出程序」。
 • 个人战绩在 data/personal.db，设置在 settings.json。迁移前请先退出助手并备份
   整个目录。分享时请发送原版 ZIP，避免泄露战绩和个人配置。
 
@@ -59,7 +73,7 @@ GUIDE = f"""海克斯大乱斗助手 v{APP_VERSION}  ·  Windows x64 绿色便�
 • 已预设 {DEFAULT_UPDATE_SOURCE}。正常启动约 3 秒后检查新版，默认每 30 分钟复查。
   局内延至对局结束后提醒。点击托盘通知或双击托盘图标，打开主窗口后点击
   「立即更新」。更新后自动重启，保留设置、个人战绩和缓存。
-• 在「设置与数据」中可手动检查、调整间隔（5～1440 分钟）或停用自动检查。
+• 在「设置 → 数据与更新」可手动检查、调整间隔（5～1440 分钟）或停用自动检查。
   演练和离线模式会暂停自动检查。清空发布源可关闭联网检查，已存的空值会保留，
   需要重新启用时点击「恢复默认」。联网更新须通过 SHA-256 和压缩包完整性校验。
 • 联网更新不畅时，从可信发布者获取原版 ZIP 和同名 .zip.sha256 文件，放在
@@ -168,10 +182,13 @@ def freeze(work: Path) -> Path:
         "--name", NAME, "--icon", str(ICON), "--paths", str(ROOT / "src"),
         "--specpath", str(work), "--workpath", str(work / "build"),
         "--distpath", str(work / "out"), "--log-level", "WARN",
-        "--exclude-module", "pytest", "--exclude-module", "_pytest",
-        "--version-file", str(version_file), "--exclude-module", "tkinter",
+        "--version-file", str(version_file),
+        "--hidden-import", "mss", "--hidden-import", "mss.windows.gdi",
+        "--hidden-import", "cv2",
         "--add-data", f"{ICON}:assets", "--add-data", f"{EMBLEM}:assets",
     ]
+    for module in EXCLUDED_MODULES:
+        args.extend(["--exclude-module", module])
     # 与源码包共用离线样本白名单，避免夹带临时备份、配置或个人记录。
     for name in ALL_FILES:
         src = ROOT / "data" / "fallback" / name
@@ -179,6 +196,10 @@ def freeze(work: Path) -> Path:
     subprocess.run([*args, str(ROOT / "run.py")], cwd=ROOT, check=True,
                    env={**os.environ, "PYINSTALLER_CONFIG_DIR": str(work / "cache")})
     app = work / "out" / NAME
+    # cv2 的官方钩子会附带视频读写插件。助手只处理内存中的静态截图。
+    for plugin in (app / "_internal" / "cv2").glob("opencv_videoio_ffmpeg*_64.dll"):
+        if plugin.is_file() and not _contains_link(plugin):
+            plugin.unlink()
     (app / "使用说明.txt").write_text(GUIDE, encoding="utf-8")
     return app
 
@@ -189,7 +210,7 @@ def verify_exe(app: Path) -> None:
                                 encoding="utf-8", errors="replace")
         sources = ("离线样本",) if "--offline" in flags else ("离线样本", "完整缓存")
         if (result.returncode or not result.stdout.startswith(sources)
-                or not all(s in result.stdout for s in ("英雄", "海克斯", "装备"))):
+                or not all(s in result.stdout for s in ("英雄", "海克斯", "装备", "mss ", "cv2 ", "标题预处理通过"))):
             raise RuntimeError(f"运行 {' '.join(flags)} 失败（退出码 {result.returncode}）"
                                f"\n{result.stdout}\n{result.stderr}")
         print(" ".join(flags), result.stdout.strip())
@@ -270,15 +291,16 @@ def verify_distribution(dist: Path) -> None:
 
 def remove_previous_archive(dist: Path) -> None:
     """仅清理校验文件与内容匹配的旧版发布包，原有解压目录中可能含有用户数据。"""
-    archive = dist / f"{NAME}-v0.3.0-win64.zip"
-    checksum = archive.with_suffix(".zip.sha256")
-    if not all(not _contains_link(p) and p.is_file() for p in (archive, checksum)):
-        return
-    with archive.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    if checksum.read_text(encoding="utf-8", errors="replace").split() == [digest, archive.name]:
-        archive.unlink()
-        checksum.unlink()
+    for version in ("0.3.0", "0.3.1"):
+        archive = dist / f"{NAME}-v{version}-win64.zip"
+        checksum = archive.with_suffix(".zip.sha256")
+        if not all(not _contains_link(p) and p.is_file() for p in (archive, checksum)):
+            continue
+        with archive.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if checksum.read_text(encoding="utf-8", errors="replace").split() == [digest, archive.name]:
+            archive.unlink()
+            checksum.unlink()
 
 
 def main() -> None:

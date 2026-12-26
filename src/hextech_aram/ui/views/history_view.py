@@ -1,22 +1,22 @@
 """个人战绩、手动补录与按英雄、海克斯汇总。"""
 
-import re
 from datetime import datetime
 from html import escape
 from sqlite3 import Error as DatabaseError
 from uuid import uuid4
 
-from PySide6.QtCore import QDateTime, QSignalBlocker, Qt
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QDateTime, QRect, QSignalBlocker, Qt
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
     QComboBox, QDateTimeEdit, QDialog, QFileDialog, QFormLayout, QHBoxLayout, QHeaderView,
-    QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QSpinBox, QStyledItemDelegate, QTableWidget,
-    QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+    QListWidget, QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QSpinBox, QStackedWidget,
+    QStyle, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ...models import LivePlayerState, PersonalMatchRecord
 from ...storage.match_store import local_played_at
-from ..theme import AMBER, CYAN, GOLD, MUTED, PURPLE, RED, TEXT, button, card, label
+from ..theme import AMBER, CYAN, GOLD, MUTED, PURPLE, RARITY_COLORS, RED, TEXT, button, card, label, segments
+from .icon_delegate import CARD_LIST_STYLE, IconDelegate
 
 
 def _format_played_at(played_at: datetime) -> str:
@@ -98,6 +98,11 @@ class MatchDialog(QDialog):
         self.error.hide()
         layout.addWidget(self.error)
         actions = QHBoxLayout()
+        if record:
+            self.delete_button = button("删除对局", "danger")
+            self.delete_button.setAutoDefault(False)
+            self.delete_button.clicked.connect(self._delete)
+            actions.addWidget(self.delete_button)
         actions.addStretch()
         cancel = button("取消")
         cancel.clicked.connect(self.reject)
@@ -204,32 +209,130 @@ class MatchDialog(QDialog):
         self.controller.history_changed.emit()
         self.accept()
 
+    def _delete(self):
+        match = self.record
+        hero = _hero_name(self.controller.repo, match.player.hero_id)
+        box = QMessageBox(self)
+        box.setWindowTitle("删除对局")
+        box.setText(f"删除 {_format_played_at(match.played_at)} 的{hero}对局？")
+        box.setInformativeText("删除后无法恢复，个人统计将同步更新。")
+        confirm = box.addButton("确认删除", QMessageBox.ButtonRole.DestructiveRole)
+        box.setDefaultButton(box.addButton("取消", QMessageBox.ButtonRole.RejectRole))
+        box.exec()
+        if box.clickedButton() is confirm:
+            try:
+                self.controller.store.delete_match(match.match_id)
+            except DatabaseError as exc:
+                self._show_error(f"删除失败，{exc}")
+                return
+            self.controller.history_changed.emit()
+            self.accept()
 
-class _NotesDelegate(QStyledItemDelegate):
-    """仅在显示长英文备注时增加可换行位置，保留原文供编辑和导出。"""
 
-    def displayText(self, value, locale):
-        text = super().displayText(value, locale)
-        return re.sub(r"([!-~]{6})(?=[!-~])", "\\1\u200b", text)
+class _MatchDelegate(IconDelegate):
+    """只绘制屏幕内的战绩，完整对局信息保存在行的文本和提示中。"""
+
+    def paint(self, painter, option, index):
+        record = index.data(Qt.UserRole)
+        repo, player = self.controller.repo, record.player
+        name = _hero_name(repo, player.hero_id)
+        color = "#56DEAE" if record.won else RED
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.translate(option.rect.topLeft())
+        width = option.rect.width()
+        right = width - 10
+        active = option.state & (QStyle.State_MouseOver | QStyle.State_Selected)
+        painter.setBrush(QColor("#183149" if active else "#102039"))
+        painter.setPen(Qt.NoPen)
+        painter.drawRoundedRect(0, 2, width, 72, 10, 10)
+        painter.setBrush(QColor(color))
+        painter.drawRoundedRect(1, 10, 3, 56, 1, 1)
+        font = option.font
+        font.setBold(True)
+        font.setPixelSize(12)
+        painter.setFont(font)
+        self.draw_icon(painter, QRect(12, 10, 38, 38), "hero", player.hero_id, name, color)
+        painter.setPen(QColor(color))
+        painter.drawText(QRect(12, 49, 38, 20), Qt.AlignCenter, "胜利" if record.won else "失败")
+        minutes, seconds = divmod(record.duration_seconds, 60)
+        duration = f"{minutes:02d}:{seconds:02d}"
+        score = f"{player.kills} / {player.deaths} / {player.assists}"
+        right_align = Qt.AlignVCenter | Qt.AlignRight
+        left_align = Qt.AlignVCenter | Qt.AlignLeft
+        painter.setPen(QColor(MUTED))
+        painter.drawText(QRect(right - 48, 8, 48, 19), right_align, duration)
+        painter.setPen(QColor(TEXT))
+        font.setPixelSize(13)
+        painter.setFont(font)
+        score_width = painter.fontMetrics().horizontalAdvance(score) + 2
+        painter.drawText(QRect(right - 55 - score_width, 8, score_width, 19), right_align, score)
+        available = right - 55 - score_width - 64
+        painter.drawText(QRect(60, 8, available, 19), left_align,
+                         painter.fontMetrics().elidedText(name, Qt.ElideRight, available))
+
+        font.setPixelSize(11)
+        font.setBold(False)
+        painter.setFont(font)
+        x = 60
+        for i, aid in enumerate(player.augment_ids):
+            meta = repo.get_augment(aid)
+            tint = RARITY_COLORS[meta.rarity] if meta else MUTED
+            text = _augment_name(repo, aid)
+            chip = painter.fontMetrics().horizontalAdvance(text) + 12
+            remaining = len(player.augment_ids) - i
+            if x + chip + (32 if remaining > 1 else 0) > right:
+                painter.setPen(QColor(MUTED))
+                painter.drawText(QRect(x, 30, right - x, 18), left_align, f"+{remaining}")
+                break
+            fill = QColor(tint)
+            fill.setAlpha(30)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(fill)
+            rect = QRect(x, 30, chip, 18)
+            painter.drawRoundedRect(rect, 6, 6)
+            painter.setPen(QColor(tint))
+            painter.drawText(rect, Qt.AlignCenter, text)
+            x += chip + 5
+        painter.setPen(QColor(MUTED))
+        if not player.augment_ids:
+            painter.drawText(QRect(60, 30, right - 60, 18), left_align, "点击补录海克斯")
+        caption = _format_played_at(record.played_at)
+        if record.notes:
+            caption += "   ·   " + " ".join(record.notes.split())
+        painter.drawText(QRect(60, 51, right - 60, 17), left_align,
+                         painter.fontMetrics().elidedText(caption, Qt.ElideRight, right - 60))
+        painter.restore()
 
 
 class _Table(QTableWidget):
     def __init__(self, headers):
         super().__init__(0, len(headers))
         self.setHorizontalHeaderLabels(headers)
-        self.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
-        self.setVerticalScrollMode(QTableWidget.ScrollMode.ScrollPerPixel)
-        self.setAlternatingRowColors(True)
+        self.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.setSelectionBehavior(QTableWidget.SelectRows)
+        self.setSelectionMode(QTableWidget.SingleSelection)
+        self.setVerticalScrollMode(QTableWidget.ScrollPerPixel)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setShowGrid(False)
-        self.setMinimumHeight(182)
         self.verticalHeader().hide()
-        self.verticalHeader().setMinimumSectionSize(33)
-        self.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.verticalHeader().setMinimumSectionSize(36)
+        header = self.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.Fixed)
+        header.setSectionResizeMode(0, QHeaderView.Stretch)
+        if len(headers) == 1:
+            self.setStyleSheet(CARD_LIST_STYLE)
+            header.hide()
+            self.verticalHeader().setDefaultSectionSize(76)
+        else:
+            self.setStyleSheet("QTableWidget { background:transparent; border:none; font-size:12px; }"
+                               "QHeaderView::section { font-size:12px; background:#102139; }")
+            self.setAlternatingRowColors(True)
+            self.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+            for col, width in enumerate((48, 48, 66, 60)[:len(headers) - 1], 1):
+                self.setColumnWidth(col, width)
         self.empty = label("", 13, MUTED, wrap=True)
-        self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty.setAlignment(Qt.AlignCenter)
         QVBoxLayout(self.viewport()).addWidget(self.empty)
 
     def prepare(self, size, empty_text):
@@ -240,7 +343,7 @@ class _Table(QTableWidget):
     def put_row(self, row, values, colors):
         for column, text in enumerate(values):
             cell = QTableWidgetItem(text)
-            cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            cell.setTextAlignment(Qt.AlignCenter)
             if column in colors:
                 cell.setForeground(QColor(colors[column]))
             cell.setToolTip(f"<qt>{escape(text)}</qt>")
@@ -253,77 +356,68 @@ class HistoryView(QWidget):
         self.controller = controller
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(9)
-        header = QHBoxLayout()
-        header.setSpacing(6)
-        header.addWidget(label("个人战绩库", 19, TEXT, True))
-        header.addStretch()
-        self.demo_button = button("写入模拟战绩", "accent")
-        self.demo_button.clicked.connect(controller.save_demo_record)
-        header.addWidget(self.demo_button)
-        for name, action in (("导入 JSON", self._import_json), ("导出 JSON", self._export_json)):
-            btn = button(name)
-            btn.clicked.connect(action)
-            header.addWidget(btn)
-        self.add_button = button("手动补录", "primary")
-        self.add_button.clicked.connect(self._add)
-        header.addWidget(self.add_button)
-        layout.addLayout(header)
+        layout.setSpacing(8)
         stats = QHBoxLayout()
-        stats.setSpacing(8)
+        stats.setSpacing(6)
         self.kpis = {}
         for key, title, color in (
-            ("games", "总场次", GOLD), ("win_rate", "总胜率", CYAN),
-            ("recent_win_rate", "近 20 场胜率", PURPLE), ("avg_kda", "平均 KDA", TEXT),
+            ("games", "总场次", GOLD), ("win_rate", "总胜率", CYAN), ("recent_win_rate", "近 20 场胜率", PURPLE),
         ):
-            panel = card(highlight=key == "win_rate")
+            panel = card()
             column = QVBoxLayout(panel)
-            column.setContentsMargins(12, 8, 12, 8)
-            column.setSpacing(2)
-            column.addWidget(label(title, 12, MUTED))
-            self.kpis[key] = label("", 22, color, True)
-            column.addWidget(self.kpis[key])
+            column.setContentsMargins(4, 6, 4, 6)
+            column.setSpacing(1)
+            column.addWidget(label(title, 11, MUTED), 0, Qt.AlignCenter)
+            self.kpis[key] = label("", 18, color, True)
+            column.addWidget(self.kpis[key], 0, Qt.AlignCenter)
             stats.addWidget(panel, 1)
         layout.addLayout(stats)
-        self.tabs = QTabWidget()
+        bar = QHBoxLayout()
+        switch, self.tab_group = segments(("对局", "英雄", "海克斯"))
+        self.tabs = QStackedWidget()
+        self.tab_group.idClicked.connect(self.tabs.setCurrentIndex)
+        self.tabs.currentChanged.connect(lambda i: self.tab_group.button(i).setChecked(True))
+        bar.addWidget(switch, 1)
+        self.actions_button = button("操作")
+        self.actions_button.setFixedWidth(72)
+        self.menu = QMenu(self.actions_button)
+        self.add_action = self.menu.addAction("手动补录", self._add)
+        self.demo_action = self.menu.addAction("写入模拟战绩", controller.save_demo_record)
+        self.menu.addSeparator()
+        self.menu.addAction("导入 JSON", self._import_json)
+        self.menu.addAction("导出 JSON", self._export_json)
+        self.actions_button.setMenu(self.menu)
+        bar.addWidget(self.actions_button)
+        layout.addLayout(bar)
         layout.addWidget(self.tabs, 1)
         detail = QWidget()
         body = QVBoxLayout(detail)
-        body.setContentsMargins(0, 7, 0, 0)
-        body.setSpacing(7)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(6)
         filters = QHBoxLayout()
-        self.hero_filter = QComboBox()
-        self.hero_filter.setMinimumWidth(122)
-        self.result_filter = QComboBox()
+        self.hero_filter, self.result_filter = QComboBox(), QComboBox()
+        self.hero_filter.setMinimumWidth(120)
         for title, data in (("全部结果", None), ("胜利", True), ("失败", False)):
             self.result_filter.addItem(title, data)
         for combo in (self.hero_filter, self.result_filter):
             combo.currentIndexChanged.connect(self._refresh_matches)
             filters.addWidget(combo)
-        self.count = label("", 13, MUTED)
-        filters.addWidget(self.count)
+        self.count = label("", 12, MUTED)
         filters.addStretch()
-        self.edit_button = button("编辑对局")
-        self.edit_button.clicked.connect(self._edit)
-        self.delete_button = button("删除对局", "danger")
-        self.delete_button.clicked.connect(self._delete)
-        filters.addWidget(self.edit_button)
-        filters.addWidget(self.delete_button)
+        filters.addWidget(self.count)
         body.addLayout(filters)
-        self.table = _Table(("对局时间", "英雄", "结果", "击杀/死亡/助攻", "时长", "已选海克斯", "备注"))
-        self.table.setItemDelegateForColumn(6, _NotesDelegate(self.table))
-        header = self.table.horizontalHeader()
-        for col, width in enumerate((132, 96, 50, 106, 60)):
-            header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
-            self.table.setColumnWidth(col, width)
-        self.table.itemSelectionChanged.connect(self._selection_changed)
-        self.table.cellDoubleClicked.connect(self._edit)
+        self.table = _Table(("对局",))
+        self.table.setItemDelegate(_MatchDelegate(controller, self.table))
+        self.table.setMouseTracking(True)
+        self.table.setCursor(Qt.PointingHandCursor)
+        self.table.cellClicked.connect(self._edit)
+        self.table.cellActivated.connect(self._edit)
         body.addWidget(self.table)
-        self.tabs.addTab(detail, "历史对局明细")
-        self.hero_table = _Table(("英雄", "场次", "胜场", "胜率", "平均 KDA"))
+        self.tabs.addWidget(detail)
+        self.hero_table = _Table(("英雄", "场次", "胜场", "胜率", "KDA"))
         self.augment_table = _Table(("海克斯", "场次", "胜场", "胜率"))
-        self.tabs.addTab(self.hero_table, "个人英雄胜率")
-        self.tabs.addTab(self.augment_table, "个人海克斯胜率")
+        self.tabs.addWidget(self.hero_table)
+        self.tabs.addWidget(self.augment_table)
         self._mode_changed()
         if controller.store is None:
             self.setEnabled(False)
@@ -337,13 +431,14 @@ class HistoryView(QWidget):
         self.refresh()
 
     def _mode_changed(self):
-        self.demo_button.setVisible(self.controller.demo)
+        self.demo_action.setVisible(self.controller.demo)
 
     def refresh(self):
         store, repo = self.controller.store, self.controller.repo
         overview = store.get_overview_stats()
-        for key, fmt in (("games", ",d"), ("win_rate", ".2%"), ("recent_win_rate", ".2%"), ("avg_kda", ".2f")):
-            self.kpis[key].setText(format(overview[key], fmt))
+        for key, field in self.kpis.items():
+            field.setText(format(overview[key], ",d" if key == "games" else ".2%"))
+        self.kpis["games"].setToolTip(f"平均 KDA  {overview['avg_kda']:.2f}")
         heroes = store.get_hero_stats()
         with QSignalBlocker(self.hero_filter):
             selected = self.hero_filter.currentData()
@@ -372,51 +467,31 @@ class HistoryView(QWidget):
         self.table.clearSelection()
         filtered = self.hero_filter.currentIndex() > 0 or self.result_filter.currentIndex() > 0
         self.table.prepare(len(self.records), "没有符合筛选条件的对局" if filtered else
-                           "暂无战绩\n\n连接客户端后，已完成的对局会自动记录。也可以手动补录或导入 JSON。")
+                           "暂无战绩\n\n连接客户端后自动记录，也可手动补录或导入。")
         self.count.setText(f"共 {len(self.records)} 场")
         for i, match in enumerate(self.records):
             player = match.player
             minutes, seconds = divmod(match.duration_seconds, 60)
-            self.table.put_row(i, (
+            summary = "\n".join((
+                f"{_hero_name(repo, player.hero_id)} · {'胜利' if match.won else '失败'} · "
+                f"{player.kills} / {player.deaths} / {player.assists} · {minutes:02d}:{seconds:02d}",
                 _format_played_at(match.played_at),
-                _hero_name(repo, player.hero_id), "胜利" if match.won else "失败",
-                f"{player.kills} / {player.deaths} / {player.assists}", f"{minutes:02d}:{seconds:02d}",
-                "、".join(_augment_name(repo, aid) for aid in player.augment_ids) or "—", match.notes or "—",
-            ), {2: CYAN if match.won else RED, 5: GOLD, 6: MUTED})
+                "、".join(_augment_name(repo, aid) for aid in player.augment_ids) or "未记录海克斯",
+                match.notes,
+            )).strip()
+            item = QTableWidgetItem(summary)
+            item.setToolTip(f"<qt>{escape(summary).replace(chr(10), '<br>')}</qt>")
+            item.setData(Qt.UserRole, match)
+            self.table.setItem(i, 0, item)
         if self.records:
-            self.table.selectRow(0)
-        self._selection_changed()
-
-    def _selection_changed(self):
-        enabled = self.table.selectionModel().hasSelection()
-        self.edit_button.setEnabled(enabled)
-        self.delete_button.setEnabled(enabled)
+            self.table.setCurrentCell(0, 0)
 
     def _add(self):
         MatchDialog(self.controller, parent=self).open()
 
     def _edit(self):
-        if self.table.selectionModel().hasSelection():
+        if self.table.currentRow() >= 0:
             MatchDialog(self.controller, self.records[self.table.currentRow()], self).open()
-
-    def _delete(self):
-        if not self.table.selectionModel().hasSelection():
-            return
-        match = self.records[self.table.currentRow()]
-        hero = _hero_name(self.controller.repo, match.player.hero_id)
-        box = QMessageBox(self)
-        box.setWindowTitle("删除对局")
-        box.setText(f"删除 {_format_played_at(match.played_at)} 的{hero}对局？")
-        box.setInformativeText("删除后无法恢复，个人统计将同步更新。")
-        confirm = box.addButton("确认删除", QMessageBox.ButtonRole.DestructiveRole)
-        box.setDefaultButton(box.addButton("取消", QMessageBox.ButtonRole.RejectRole))
-        box.exec()
-        if box.clickedButton() is confirm:
-            try:
-                self.controller.store.delete_match(match.match_id)
-                self.controller.history_changed.emit()
-            except DatabaseError as exc:
-                self.controller.notice.emit(f"删除失败，{exc}")
 
     def _import_json(self):
         path, _ = QFileDialog.getOpenFileName(self, "导入战绩（同一对局以导入内容为准）", "", "战绩文件 (*.json)")

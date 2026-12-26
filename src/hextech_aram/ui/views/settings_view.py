@@ -1,20 +1,20 @@
-"""热键、对局显隐、托盘、识别区域与本地数据管理。"""
+"""局内辅助、热键、对局显隐、托盘、识别区域与本地数据管理。"""
 
 import re
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QSignalBlocker, Qt
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QGridLayout, QHBoxLayout, QLineEdit, QSlider,
-    QSpinBox, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLineEdit,
+    QPushButton, QScrollArea, QSlider, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from ...config import (
-    APP_VERSION, ARAMHEX_LICENSE, ARAMHEX_LICENSE_URL, ARAMHEX_SOURCE, DEFAULT_OCR_REGIONS,
+    APP_VERSION, ARAMHEX_LICENSE, ARAMHEX_LICENSE_URL, ARAMHEX_SOURCE,
     DEFAULT_UPDATE_SOURCE, FROZEN, UPDATE_CHECK_MINUTES_RANGE, normalize_update_source,
 )
-from ..theme import AMBER, CYAN, GOLD, MUTED, TEXT, badge, button, card, label
+from ..theme import AMBER, CYAN, GOLD, MUTED, TEXT, TitleBar, badge, button, card, emblem, label, segments
 
 
 def _local_time(timestamp):
@@ -37,30 +37,48 @@ def _feedback(text):
 
 
 class SettingsView(QWidget):
+    preview_requested = Signal()
+    scene_requested = Signal()
+    title_calibration_requested = Signal()
+
     def __init__(self, controller, parent=None):
         super().__init__(parent)
         self.controller = controller
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(9)
-        header = QHBoxLayout()
-        header.addWidget(label("设置与数据", 19, TEXT, True))
-        header.addStretch()
-        header.addWidget(label("有效设置自动保存到本机", 13, MUTED))
+        layout.setSpacing(10)
+        nav, self.tab_group = segments(("游戏 HUD", "热键与识别", "数据与更新", "演练与声明"), 34)
+        layout.addWidget(nav)
+        self.tabs = QStackedWidget()
+        layout.addWidget(self.tabs, 1)
+        self.tab_group.idClicked.connect(self.tabs.setCurrentIndex)
+        self.tabs.currentChanged.connect(lambda index: self.tab_group.button(index).setChecked(True))
+        for cards in ((self._hud(), self._visibility()),
+                      (self._preferences(), self._ocr()),
+                      (self._sync_options(), self._data(), self._update_options()),
+                      (self._demo(), self._source())):
+            page = QWidget()
+            column = QVBoxLayout(page)
+            column.setContentsMargins(0, 0, 0, 0)
+            column.setSpacing(10)
+            for widget in cards:
+                column.addWidget(widget)
+            column.addStretch()
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            scroll.setWidget(page)
+            self.tabs.addWidget(scroll)
+        footer = QHBoxLayout()
+        self.feedback = label("设置自动保存到本机", 12, MUTED, wrap=True)
+        footer.addWidget(self.feedback, 1)
         self.quit_button = button("退出程序", "danger")
         self.quit_button.clicked.connect(lambda: controller.quit_requested.emit())
-        header.addWidget(self.quit_button)
-        layout.addLayout(header)
-        for left, right in ((self._sync_options(), self._update_options()),
-                            (self._preferences(), self._visibility()),
-                            (self._ocr(), self._data())):
-            row = QHBoxLayout()
-            row.setSpacing(9)
-            row.addWidget(left, 1)
-            row.addWidget(right, 1)
-            layout.addLayout(row)
-        layout.addWidget(self._source())
-        layout.addStretch()
+        footer.addWidget(self.quit_button)
+        layout.addLayout(footer)
+        controller.notice.connect(self._notice)
+        controller.mode_changed.connect(self._demo_mode)
+        self._demo_mode()
         controller.settings_changed.connect(self.refresh_settings)
         controller.hotkey_error_changed.connect(self._hotkey_hint)
         controller.data_changed.connect(self.refresh_data)
@@ -72,6 +90,125 @@ class SettingsView(QWidget):
         self.refresh_data()
         self._update_status(controller.update_status)
 
+    def _notice(self, text):
+        self.feedback.setToolTip(text)
+        self.feedback.setText(_feedback(text if len(text) <= 48 else text[:46] + "…"))
+
+    def _demo(self):
+        frame = card()
+        layout = _column(frame)
+        row = QHBoxLayout()
+        row.addWidget(label("实战演练", 15, GOLD, True))
+        row.addStretch()
+        self.demo_button = QCheckBox("开启演练模式")
+        self.demo_button.toggled.connect(self.controller.set_demo)
+        row.addWidget(self.demo_button)
+        layout.addLayout(row)
+        layout.addWidget(label("演练期间暂停实机监控与自动同步，模拟结算需在战绩中手动保存。", 12, MUTED, wrap=True))
+        self.scene_controls = QWidget()
+        grid = QGridLayout(self.scene_controls)
+        grid.setContentsMargins(0, 6, 0, 0)
+        grid.setSpacing(8)
+        c = self.controller
+        self.scene_buttons = []
+        for col, (title, action) in enumerate((("选人", c.demo_select), ("三选一", c.demo_draw),
+                                               ("局内", c.demo_live), ("模拟结算", c.demo_end))):
+            control = button(title, "accent" if col == 1 else "")
+            control.clicked.connect(lambda checked=False, fn=action: self._scene(fn))
+            grid.addWidget(control, 0, col)
+            self.scene_buttons.append(control)
+        self.scenarios = {}
+        for index, (title, action, choices) in enumerate((
+            ("己方阵容", c.demo_select, (("mage", "五法师"), ("marksman", "五射手"), ("balanced", "均衡"))),
+            ("敌方威胁", c.demo_live, (("ap", "重法术"), ("tank", "重坦"), ("healing", "高回复"))),
+        ), 1):
+            grid.addWidget(label(title, 12, MUTED), index, 0)
+            for col, (key, name) in enumerate(choices, 1):
+                control = button(name)
+                control.clicked.connect(lambda checked=False, fn=action, arg=key: self._scene(fn, arg))
+                grid.addWidget(control, index, col)
+                self.scenarios[key] = control
+        layout.addWidget(self.scene_controls)
+        return frame
+
+    def _demo_mode(self):
+        with QSignalBlocker(self.demo_button):
+            self.demo_button.setChecked(self.controller.demo)
+        self.scene_controls.setEnabled(self.controller.demo)
+
+    def _scene(self, action, *args):
+        action(*args)
+        self.scene_requested.emit()
+
+    def _hud(self):
+        frame = card(highlight=True)
+        layout = _column(frame)
+        header = QHBoxLayout()
+        header.addWidget(label("局内辅助", 15, GOLD, True))
+        self.hud_hint = label("", 12, MUTED, wrap=True)
+        self.hud_hint.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        header.addWidget(self.hud_hint, 1)
+        layout.addLayout(header)
+
+        self.hud_controls = {}
+        switches = QGridLayout()
+        for index, (key, title, tip) in enumerate((
+            ("hud_auto_scan", "后台自动扫卡", "仅在游戏位于前台时扫描三张卡片的标题。"),
+            ("hud_overlay_enabled", "三卡直贴 HUD", "把推荐直接贴在卡片旁，鼠标点击可穿透。"),
+            ("corner_trigger_enabled", "悬停角落看出装", "鼠标移入指定角落时显示出装，移开 1.8 秒后收起。"),
+            ("dock_to_client", "吸附到客户端右侧", "在大厅和选人时让助手窗口跟随客户端。"),
+        )):
+            check = QCheckBox(title)
+            check.setToolTip(tip)
+            check.toggled.connect(lambda enabled, name=key: self._save_hud(name, enabled))
+            self.hud_controls[key] = check
+            setattr(self, key, check)
+            switches.addWidget(check, *divmod(index, 2), Qt.AlignLeft)
+        layout.addLayout(switches)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(4)
+        options = (
+            ("strategy", "推荐策略", (("balanced", "稳健上分"), ("highroll", "娱乐追胡"))),
+            ("hud_label_position", "贴片位置", (("above", "卡片上方"), ("inside_top", "卡内顶部"),
+                                               ("below", "卡片下方"))),
+            ("hud_background_mode", "背景档位", (("transparent", "透明"), ("translucent", "半透明"),
+                                                     ("solid", "实底"))),
+            ("corner_position", "悬停位置", (("top_right", "右上角"), ("top_left", "左上角"))),
+        )
+        for index, (key, title, choices) in enumerate(options):
+            row, col = divmod(index, 2)
+            combo = QComboBox()
+            combo.setAccessibleName(title)
+            for value, caption in choices:
+                combo.addItem(caption, value)
+            combo.currentIndexChanged.connect(
+                lambda _, name=key, box=combo: self._save_hud(name, box.currentData()))
+            self.hud_controls[key] = combo
+            setattr(self, key, combo)
+            grid.addWidget(label(title, 13, MUTED), row, 2 * col)
+            grid.addWidget(combo, row, 2 * col + 1)
+            grid.setColumnStretch(2 * col + 1, 1)
+        layout.addLayout(grid)
+        self.preview_button = button("预览游戏内直贴 HUD", "accent")
+        self.preview_button.setToolTip("显示三张贴片和出装抽屉 5 秒，再点一次结束预览")
+        self.preview_button.clicked.connect(self.preview_requested.emit)
+        layout.addWidget(self.preview_button)
+        return frame
+
+    def _hud_hint(self, error=""):
+        self.peek_hint.setText(error)
+        self.peek_hint.setVisible(bool(error))
+        self.hud_hint.setText(_feedback(error) if error else "游戏在前台时扫描三卡标题，推荐贴片不影响点击。")
+        self.hud_hint.setStyleSheet(f"color: {AMBER if error else MUTED}; font-size: 12px;")
+
+    def _save_hud(self, name, value):
+        error = self.controller.set_hud_preference(name, value)
+        if error:
+            self.refresh_settings()
+        self._hud_hint(error)
+
     def _preferences(self):
         frame = card()
         layout = _column(frame)
@@ -80,12 +217,21 @@ class SettingsView(QWidget):
         inputs.setHorizontalSpacing(9)
         inputs.setVerticalSpacing(3)
         inputs.setColumnStretch(1, 1)
+        self.peek_hotkey = QComboBox()
+        self.peek_hotkey.addItem("禁用", "")
+        for i in range(1, 12):
+            self.peek_hotkey.addItem(f"F{i}", f"F{i}")
+        self.hud_controls["peek_hotkey"] = self.peek_hotkey
+        self.peek_hotkey.currentIndexChanged.connect(
+            lambda: self._save_hud("peek_hotkey", self.peek_hotkey.currentData()))
+        inputs.addWidget(label("按住看出装", 13, MUTED), 0, 0)
+        inputs.addWidget(self.peek_hotkey, 0, 1)
         self._shown_keys = None
         self.ocr_hotkey = QLineEdit()
         self.overlay_hotkey = QLineEdit()
         self.hide_hotkey = QLineEdit()
         for i, (name, edit) in enumerate((("截图识别", self.ocr_hotkey), ("切换浮窗", self.overlay_hotkey),
-                                         ("一键隐藏", self.hide_hotkey))):
+                                         ("一键隐藏", self.hide_hotkey)), 1):
             inputs.addWidget(label(name, 13, MUTED), i, 0)
             inputs.addWidget(edit, i, 1)
             edit.setMaxLength(48)
@@ -93,6 +239,9 @@ class SettingsView(QWidget):
             edit.textChanged.connect(edit.setToolTip)
             edit.editingFinished.connect(self._apply_hotkeys)
         layout.addLayout(inputs)
+        self.peek_hint = label("", 12, AMBER, wrap=True)
+        self.peek_hint.hide()
+        layout.addWidget(self.peek_hint)
         self.hotkey_hint = label("", 12, MUTED, wrap=True)
         layout.addWidget(self.hotkey_hint)
         layout.addStretch()
@@ -134,8 +283,11 @@ class SettingsView(QWidget):
             layout.addWidget(check, 0, Qt.AlignmentFlag.AlignLeft)
             self.visibility_checks[key] = check
             setattr(self, key, check)
-        layout.addStretch()
-        layout.addWidget(label("双击托盘图标可切换主窗口。再次按一键隐藏热键可恢复窗口，局内优先显示浮窗。",
+        self.overlay_button = button("迷你浮窗")
+        self.overlay_button.setCheckable(True)
+        self.overlay_button.clicked.connect(self.controller.toggle_overlay.emit)
+        layout.addWidget(self.overlay_button)
+        layout.addWidget(label("双击托盘图标可恢复主窗口。按住出装键时显示抽屉，角落热区为 48 × 48 像素，移出 1.8 秒后收起。",
                                12, MUTED, wrap=True))
         return frame
 
@@ -143,13 +295,14 @@ class SettingsView(QWidget):
         frame = card()
         layout = _column(frame)
         row = QHBoxLayout()
-        row.addWidget(label("海克斯识别", 15, GOLD, True))
+        row.addWidget(label("整卡识别与校准", 15, GOLD, True))
         row.addStretch()
-        self.auto_ocr = QCheckBox("局内自动 OCR")
+        self.auto_ocr = QCheckBox("旧版定时识别")
+        self.auto_ocr.setToolTip("截图热键和旧版定时识别使用下方选区。三卡标题扫描使用独立区域。")
         self.auto_ocr.toggled.connect(self.controller.set_auto_ocr)
         row.addWidget(self.auto_ocr)
         layout.addLayout(row)
-        layout.addWidget(label("识别区域占屏幕宽高的比例", 12, MUTED))
+        layout.addWidget(label("整卡选区按主屏比例计算，自动扫描的标题区单独校准。", 12, MUTED))
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(4)
@@ -165,25 +318,54 @@ class SettingsView(QWidget):
         layout.addLayout(grid)
         layout.addStretch()
         actions = QHBoxLayout()
-        self.calibrate_button = button("校准识别区域", "accent")
+        self.calibrate_button = button("校准整卡区域", "accent")
         self.calibrate_button.clicked.connect(lambda: self.controller.calibrate_requested.emit())
         self.reset_button = button("恢复默认区域")
-        self.reset_button.clicked.connect(lambda: self.controller.set_regions(list(DEFAULT_OCR_REGIONS)))
+        self.reset_button.clicked.connect(self.controller.reset_regions)
+        self.calibrate_titles_button = button("校准自动扫卡标题")
+        self.calibrate_titles_button.clicked.connect(self.title_calibration_requested.emit)
+        self.test_image_button = button("导入测试图识别")
+        self.test_image_button.clicked.connect(self._test_image)
+        self.controller.ocr_busy_changed.connect(self._ocr_busy)
+        self._ocr_busy()
         actions.addWidget(self.calibrate_button)
+        actions.addWidget(self.calibrate_titles_button)
         actions.addWidget(self.reset_button)
         layout.addLayout(actions)
+        layout.addWidget(self.test_image_button)
         return frame
+
+    def _ocr_busy(self):
+        for control in (self.calibrate_button, self.calibrate_titles_button, self.test_image_button):
+            control.setEnabled(not self.controller.ocr_busy)
+
+    def _test_image(self):
+        path, _ = QFileDialog.getOpenFileName(self, "识别三卡截图", "", "截图 (*.png *.jpg *.jpeg *.bmp *.webp)")
+        if path:
+            self.controller.request_ocr(path)
 
     def refresh_settings(self):
         settings = self.controller.settings
         # 调整浮窗透明度时保留尚未提交的热键输入。
         keys = (settings.ocr_hotkey, settings.overlay_hotkey, settings.hide_hotkey)
         if self._shown_keys != keys:
+            displaced = self._shown_keys and self.peek_hotkey.currentData() and not settings.peek_hotkey
+            self._hud_hint("全局热键已占用原按键，请重新选择按住看出装的键位。" if displaced else "")
             self._shown_keys = keys
             self.ocr_hotkey.setText(keys[0])
             self.overlay_hotkey.setText(keys[1])
             self.hide_hotkey.setText(keys[2])
             self._hotkey_hint(self.controller.hotkey_error)
+        for key, widget in self.hud_controls.items():
+            value = getattr(settings, key)
+            with QSignalBlocker(widget):
+                if isinstance(widget, QCheckBox):
+                    widget.setChecked(value)
+                else:
+                    widget.setCurrentIndex(widget.findData(value))
+        self.overlay_button.setText(f"迷你浮窗  ·  {settings.overlay_hotkey}")
+        self.corner_position.setEnabled(settings.corner_trigger_enabled)
+        self.hud_label_position.setEnabled(settings.hud_overlay_enabled)
         for key, check in self.visibility_checks.items():
             with QSignalBlocker(check):
                 check.setChecked(getattr(settings, key))
@@ -448,8 +630,10 @@ class SettingsView(QWidget):
         layout = _column(frame)
         row = QHBoxLayout()
         row.addWidget(label("数据来源", 15, GOLD, True))
-        source = label(ARAMHEX_SOURCE.removeprefix("https://"), 13, TEXT, True)
-        source.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        source = label("", 13, TEXT, True)
+        source.setTextFormat(Qt.RichText)
+        source.setOpenExternalLinks(True)
+        source.setText(f'<a href="{ARAMHEX_SOURCE}" style="color:{CYAN}">AramHex 统计数据 ↗</a>')
         row.addWidget(source)
         row.addStretch()
         license_link = badge("", AMBER)
@@ -470,3 +654,40 @@ class SettingsView(QWidget):
             12, MUTED, wrap=True,
         ))
         return frame
+
+
+class SettingsDialog(QDialog):
+    """独立的非模态面板，允许预览过程中实时切换 HUD 选项。"""
+
+    def __init__(self, controller, parent=None):
+        super().__init__(parent, Qt.Dialog | Qt.FramelessWindowHint)
+        self.setProperty("frameless", True)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setWindowTitle("海克斯助手 · 设置")
+        self.resize(QSize(520, 600).boundedTo(self.screen().availableGeometry().size()))
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        shell = QFrame()
+        shell.setObjectName("shell")
+        outer.addWidget(shell)
+        layout = QVBoxLayout(shell)
+        layout.setContentsMargins(14, 0, 14, 12)
+        layout.setSpacing(0)
+        self.bar = TitleBar()
+        self.bar.setFixedHeight(46)
+        row = QHBoxLayout(self.bar)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(emblem(22))
+        row.addWidget(label("设置", 16, TEXT, True))
+        row.addStretch()
+        self.close_button = button("×")
+        self.close_button.setAccessibleName("关闭设置")
+        self.close_button.setObjectName("close")
+        self.close_button.setFixedSize(26, 26)
+        self.close_button.clicked.connect(self.close)
+        row.addWidget(self.close_button)
+        layout.addWidget(self.bar)
+        self.view = SettingsView(controller)
+        layout.addWidget(self.view, 1)
+        for control in self.findChildren(QPushButton):
+            control.setAutoDefault(False)

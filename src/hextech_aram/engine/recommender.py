@@ -1,21 +1,24 @@
 """选人、海克斯和局内推荐。所有胜率与分差均使用比例，数据只从仓库读取。"""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import replace
 from functools import cache
 from math import isfinite
+from statistics import fmean
 
-from ..config import Band
+from ..config import Band, Strategy
 from ..data.repository import DataRepository
 from ..models import (
     AugmentRecommendation, BuildAdvice, ChampSelectAdvice, ChampSelectState,
-    ChampSwapRecommendation, LiveMatchState,
+    ChampSwapRecommendation, DatasetBundle, GlobalAugmentStat, HeroAugmentStat, LiveMatchState, Rarity,
 )
 from .build import build_advice, hero_tags, prefers_magic
 
 _ROLES = ("Tank", "Fighter", "Mage", "Assassin", "Marksman", "Support")
 _TIERS = ("S+", "S", "A", "B", "C", "D")
+_TIER_CN = dict(zip(_TIERS, ("夯", "强", "稳", "中", "弱", "避")))
+_MIN_GAMES = 50
 
 
 def smoothed_win_rate(wins: int, games: int, prior_wr: float, k: float = 300) -> float:
@@ -30,8 +33,62 @@ def hero_tier(win_rate: float) -> str:
 
 
 def augment_tier(smoothed_wr: float, hero_base_wr: float) -> str:
-    delta = round(smoothed_wr - hero_base_wr, 10)
+    return _delta_tier(smoothed_wr - hero_base_wr)
+
+
+def _delta_tier(delta: float) -> str:
+    delta = round(delta, 10)
     return _TIERS[sum(delta < t for t in (0.05, 0.03, 0.01, -0.01, -0.03))]
+
+
+def _highroll_score(stat: HeroAugmentStat, wr: float, base: float, prismatic: bool) -> float:
+    """追胡只调整排序分。展示的胜率、涨幅与梯队始终使用 300 场先验。"""
+    if stat.games < _MIN_GAMES:
+        return min(wr, base)
+    delta = round(wr - base, 10)
+    if delta <= 0:
+        return wr
+    # 用更轻的先验估算额外上行空间，使同稀有度的高潜力卡也有机会反超。
+    upside = smoothed_win_rate(stat.wins, stat.games, base, k=100) - base
+    bonus = 0.01 if delta >= 0.02 else 0.0
+    return wr + upside + bonus + (0.01 if prismatic else 0.0)
+
+
+def _global_augments(bundle: DatasetBundle, band: Band) -> list[GlobalAugmentStat]:
+    """胜率按总胜场计算，涨幅按各英雄的平滑胜率差等权平均。"""
+    if band not in bundle.bands:
+        raise ValueError(f"未知分段 {band!r}")
+    stats = bundle.bands[band]
+    games = Counter()
+    wins = Counter()
+    fits = defaultdict(list)
+    for hid, rows in stats.hero_augments.items():
+        base = stats.heroes[hid].win_rate
+        for row in rows:
+            if not row.games:
+                continue
+            aid = row.augment_id
+            games[aid] += row.games
+            wins[aid] += row.wins
+            wr = smoothed_win_rate(row.wins, row.games, base)
+            fits[aid].append((hid, wr, wr - base, row.games))
+
+    result = []
+    for aid, meta in bundle.augments.items():
+        total = games[aid]
+        delta = fmean(row[2] for row in fits[aid]) if total else 0.0
+        # 小样本仍计入总场次与平均涨幅，仅从适配英雄展示中剔除。
+        top = sorted((row for row in fits[aid] if row[3] >= _MIN_GAMES),
+                     key=lambda row: (-round(row[2], 10), -row[3], row[0]))[:10]
+        result.append(GlobalAugmentStat(
+            augment_id=aid, name=meta.name, rarity=meta.rarity, total_games=total,
+            weighted_win_rate=wins[aid] / total if total else 0.0,
+            avg_delta_win_rate=delta, tier=_delta_tier(delta) if total else "",
+            top_heroes=tuple(top),
+        ))
+    result.sort(key=lambda row: (not row.total_games, -row.avg_delta_win_rate,
+                                 -row.weighted_win_rate, -row.total_games, row.augment_id))
+    return result
 
 
 def _composition(roles: list[tuple[str, ...]]) -> tuple[dict[str, int], dict[str, float]]:
@@ -58,6 +115,26 @@ class Recommender:
 
     def __init__(self, repo: DataRepository):
         self.repo = repo
+        self._global_source: DatasetBundle | None = None
+        self._global_cache: dict[Band, list[GlobalAugmentStat]] = {}
+
+    def list_global_augments(
+        self, band: Band | None = None, rarity: Rarity | None = None, query: str = "",
+    ) -> list[GlobalAugmentStat]:
+        """同一数据快照按分段缓存全榜，筛选结果独立返回，无样本海克斯排在末尾。"""
+        band = self.repo.band if band is None else band
+        bundle = self.repo.bundle
+        if bundle is not self._global_source:
+            self._global_cache.clear()
+            self._global_source = bundle
+        if band not in self._global_cache:
+            self._global_cache[band] = _global_augments(bundle, band)
+        term = query.strip().casefold()
+        return [
+            row for row in self._global_cache[band]
+            if (rarity is None or row.rarity == rarity)
+            and (not term or term in row.name.casefold() or term in str(row.augment_id))
+        ]
 
     def recommend_champ_select(self, state: ChampSelectState, band: Band | None = None) -> ChampSelectAdvice:
         current_id = state.hero_id or 0
@@ -87,9 +164,13 @@ class Recommender:
                 reasons.append("候补英雄暂无该分段统计，仅供阵容参考")
             # 缺失数据不参与胜率对比，也不标成最佳换人。
             score = target.win_rate + bonus if target else 0.0
+            score_delta = score - current.win_rate if current and target else 0.0
+            action = "留着"
+            if score_delta > 0 and delta is not None:
+                action = "可补" if delta < 0 else "必换"
             bench.append(ChampSwapRecommendation(
                 current_hero_id=current_id, target_hero_id=hid, score=score,
-                score_delta=score - current.win_rate if current and target else 0.0,
+                score_delta=score_delta, action_label=action,
                 current_win_rate=current.win_rate if current else None,
                 target_win_rate=target.win_rate if target else None, delta_win_rate=delta,
                 current_tier=hero_tier(current.win_rate) if current else "",
@@ -101,8 +182,10 @@ class Recommender:
 
     def recommend_augments(
         self, hero_id: int, candidate_ids: Iterable[int], picked_ids: Iterable[int] = (),
-        band: Band | None = None,
+        band: Band | None = None, strategy: Strategy = "balanced",
     ) -> list[AugmentRecommendation]:
+        if strategy not in ("balanced", "highroll"):
+            raise ValueError(f"未知推荐策略 {strategy!r}")
         hero = self.repo.get_hero(hero_id, band)
         base = hero.win_rate if hero else 0.5
         stats = {s.augment_id: s for s in self.repo.get_hero_augments(hero_id, band)}
@@ -120,26 +203,44 @@ class Recommender:
             linked = tuple(self.repo.get_augment_items(hero_id, aid))
             meta = self.repo.get_augment(aid)
             name = meta.name if meta else f"海克斯 {aid}"
-            if raw is None:
+            score = 0.0
+            tier = ""
+            action = "暂无样本"
+            if stat is None or not games:
                 reasons = [f"{name}暂无该英雄的分段样本，无法评定强度"]
             else:
+                tier = augment_tier(wr, base)
+                action = "建议重随" if round(delta, 10) <= -0.025 or tier == "D" else "可选"
+                score = wr
                 reasons = [
                     f"{name}共 {games:,} 场，原始胜率 {raw:.2%}，平滑后 {wr:.2%}",
                     f"相对英雄基准 {base:.2%} 相差 {delta * 100:+.2f} 个百分点",
                 ]
+                if strategy == "highroll":
+                    prismatic = meta is not None and meta.rarity == "prismatic"
+                    score = _highroll_score(stat, wr, base, prismatic)
+                    if games < _MIN_GAMES:
+                        reasons.append(f"不足 {_MIN_GAMES} 场，追胡排序分最高按英雄基准计算")
+                    elif score > wr:
+                        reasons.append("娱乐追胡优先考虑正向涨幅" + ("和棱彩上限" if prismatic else ""))
                 if low:
                     reasons.append("样本较少，结果波动较大")
             if linked:
                 reasons.append("联动装备可选" + "、".join(ref.name for ref in linked))
             choices.append(AugmentRecommendation(
-                augment_id=aid, score=wr if games else 0.0, reasons=tuple(reasons), stat=stat,
+                augment_id=aid, score=score, reasons=tuple(reasons), stat=stat,
                 raw_win_rate=raw, smoothed_win_rate=wr, delta_win_rate=delta, games=games,
-                low_sample=low, tier=augment_tier(wr, base) if games else "",
-                linked_items=linked,
+                low_sample=low, tier=tier, tier_cn=_TIER_CN.get(tier, ""),
+                linked_items=linked, action_label=action, strategy=strategy,
             ))
         choices.sort(key=lambda choice: (choice.score, choice.games), reverse=True)
         if choices and choices[0].games:
-            choices[0] = replace(choices[0], is_best=True)
+            best = choices[0]
+            action = "首选" if round(best.delta_win_rate, 10) >= -0.015 else best.action_label
+            reasons = best.reasons
+            if len(choices) == 3 and all(c.action_label == "建议重随" for c in choices):
+                reasons = ("三张整体偏弱，有刷新机会建议重随", *reasons)
+            choices[0] = replace(best, is_best=True, action_label=action, reasons=reasons)
         return choices
 
     def recommend_live_build(self, match: LiveMatchState, band: Band | None = None) -> BuildAdvice:
@@ -157,8 +258,9 @@ def recommend_champ_select(state: ChampSelectState, band: Band | None = None) ->
 
 def recommend_augments(
     hero_id: int, candidate_ids: Iterable[int], picked_ids: Iterable[int] = (), band: Band | None = None,
+    strategy: Strategy = "balanced",
 ) -> list[AugmentRecommendation]:
-    return _default_engine().recommend_augments(hero_id, candidate_ids, picked_ids, band)
+    return _default_engine().recommend_augments(hero_id, candidate_ids, picked_ids, band, strategy)
 
 
 def recommend_live_build(match: LiveMatchState, band: Band | None = None) -> BuildAdvice:

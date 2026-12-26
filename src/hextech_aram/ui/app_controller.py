@@ -12,14 +12,17 @@ from PySide6.QtCore import QCoreApplication, QObject, QTimer, Signal
 from PySide6.QtGui import QGuiApplication
 
 from ..config import (
-    APP_DIR, DB_PATH, FROZEN, ICON_CACHE_DIR, SETTINGS_PATH, AppSettings, DataMirror,
-    UPDATE_CHECK_MINUTES_RANGE, VISIBILITY_SETTINGS, normalize_data_url, normalize_update_source,
+    APP_DIR, DB_PATH, DEFAULT_CARD_TITLE_REGIONS, DEFAULT_OCR_REGIONS, FROZEN, ICON_CACHE_DIR,
+    SETTINGS_PATH, AppSettings, DataMirror,
+    HUD_CHOICES, HUD_SWITCHES, UPDATE_CHECK_MINUTES_RANGE, VISIBILITY_SETTINGS, normalize_data_url,
+    normalize_update_source, peek_key_code,
 )
 from ..data.icons import IconCache
 from ..data.repository import DataRepository
 from ..data.sync_service import SyncService
 from ..engine import DemoSimulator, Recommender
 from ..monitor import LcuClient, LiveClientMonitor, MatchOrchestrator, MatchSnapshot
+from ..monitor.window_tracker import find_lol_game_window
 from ..ocr import WinRtOcrEngine
 from ..storage import MatchStore
 from ..updater import AppUpdater, ReleaseInfo, is_newer_version, launch_updater_script
@@ -38,6 +41,7 @@ class AppController(QObject):
     history_changed = Signal()
     data_changed = Signal()
     band_changed = Signal()
+    strategy_changed = Signal()
     settings_changed = Signal()
     hotkey_error_changed = Signal(str)
     sync_busy_changed = Signal()
@@ -67,6 +71,7 @@ class AppController(QObject):
         super().__init__(parent)
         self.settings_path = Path(settings_path)
         self.settings = settings or AppSettings.load(settings_path)
+        self.settings.resolve_peek_hotkey()
         self.settings.overlay_opacity = max(.30, self.settings.overlay_opacity)
         self.repo = repo or DataRepository(offline=offline, band=self.settings.band)
         self.offline = offline or self.repo.offline
@@ -281,14 +286,12 @@ class AppController(QObject):
                 self.game_visibility_changed.emit(True)
             if self.settings.show_overlay_on_game_start:
                 self.show_overlay_requested.emit()
-        elif self.phase in ("EndOfGame", "ChampSelect"):
+        elif self.phase in ("EndOfGame", "ChampSelect", "Lobby"):
             self.in_game = False
             restore = self._auto_hidden and self.settings.restore_main_on_game_end
             self._auto_hidden = False
             if restore:
                 self.game_visibility_changed.emit(False)
-        elif self.phase == "Lobby":
-            self.in_game = False
 
     def _refresh_select(self):
         self.champ_advice = (self.recommender.recommend_champ_select(self.champ_select)
@@ -305,7 +308,7 @@ class AppController(QObject):
 
     def _rank(self):
         self.recommendations = self.recommender.recommend_augments(
-            self.hero_id, self.candidate_ids, self.picked_ids)
+            self.hero_id, self.candidate_ids, self.picked_ids, strategy=self.settings.strategy)
         self.recommendations_changed.emit()
 
     def _refresh_advice(self):
@@ -468,7 +471,9 @@ class AppController(QObject):
         if (not self.demo and not self.is_other_mode and not QGuiApplication.focusWindow()
                 and self.settings.auto_ocr and self.phase == "InProgress"
                 and not self.candidate_ids and not self.ocr_busy):
-            self.request_ocr(automatic=True)
+            window = find_lol_game_window()
+            if window and window[2]:
+                self.request_ocr(automatic=True)
 
     def dismiss_ocr_overlay(self):
         """用户主动隐藏时，保留本次识别结果，但不再弹出浮窗。"""
@@ -535,9 +540,16 @@ class AppController(QObject):
         except OSError:
             return None
 
+    def cached_icon(self, kind, ident):
+        """隐藏控件也可立即使用已有缓存，不发起下载。"""
+        return self._load_icon(kind, ident, allow_download=False)
+
     def request_icon(self, kind, ident):
+        return self._load_icon(kind, ident, allow_download=True)
+
+    def _load_icon(self, kind, ident, *, allow_download):
         key = (kind, ident)
-        if key in self._icon_pending or self.closed:
+        if self.closed:
             return
         if key in self._icon_paths:
             path, stamp = self._icon_paths[key]
@@ -559,7 +571,9 @@ class AppController(QObject):
         if path := self.icons.cached_icon(kind, ident, info):
             self._icon_paths[key] = str(path), self._icon_stamp(path)
             return str(path)
-        if self.offline or monotonic() < self._icon_retry.get(key, 0):
+        # 下载可能已经落盘，但完成信号仍在主线程队列中。
+        if (not allow_download or self.offline or key in self._icon_pending
+                or monotonic() < self._icon_retry.get(key, 0)):
             return
         self._icon_pending.add(key)
         generation = self._icon_generation
@@ -839,6 +853,7 @@ class AppController(QObject):
             self.settings.ocr_hotkey = ocr.strip()
             self.settings.overlay_hotkey = overlay.strip()
             self.settings.hide_hotkey = hide.strip()
+            self.settings.resolve_peek_hotkey()
             self._save()
         return error
 
@@ -848,6 +863,28 @@ class AppController(QObject):
         if getattr(self.settings, name) != bool(enabled):
             setattr(self.settings, name, bool(enabled))
             self._save()
+
+    def set_hud_preference(self, name: str, value) -> str:
+        if name == "peek_hotkey":
+            if value != "" and peek_key_code(value) is None:
+                return "按住查看仅支持 F1 至 F11 或禁用"
+            value = value.strip().upper()
+            trial = replace(self.settings, peek_hotkey=value)
+            trial.resolve_peek_hotkey()
+            if value and not trial.peek_hotkey:
+                return f"{value} 已用于全局热键，请换一个按键"
+        elif name in HUD_SWITCHES:
+            if type(value) is not bool:
+                return "请设置开启或关闭"
+        elif name not in HUD_CHOICES or value not in HUD_CHOICES[name]:
+            return "未知的局内辅助选项"
+        if getattr(self.settings, name) != value:
+            setattr(self.settings, name, value)
+            self._save()
+            if name == "strategy":
+                self._rank()
+                self.strategy_changed.emit()
+        return ""
 
     def set_opacity(self, value):
         self.settings.overlay_opacity = min(1., max(.3, value))
@@ -860,6 +897,15 @@ class AppController(QObject):
     def set_regions(self, regions):
         self.settings.ocr_regions = list(regions)
         self._save()
+
+    def set_title_regions(self, regions):
+        self.settings.card_title_regions = list(regions)
+        self._save()
+
+    def reset_regions(self):
+        self.settings.card_title_regions = list(DEFAULT_CARD_TITLE_REGIONS)
+        self.set_regions(DEFAULT_OCR_REGIONS)
+        self.notice.emit("已恢复默认的三卡标题和整卡区域")
 
     def shutdown(self):
         if self.closed:

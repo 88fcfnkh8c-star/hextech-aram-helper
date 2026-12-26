@@ -6,32 +6,67 @@ from base64 import b64encode
 from collections.abc import Sequence
 from pathlib import Path
 from threading import Event, Lock, Timer
-from typing import Self
+from typing import TYPE_CHECKING, Self
 
 from PIL import Image, ImageEnhance, ImageGrab
 
 from ..config import DEFAULT_OCR_REGIONS, OcrRegion
+from .augment_matcher import AugmentMatcher
+
+if TYPE_CHECKING:
+    from ..monitor.window_tracker import WindowRect
 
 
-def capture_screen_regions(regions: Sequence[OcrRegion] = DEFAULT_OCR_REGIONS) -> list[Image.Image]:
+def capture_screen(rect: "WindowRect | None" = None) -> Image.Image:
+    """按物理像素截取屏幕区域，副屏允许负坐标。无指定区域时只截主屏。"""
+    bbox = None
+    if rect is not None:
+        if rect.width <= 0 or rect.height <= 0:
+            raise ValueError("截图区域过小")
+        bbox = (rect.left, rect.top, rect.left + rect.width, rect.top + rect.height)
+    try:
+        import mss
+    except (ImportError, OSError):
+        pass
+    else:
+        try:
+            with mss.MSS() as screen:
+                shot = screen.grab(bbox or screen.primary_monitor)
+                return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+        except (mss.ScreenShotError, OSError, AttributeError):
+            pass
+    return ImageGrab.grab(bbox=bbox, all_screens=True) if bbox else ImageGrab.grab()
+
+
+def capture_screen_regions(regions: Sequence[OcrRegion] = DEFAULT_OCR_REGIONS,
+                           rect: "WindowRect | None" = None) -> list[Image.Image]:
     """在同一帧按左边距、上边距、宽、高的比例裁卡，放大并增强文字对比度。"""
-    with ImageGrab.grab() as screen:
+    with capture_screen(rect) as screen:
         return crop_regions(screen, regions)
+
+
+def region_boxes(size: tuple[int, int], regions: Sequence[OcrRegion]) -> list[tuple[int, int, int, int]]:
+    """完整截图和局部抓屏共用同一组客户区像素边界。"""
+    if len(regions) != 3:
+        raise ValueError("需要三个海克斯卡片区域")
+    boxes = []
+    for x, y, w, h in regions:
+        if not (0 <= x < x + w <= 1 and 0 <= y < y + h <= 1):
+            raise ValueError("卡片区域超出屏幕")
+        left, top = round(x * size[0]), round(y * size[1])
+        right, bottom = round((x + w) * size[0]), round((y + h) * size[1])
+        if left >= right or top >= bottom:
+            raise ValueError("卡片区域过小")
+        boxes.append((left, top, right, bottom))
+    return boxes
 
 
 def crop_regions(screen: Image.Image, regions: Sequence[OcrRegion]) -> list[Image.Image]:
     """导入的完整截图与实机截屏使用相同的校准比例和预处理。"""
-    if len(regions) != 3:
-        raise ValueError("需要三个海克斯卡片区域")
     cards = []
-    for x, y, w, h in regions:
-        if not (0 <= x < x + w <= 1 and 0 <= y < y + h <= 1):
-            raise ValueError("卡片区域超出屏幕")
-        left, top = round(x * screen.width), round(y * screen.height)
-        width, height = round(w * screen.width), round(h * screen.height)
-        if not width or not height:
-            raise ValueError("卡片区域过小")
-        crop = screen.crop((left, top, left + width, top + height))
+    for box in region_boxes(screen.size, regions):
+        crop = screen.crop(box)
+        width, height = crop.size
         large = crop.resize((width * 2, height * 2), Image.Resampling.LANCZOS)
         cards.append(ImageEnhance.Contrast(large).enhance(1.6))
     return cards
@@ -185,3 +220,18 @@ class WinRtOcrEngine:
     def recognize_file(self, path: Path | str) -> str:
         with Image.open(path) as image:
             return self.recognize_image(image)
+
+    def recognize_cards_fast(self, images: Sequence[Image.Image], matcher: AugmentMatcher) -> list[str]:
+        """仅对低置信标题再识别一次，逐卡保留匹配度更高的原始文本。"""
+        from .preprocess import enhance_title
+
+        texts = []
+        for image in images:
+            text = self.recognize_image(enhance_title(image))
+            match = matcher.match(text)
+            if match.low_confidence:
+                retry = self.recognize_image(enhance_title(image, binary=True))
+                if matcher.match(retry).score > match.score:
+                    text = retry
+            texts.append(text)
+        return texts

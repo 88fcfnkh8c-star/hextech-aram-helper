@@ -1,5 +1,6 @@
 """在独立目录验证桌面启动路径，不导入真实界面或读写用户数据。"""
 
+import json
 import os
 import runpy
 import shutil
@@ -10,6 +11,7 @@ import venv
 from pathlib import Path
 from zipfile import ZipFile
 
+from hextech_aram.config import APP_VERSION
 from hextech_aram.data.snapshot import ALL_FILES
 
 
@@ -58,8 +60,16 @@ def test_package_only_includes_whitelisted_fallback_files(tmp_path, monkeypatch)
     launcher = scripts / "package_desktop.py"
     shutil.copyfile(root / "scripts/package_desktop.py", launcher)
     target = tmp_path / "archive.zip"
-    runpy.run_path(str(launcher))["build_archive"](target)
+    build_archive = runpy.run_path(str(launcher))["build_archive"]
+    manifest = tmp_path / "update-manifest.json"
+    manifest.write_text('{"version":"0.3.1"}', encoding="utf-8")
+    build_archive(target)
     with ZipFile(target) as archive:
+        assert manifest.name not in archive.namelist()
         assert {name for name in archive.namelist() if name.startswith("data/")} == {
             "data/fallback/" + name for name in ALL_FILES
         }
+    manifest.write_text(json.dumps({"version": APP_VERSION}), encoding="utf-8")
+    build_archive(target)
+    with ZipFile(target) as archive:
+        assert archive.read(manifest.name) == manifest.read_bytes()

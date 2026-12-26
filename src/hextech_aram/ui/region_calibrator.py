@@ -1,10 +1,10 @@
-"""主屏幕的三卡标定。编辑副本，保存后才更新 OCR 使用的比例。"""
+"""分别标定主屏整卡和游戏客户区标题带，保存前只编辑副本。"""
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import QDialog, QHBoxLayout
 
-from ..config import DEFAULT_OCR_REGIONS
+from ..config import DEFAULT_CARD_TITLE_REGIONS, DEFAULT_OCR_REGIONS
 from .theme import CYAN, GOLD, PURPLE, button, card, label
 
 
@@ -12,10 +12,12 @@ class RegionCalibrator(QDialog):
     colors = (GOLD, CYAN, PURPLE)
     grip = 9
 
-    def __init__(self, controller, parent=None):
+    def __init__(self, controller, parent=None, *, titles=False):
         super().__init__(parent, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Dialog)
         self.controller = controller
-        self.regions = list(controller.settings.ocr_regions)
+        self.titles = titles
+        self.setProperty("frameless", True)
+        self.regions = list(controller.settings.card_title_regions if titles else controller.settings.ocr_regions)
         self.drag = None
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setMouseTracking(True)
@@ -24,7 +26,7 @@ class RegionCalibrator(QDialog):
         self.toolbar = card()
         self.toolbar.setParent(self)
         layout = QHBoxLayout(self.toolbar)
-        layout.addWidget(label("拖动卡片，拉动边或角调整大小", 14, GOLD, True))
+        layout.addWidget(label("框选三卡标题，拉动边角调整" if titles else "拖动卡片，拉动边或角调整大小", 14, GOLD, True))
         for text, callback, style in (("恢复默认", self.reset_regions, ""),
                                       ("取消  Esc", self.reject, ""), ("保存  回车", self.accept, "accent")):
             item = button(text, style)
@@ -38,12 +40,16 @@ class RegionCalibrator(QDialog):
         super().resizeEvent(event)
 
     def reset_regions(self):
-        self.regions = list(DEFAULT_OCR_REGIONS)
+        self.regions = list(DEFAULT_CARD_TITLE_REGIONS if self.titles else DEFAULT_OCR_REGIONS)
         self.update()
 
     def accept(self):
-        self.controller.set_regions(self.regions)
-        self.controller.notice.emit("已保存三张卡片的识别区域")
+        if self.titles:
+            self.controller.set_title_regions(self.regions)
+            self.controller.notice.emit("已保存自动扫卡的标题区域")
+        else:
+            self.controller.set_regions(self.regions)
+            self.controller.notice.emit("已保存三张卡片的识别区域")
         super().accept()
 
     def keyPressEvent(self, event):
@@ -116,10 +122,11 @@ class RegionCalibrator(QDialog):
             r.setLeft(max(0., min(r.left() + d.x(), r.right() - 40)))
         if "r" in edge:
             r.setRight(min(w, max(r.right() + d.x(), r.left() + 40)))
+        min_height = 14 if self.titles else 40
         if "t" in edge:
-            r.setTop(max(0., min(r.top() + d.y(), r.bottom() - 40)))
+            r.setTop(max(0., min(r.top() + d.y(), r.bottom() - min_height)))
         if "b" in edge:
-            r.setBottom(min(h, max(r.bottom() + d.y(), r.top() + 40)))
+            r.setBottom(min(h, max(r.bottom() + d.y(), r.top() + min_height)))
         x, y = r.x() / w, r.y() / h
         self.regions[index] = (x, y, min(1 - x, r.width() / w), min(1 - y, r.height() / h))
         self.update()

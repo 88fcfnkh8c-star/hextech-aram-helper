@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal
 
-from .config import ARAMHEX_LICENSE, ARAMHEX_SOURCE, Band
+from .config import ARAMHEX_LICENSE, ARAMHEX_SOURCE, Band, OcrRegion
 
 Rarity = Literal["silver", "gold", "prismatic"]
 
@@ -218,6 +218,31 @@ class AugmentRecommendation:
     tier: str = ""
     linked_items: tuple[AugmentItemRef, ...] = ()
     is_best: bool = False
+    action_label: str = ""
+    tier_cn: str = ""
+    strategy: str = "balanced"
+
+
+@dataclass(frozen=True, slots=True)
+class GlobalAugmentStat:
+    augment_id: int
+    name: str
+    rarity: Rarity
+    total_games: int
+    weighted_win_rate: float
+    avg_delta_win_rate: float
+    tier: str
+    # 英雄 ID、平滑胜率、相对基准涨幅、场次。
+    top_heroes: tuple[tuple[int, float, float, int], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DetectedHudCard:
+    slot_index: int
+    augment_id: int | None
+    raw_text: str
+    confidence: float
+    rect_ratio: OcrRegion
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +257,7 @@ class ChampSwapRecommendation:
     delta_win_rate: float | None = None
     current_tier: str = ""
     target_tier: str = ""
+    action_label: str = ""
 
 
 @dataclass(slots=True)

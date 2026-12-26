@@ -1,14 +1,16 @@
-"""局内双方战况、敌方威胁及按购买进度更新的出装路线。"""
+"""局内条、三选一与按装备进度刷新的对策。展开战况时才渲染双方装备。"""
 
 from math import ceil
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QProgressBar, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QBoxLayout, QGridLayout, QHBoxLayout, QProgressBar, QVBoxLayout, QWidget
 
+from ...models import LiveMatchState, LivePlayerState
 from ..theme import (
-    AMBER, BORDER, CYAN, GOLD, MUTED, PURPLE, RED, TEXT,
-    IconLabel, badge, button, card, clear_layout, display_hero, label,
+    AMBER, BORDER, CYAN, GOLD, MUTED, PURPLE, RARITY_COLORS, RARITY_NAMES, RED, TEXT,
+    IconLabel, augment_effect, button, card, clear_layout, display_hero, label,
 )
+from .augment_picker_view import AugmentPickerView
 
 
 def _item_name(repo, iid):
@@ -31,7 +33,7 @@ class _PlayerRow(QWidget):
         row.addWidget(self.portrait)
         identity = QVBoxLayout()
         identity.setSpacing(0)
-        self.name = label("", 13, CYAN if is_me else TEXT, True, True)
+        self.name = label("", 12, CYAN if is_me else TEXT, True, True)
         self.level = label("", 11, MUTED)
         identity.addWidget(self.name)
         identity.addWidget(self.level)
@@ -86,113 +88,160 @@ class _PlayerRow(QWidget):
             self.inventory.addWidget(label("暂无装备", 12, MUTED), 0, 0)
 
 
+
 class LiveMatchView(QWidget):
     def __init__(self, controller, parent=None):
         super().__init__(parent)
-        self.controller = controller
-        self._route = None
+        self.controller = c = controller
+        self._route = self._identity = self._top_key = None
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(6)
-        header = QHBoxLayout()
-        header.addWidget(label("局内实时监控", 19, TEXT, True))
-        self.clock = label("", 13, MUTED, True, True)
-        self.score = label("", 15, GOLD, True)
-        header.addWidget(self.clock)
-        header.addWidget(self.score)
-        header.addStretch()
-        self.scenarios = QWidget()
-        actions = QHBoxLayout(self.scenarios)
-        actions.setContentsMargins(0, 0, 0, 0)
-        actions.setSpacing(4)
-        self.mixed_button = button("混合")
-        self.ap_button = button("重法术")
-        self.tank_button = button("重坦")
-        self.healing_button = button("高回复")
-        for btn, scene in ((self.mixed_button, "mixed"), (self.ap_button, "ap"),
-                           (self.tank_button, "tank"), (self.healing_button, "healing")):
-            btn.clicked.connect(lambda checked=False, key=scene: controller.demo_live(key))
-            actions.addWidget(btn)
-        self.end_button = button("模拟结算", "accent")
-        self.end_button.clicked.connect(lambda: controller.demo_end())
-        actions.addWidget(self.end_button)
-        header.addWidget(self.scenarios)
-        root.addLayout(header)
-        self.empty = card()
-        prompt = QVBoxLayout(self.empty)
-        prompt.setContentsMargins(18, 20, 18, 20)
-        prompt.setSpacing(10)
-        self.headline = label("", 19, GOLD, True)
-        self.result = label("", 16, TEXT, True, True)
-        self.hint = label("", 14, MUTED, wrap=True)
-        self.history_button = button("前往个人战绩  →", "accent")
-        self.history_button.clicked.connect(lambda: controller.navigate.emit(4))
-        prompt.addWidget(self.headline)
-        prompt.addWidget(self.result)
-        prompt.addWidget(self.hint)
-        prompt.addWidget(self.history_button, 0, Qt.AlignmentFlag.AlignLeft)
-        root.addWidget(self.empty)
-        self.body = QWidget()
-        body = QVBoxLayout(self.body)
-        body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(6)
-        body.addWidget(self._threat_card())
-        teams = QHBoxLayout()
-        teams.setSpacing(8)
+
+        self.header = QWidget()
+        row = QHBoxLayout(self.header)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        self.portrait = IconLabel(c, "hero", c.hero_id, 36, border_color=GOLD)
+        row.addWidget(self.portrait)
+        details = QVBoxLayout()
+        details.setSpacing(0)
+        self.name = label("", 14, TEXT, True, True)
+        details.addWidget(self.name)
+        info = QHBoxLayout()
+        info.setSpacing(8)
+        self.clock = label("", 11, MUTED, True)
+        self.score = label("", 11, CYAN, True)
+        info.addWidget(self.clock)
+        info.addWidget(self.score)
+        info.addStretch()
+        details.addLayout(info)
+        row.addLayout(details, 1)
+        self.ocr_button = button("")
+        self.ocr_button.clicked.connect(lambda: c.request_ocr())
+        row.addWidget(self.ocr_button)
+        self.quick_button = button("快搜")
+        self.quick_button.setCheckable(True)
+        self.quick_button.setToolTip("本局已选海克斯 / 手动快搜 3 槽")
+        row.addWidget(self.quick_button)
+        root.addWidget(self.header)
+        self.picker_view = AugmentPickerView(c)
+        self.quick_button.toggled.connect(self.picker_view.quick.setVisible)
+        root.addWidget(self.picker_view)
+
+        self.route = QVBoxLayout()
+        root.addLayout(self.route)
+        self.threat = self._threat_card()
+        root.addWidget(self.threat)
+        self.team_button = button("敌我 10 人实时战况  ▾")
+        self.team_button.setCheckable(True)
+        self.team_button.toggled.connect(self._toggle_teams)
+        root.addWidget(self.team_button)
         self.boards = []
-        for team, color in (("我方", CYAN), ("敌方", RED)):
+        self.teams = QWidget()
+        self.columns = QBoxLayout(QBoxLayout.TopToBottom, self.teams)
+        self.columns.setContentsMargins(0, 0, 0, 0)
+        for name, color in (("我方", CYAN), ("敌方", RED)):
             panel = card()
             col = QVBoxLayout(panel)
-            col.setContentsMargins(10, 6, 10, 7)
-            col.setSpacing(4)
+            col.setContentsMargins(8, 7, 8, 7)
             title = QHBoxLayout()
-            title.addWidget(label(team, 15, color, True))
+            title.addWidget(label(name, 13, color, True))
             title.addStretch()
-            title.addWidget(label("悬停装备查看名称   ·   击杀 / 死亡 / 助攻", 12, MUTED))
+            title.addWidget(label("击杀 / 死亡 / 助攻", 11, MUTED))
             col.addLayout(title)
             members = QVBoxLayout()
-            members.setSpacing(4)
+            members.setSpacing(5)
             col.addLayout(members)
             col.addStretch()
             self.boards.append(members)
-            teams.addWidget(panel, 1)
-        body.addLayout(teams)
-        self.route = QVBoxLayout()
-        body.addLayout(self.route)
-        root.addWidget(self.body)
+            self.columns.addWidget(panel, 1)
+        self.teams.hide()
+        root.addWidget(self.teams)
+
+        self.top_augments = card()
+        self.top_rows = QGridLayout(self.top_augments)
+        self.top_rows.setContentsMargins(10, 7, 10, 7)
+        self.top_rows.setHorizontalSpacing(10)
+        self.top_rows.setVerticalSpacing(4)
+        self.top_rows.setColumnStretch(2, 1)
+        root.addWidget(self.top_augments, 1)
+
+        self.summary = card(highlight=True)
+        prompt = QVBoxLayout(self.summary)
+        prompt.setContentsMargins(16, 18, 16, 18)
+        prompt.setSpacing(8)
+        self.headline = label("", 18, GOLD, True)
+        self.result = label("", 15, TEXT, True, True)
+        self.hint = label("", 13, MUTED, wrap=True)
+        self.history_button = button("查看战绩  →")
+        self.history_button.clicked.connect(lambda: c.navigate.emit(2))
+        prompt.addWidget(self.headline)
+        prompt.addWidget(self.result)
+        prompt.addWidget(self.hint)
+        prompt.addWidget(self.history_button, 0, Qt.AlignLeft)
+        root.addWidget(self.summary)
         root.addStretch()
-        controller.live_changed.connect(self.refresh)
-        controller.mode_changed.connect(self.refresh)
-        controller.phase_changed.connect(self.refresh)
+
+        c.ocr_busy_changed.connect(self._show_ocr)
+        c.settings_changed.connect(self._show_ocr)
+        c.live_changed.connect(self.refresh)
+        c.hero_changed.connect(self.refresh)
+        c.mode_changed.connect(self.refresh)
+        c.phase_changed.connect(self._change_phase)
+        c.recommendations_changed.connect(self.refresh)
+        self._show_ocr()
+        self.refresh()
+
+    def set_wide(self, wide):
+        self.columns.setDirection(QBoxLayout.LeftToRight if wide else QBoxLayout.TopToBottom)
+
+    def _show_ocr(self):
+        c = self.controller
+        hotkey = c.settings.ocr_hotkey
+        self.ocr_button.setToolTip(f"截屏识别海克斯（{hotkey}）")
+        shortcut = f"{hotkey} " if len(hotkey) <= 3 else ""
+        self.ocr_button.setText("识别中…" if c.ocr_busy else f"{shortcut}识图")
+        self.ocr_button.setEnabled(not c.ocr_busy)
+
+    def _change_phase(self):
+        if self.controller.phase not in ("Augment", "InProgress"):
+            self.quick_button.setChecked(False)
+            self.team_button.setChecked(False)
+        self.refresh()
+
+    def _toggle_teams(self, expanded):
+        self.team_button.setText("敌我 10 人实时战况  " + ("▴" if expanded else "▾"))
         self.refresh()
 
     def _threat_card(self):
         panel = card()
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(12, 6, 12, 8)
-        layout.setSpacing(4)
+        layout.setContentsMargins(10, 7, 10, 9)
+        layout.setSpacing(5)
         header = QHBoxLayout()
-        header.addWidget(label("敌方威胁", 15, GOLD, True))
-        header.addSpacing(6)
-        self.strategy = label("", 13, TEXT, wrap=True)
+        header.addWidget(label("敌方威胁", 13, GOLD, True))
+        self.strategy = label("", 12, TEXT, wrap=True)
+        self.strategy.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         header.addWidget(self.strategy, 1)
         layout.addLayout(header)
         row = QHBoxLayout()
-        row.setSpacing(16)
+        row.setSpacing(12)
         self.threat_bars = []
         self.counts = []
-        for name, color in (("物理 AD", RED), ("法术 AP", PURPLE), ("坦度", AMBER), ("治疗回复", CYAN)):
+        for name, color in (("物理", RED), ("法术", PURPLE), ("坦度", AMBER), ("回复", CYAN)):
             section = QVBoxLayout()
-            section.setSpacing(3)
+            section.setSpacing(2)
             title = QHBoxLayout()
-            title.addWidget(label(name, 12, MUTED))
+            title.addWidget(label(name, 11, MUTED))
             title.addStretch()
-            count = label("", 13, color, True)
+            count = label("", 11, color, True)
             self.counts.append(count)
             title.addWidget(count)
             section.addLayout(title)
             bar = QProgressBar()
-            bar.setFixedHeight(5)
+            bar.setMinimumWidth(1)
+            bar.setFixedHeight(4)
             bar.setTextVisible(False)
             bar.setStyleSheet(f"QProgressBar {{background: {BORDER}; border: none; border-radius: 2px}}"
                               f"QProgressBar::chunk {{background: {color}; border-radius: 2px}}")
@@ -205,55 +254,126 @@ class LiveMatchView(QWidget):
     def refresh(self):
         c = self.controller
         live, advice = c.live_match, c.build_advice
-        self.scenarios.setVisible(c.demo)
-        self.end_button.setEnabled(bool(live))
-        active = live is not None and advice is not None
-        self.empty.setVisible(not active)
-        self.body.setVisible(active)
-        if not active:
-            self.clock.clear()
-            self.score.clear()
-            self.result.hide()
-            self.history_button.setVisible(c.phase == "EndOfGame")
-            if c.phase == "EndOfGame":
-                self.headline.setText("模拟结算" if c.demo else "对局结束")
-                if record := c.last_record:
-                    player = record.player
-                    hero = display_hero(c.repo, player.hero_id)
-                    name = hero.name if hero else f"英雄 {player.hero_id}"
-                    result = "胜利" if record.won else "失败"
-                    minutes, seconds = divmod(record.duration_seconds, 60)
-                    self.result.setText(
-                        f"{result}    ·    {name}    ·    {player.kills} / {player.deaths} / {player.assists}"
-                        f"    ·    {minutes:02}:{seconds:02}"
-                    )
-                    self.result.show()
-                self.hint.setText(c.recording_disabled or (
-                    "可在个人战绩页写入模拟战绩，或点击上方场景开始下一轮。" if c.demo
-                    else "结算信息齐全后将自动保存，可在个人战绩页查看。"))
-            else:
-                self.headline.setText("等待进入游戏")
-                self.hint.setText("点击上方场景，演练不同敌方阵容下的出装选择。" if c.demo else
-                                  "对局开始后，将自动显示双方战况、威胁分析与出装建议。")
+        ended = c.phase == "EndOfGame" and not c.candidate_ids
+        self.summary.setVisible(ended)
+        self.header.setVisible(not ended)
+        self.picker_view.setVisible(not ended)
+        self.team_button.setVisible(bool(live))
+        self.teams.setVisible(bool(live) and self.team_button.isChecked())
+        self.threat.setVisible(bool(live))
+        self._show_top_augments()
+        if ended:
+            self._end()
+        elif c.phase in ("GameStart", "InProgress", "Augment") or c.candidate_ids:
+            self._header(live)
+            # 选人后直接演练三选一时尚无实战快照，仅展示该英雄的出装。
+            if advice is None and (c.phase == "Augment" or c.candidate_ids):
+                player = LivePlayerState(c.hero_id, augment_ids=c.picked_ids)
+                advice = c.recommender.recommend_live_build(LiveMatchState(player))
+        key = (id(c.repo.bundle), advice, c.picked_ids)
+        if key != self._route:
+            self._route = key
+            clear_layout(self.route)
+            if advice:
+                self.route.addWidget(self._build_card(advice, c.picked_ids))
+        if not live or not advice:
             return
-        allies = (live.player, *live.allies)
-        mode = {"ARAM": "大乱斗", "KIWI": "海克斯大乱斗",
-                "CLASSIC": "经典模式"}.get(live.game_mode, live.game_mode or "对局")
-        minute, second = divmod(int(live.elapsed_seconds), 60)
-        self.clock.setText(f"{mode}  {minute:02}:{second:02}")
-        left, right = (sum(p.kills for p in players) for players in (allies, live.enemies))
-        self.score.setText(f"我方 {left} : {right} 敌方")
         threat = advice.threats
         stats = (threat.physical, threat.magic, threat.frontline, threat.healing)
         total = len(live.enemies)
         for bar, number, count in zip(self.threat_bars, self.counts, stats):
             bar.setRange(0, total or 5)
             bar.setValue(count)
-            number.setText(f"{count} / {total} 人" if total else "—")
-        plans = ["补护甲", "补魔抗", "留意穿透与持续输出", "重伤限制回复"]
-        plan = "    ·    ".join(s for s, n, limit in zip(plans, stats, (2, 2, 2, 1)) if n >= limit)
+            number.setText(f"{count}/{total}" if total else "—")
+        plans = ["补护甲", "补魔抗", "补穿透", "补重伤"]
+        plan = " · ".join(s for s, n, limit in zip(plans, stats, (2, 2, 2, 1)) if n >= limit)
         self.strategy.setText(plan or ("按核心路线发育" if total else "等待敌方数据"))
         self.strategy.setToolTip(advice.threat_summary)
+        if self.team_button.isChecked():
+            self._teams(live)
+
+    def _show_top_augments(self):
+        c = self.controller
+        if c.candidate_ids or not c.live_match or c.phase == "EndOfGame":
+            self.top_augments.hide()
+            return
+
+        # 战况轮询时复用四行，仅在影响推荐的输入变化时重排。
+        key = (id(c.repo.bundle), c.repo.band, c.settings.strategy, c.hero_id, c.picked_ids)
+        if key == self._top_key:
+            self.top_augments.setVisible(bool(self.top_rows.count()))
+            return
+        self._top_key = key
+        clear_layout(self.top_rows)
+        stats = c.repo.get_hero_augments(c.hero_id)
+        best = c.recommender.recommend_augments(
+            c.hero_id, (s.augment_id for s in stats if s.games), c.picked_ids, strategy=c.settings.strategy,
+        )[:4]
+        self.top_augments.setVisible(bool(best))
+        if not best:
+            return
+
+        # 低矮窗口先收紧行距，宽松时最多给标题和每条推荐各留 36、47 像素。
+        self.top_augments.setMaximumHeight(36 + 47 * len(best))
+        title = label(f"本英雄优选海克斯 Top {len(best)}", 13, GOLD, True)
+        self.top_rows.addWidget(title, 0, 0, 1, 4)
+        self.top_rows.addWidget(label("平滑胜率", 11, MUTED), 0, 4, Qt.AlignRight)
+        for i in range(1, 5):
+            self.top_rows.setRowStretch(i, int(i <= len(best)))
+        for i, rec in enumerate(best, 1):
+            meta = c.repo.get_augment(rec.augment_id)
+            color = RARITY_COLORS[meta.rarity]
+            tip = f"{meta.name} · {rec.games:,} 场 · 平滑胜率 {rec.smoothed_win_rate:.2%}\n{augment_effect(meta)}"
+            parts = (
+                label(i, 12, GOLD if i == 1 else MUTED, True),
+                IconLabel(c, "augment", rec.augment_id, 30, border_color=color),
+                label(meta.name, 13, TEXT, True, True),
+                label(f"●  {RARITY_NAMES[meta.rarity]}", 12, color),
+                label(f"{rec.smoothed_win_rate:.1%}", 15, CYAN, True),
+            )
+            for column, widget in enumerate(parts):
+                widget.setToolTip(tip)
+                self.top_rows.addWidget(widget, i, column, Qt.AlignVCenter)
+
+    def _header(self, live):
+        c = self.controller
+        identity = (id(c.repo.bundle), c.hero_id)
+        if self._identity != identity:
+            self._identity = identity
+            hero = display_hero(c.repo, c.hero_id)
+            self.portrait.set_icon(c.hero_id)
+            self.name.setText(hero.name if hero else f"英雄 {c.hero_id}")
+        if live:
+            minute, second = divmod(int(live.elapsed_seconds), 60)
+            self.clock.setText(f"{minute:02}:{second:02}")
+            self.clock.setToolTip(live.game_mode)
+            left, right = (sum(p.kills for p in players) for players in ((live.player, *live.allies), live.enemies))
+            self.score.setText(f"{left} : {right}")
+            self.score.setToolTip("我方击杀 / 敌方击杀")
+        else:
+            self.clock.setText("海克斯三选一" if c.candidate_ids or c.phase == "Augment" else "等待对局数据")
+            self.score.clear()
+        self.quick_button.setText(f"快搜 · {len(c.picked_ids)}" if c.picked_ids else "快搜")
+
+    def _end(self):
+        c = self.controller
+        self.headline.setText("模拟结算" if c.demo else "对局结束")
+        self.result.setVisible(bool(c.last_record))
+        if record := c.last_record:
+            player = record.player
+            hero = display_hero(c.repo, player.hero_id)
+            name = hero.name if hero else f"英雄 {player.hero_id}"
+            result = "胜利" if record.won else "失败"
+            minutes, seconds = divmod(record.duration_seconds, 60)
+            self.result.setText(
+                f"{result} · {name} · {player.kills}/{player.deaths}/{player.assists} · {minutes:02}:{seconds:02}"
+            )
+        self.hint.setText(c.recording_disabled or (
+            "可在战绩页手动写入本次演练。" if c.demo else "结算信息齐全后将自动保存，可在战绩页查看。"))
+
+    def _teams(self, live):
+        c = self.controller
+        allies = (live.player, *live.allies)
         for side, (board, team) in enumerate(zip(self.boards, (allies, live.enemies))):
             if board.count() != len(team):
                 clear_layout(board)
@@ -262,77 +382,54 @@ class LiveMatchView(QWidget):
             else:
                 for index, player in enumerate(team):
                     board.itemAt(index).widget().refresh(player)
-        key = (id(c.repo.bundle), advice, live.player.augment_ids)
-        if key != self._route:
-            self._route = key
-            clear_layout(self.route)
-            self.route.addWidget(self._build_card(advice, live.player.augment_ids))
 
     def _build_card(self, advice, augments):
         c = self.controller
         panel = card()
-        layout = QHBoxLayout(panel)
-        layout.setContentsMargins(12, 7, 12, 8)
-        layout.setSpacing(14)
-        core = QVBoxLayout()
-        core.setSpacing(5)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(9, 7, 9, 7)
+        layout.setSpacing(6)
         title = QHBoxLayout()
-        title.addWidget(label("核心三件套", 15, GOLD, True))
-        spells = advice.spell_combo
-        combo = " + ".join(spells.spell_names) if spells else "暂无统计"
-        skills = label(f"召唤师技能   {combo}", 12, MUTED, wrap=True)
-        skills.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        title.addWidget(skills, 1)
-        core.addLayout(title)
+        title.addWidget(label("核心三件套", 13, GOLD, True))
+        title.addStretch()
+        if advice.spell_combo:
+            title.addWidget(label(" + ".join(advice.spell_combo.spell_names), 12, MUTED))
+        layout.addLayout(title)
         path = QHBoxLayout()
-        path.setSpacing(4)
         for iid in advice.core_items:
-            group = QVBoxLayout()
-            group.setSpacing(2)
+            group = QHBoxLayout()
+            group.setSpacing(5)
             done = iid in advice.completed_items
             priority = iid == advice.next_item
             color = CYAN if done else GOLD if priority else MUTED
-            state = "已完成" if done else "下一件" if priority else "待合成"
+            state = "✓ 已完成" if done else "下一件" if priority else "待合成"
             icon = IconLabel(c, "item", iid, 33, border_color=color)
-            group.addWidget(icon, 0, Qt.AlignmentFlag.AlignHCenter)
-            name = label(_item_name(c.repo, iid), 12, TEXT, True, True)
-            name.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            group.addWidget(name, 1)
-            group.addWidget(badge(state, color), 0, Qt.AlignmentFlag.AlignHCenter)
+            group.addWidget(icon)
+            chip = label(state, 12, color, True)
+            chip.setToolTip(_item_name(c.repo, iid))
+            group.addWidget(chip, 1)
             path.addLayout(group, 1)
         if not advice.core_items:
-            path.addWidget(label("暂无核心出装统计", 13, MUTED))
-        core.addLayout(path)
-        links = []
-        for aid in augments:
-            aug = c.repo.get_augment(aid)
-            refs = c.repo.get_augment_items(advice.hero_id, aid)
-            if refs:
-                name = aug.name if aug else f"海克斯 {aid}"
-                links.append(f"{name} → " + "、".join(ref.name for ref in refs))
-        detail = "；".join(links) or ("暂无专属联动装备" if augments else "本局尚未选择海克斯")
-        core.addWidget(label(f"海克斯联动   {detail}", 12, PURPLE if links else MUTED, wrap=True))
-        core.addStretch()
-        layout.addLayout(core, 1)
-        options = QVBoxLayout()
-        options.setSpacing(6)
-        top = QHBoxLayout()
-        top.addWidget(label("针对出装", 15, GOLD, True))
-        top.addStretch()
-        icons = QGridLayout()
-        icons.setSpacing(4)
-        for i, iid in enumerate(advice.optional_items):
-            icon = IconLabel(c, "item", iid, 24)
-            icon.setToolTip(_item_name(c.repo, iid))
-            icons.addWidget(icon, i // 7, i % 7)
-        top.addLayout(icons)
-        options.addLayout(top)
-        # 前两条为威胁概览和核心进度，已在上方单独展示。
-        reasons = advice.reasons[2:]
-        if not reasons:
-            names = "、".join(_item_name(c.repo, iid) for iid in advice.optional_items)
-            reasons = (f"常用备选    {names}" if names else "暂无额外针对装建议",)
-        options.addWidget(label("\n".join(reasons), 13, TEXT, wrap=True))
-        options.addStretch()
-        layout.addLayout(options, 1)
+            path.addWidget(label("暂无核心出装统计", 12, MUTED))
+        layout.addLayout(path)
+
+        links = {ref.item_id for aid in augments for ref in c.repo.get_augment_items(advice.hero_id, aid)}
+        options = [iid for iid in advice.optional_items if iid not in links]
+        for name, color, items in (("针对出装", TEXT, options), ("海克斯联动", PURPLE, sorted(links))):
+            if not items:
+                continue
+            row = QHBoxLayout()
+            row.addWidget(label(name, 12, color, True))
+            icons = QGridLayout()
+            icons.setSpacing(4)
+            for i, iid in enumerate(items):
+                icon = IconLabel(c, "item", iid, 24, border_color=color if iid in links else BORDER)
+                reasons = [reason for reason in advice.reasons[2:] if reason.startswith(icon.toolTip())]
+                if reasons:
+                    icon.setToolTip("\n".join(reasons))
+                icons.addWidget(icon, i // 8, i % 8)
+            row.addLayout(icons)
+            row.addStretch()
+            layout.addLayout(row)
+        panel.setToolTip("\n".join(advice.reasons[1:]))
         return panel

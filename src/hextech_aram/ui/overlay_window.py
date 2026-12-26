@@ -5,28 +5,11 @@ from PySide6.QtGui import QColor, QGuiApplication, QLinearGradient, QPainter, QP
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLayout, QSlider, QVBoxLayout, QWidget
 
 from ..engine import hero_tier
+from .game_hud import threat_tags
 from .theme import (
-    AMBER, CYAN, GOLD, MUTED, RED, TEXT, TIER_COLORS, IconLabel, badge, button, card,
+    AMBER, BAND_NAMES, CYAN, GOLD, MUTED, RED, TEXT, TIER_COLORS, IconLabel, TitleBar, badge, button, card,
     clear_layout, display_hero, emblem, label, swap_badge,
 )
-
-
-class _TitleBar(QWidget):
-    def __init__(self):
-        super().__init__()
-        self.offset = None
-        self.setCursor(Qt.SizeAllCursor)
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self.offset = event.globalPosition().toPoint() - self.window().pos()
-
-    def mouseMoveEvent(self, event):
-        if self.offset is not None:
-            self.window().move(event.globalPosition().toPoint() - self.offset)
-
-    def mouseReleaseEvent(self, event):
-        self.offset = None
 
 
 class OverlayWindow(QFrame):
@@ -40,13 +23,17 @@ class OverlayWindow(QFrame):
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setFixedWidth(304)
         self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setStyleSheet("QPushButton {min-height:18px; padding:2px 6px; font-size:12px;}")
+        self.setStyleSheet("""
+            QFrame#overlay { background: transparent; border: 1px solid transparent; border-radius: 14px; }
+            QPushButton { min-height:18px; padding:2px 6px; font-size:12px; border-radius:9px; }
+        """)
         self.collapsed = False
         layout = QVBoxLayout(self)
         layout.setSizeConstraints(QLayout.SetNoConstraint, QLayout.SetFixedSize)
         layout.setContentsMargins(8, 4, 8, 5)
         layout.setSpacing(4)
-        self.bar = _TitleBar()
+        self.bar = TitleBar()
+        self.bar.setCursor(Qt.SizeAllCursor)
         self.bar.setFixedHeight(27)
         title = QHBoxLayout(self.bar)
         title.setContentsMargins(0, 0, 0, 0)
@@ -54,6 +41,8 @@ class OverlayWindow(QFrame):
         title.addWidget(emblem(20))
         self.heading = label("", 13, GOLD, True)
         title.addWidget(self.heading, 1)
+        self.profile = label("", 11, MUTED)
+        title.addWidget(self.profile)
         self.collapse_button = button("收起")
         self.collapse_button.clicked.connect(self.toggle_collapsed)
         title.addWidget(self.collapse_button)
@@ -68,9 +57,9 @@ class OverlayWindow(QFrame):
         box.setContentsMargins(0, 0, 0, 0)
         box.setSpacing(6)
         line = QFrame()
-        line.setFixedHeight(2)
+        line.setFixedHeight(1)
         line.setStyleSheet("border:none; background:qlineargradient(x1:0,y1:0,x2:1,y2:0,"
-                           "stop:0 #604B31,stop:0.4 #FFD88D,stop:0.72 #BB8C49,stop:1 #443C33);")
+                           "stop:0 #193750,stop:0.36 #51CBCB,stop:0.66 #AD9568,stop:1 #24334B);")
         box.addWidget(line)
         self.ocr_feedback = label("", 12, AMBER, wrap=True)
         self.ocr_feedback.hide()
@@ -117,6 +106,8 @@ class OverlayWindow(QFrame):
 
     def _settings(self):
         c = self.controller
+        strategy = "追胡" if c.settings.strategy == "highroll" else "稳健"
+        self.profile.setText(f"{BAND_NAMES[c.settings.band]} · {strategy}")
         with QSignalBlocker(self.slider):
             self.slider.setValue(round(c.settings.overlay_opacity * 100))
         self.percent.setText(f"{self.slider.value()}%")
@@ -140,15 +131,15 @@ class OverlayWindow(QFrame):
         rect = QRectF(self.rect()).adjusted(.5, .5, -.5, -.5)
         surface = QLinearGradient(rect.topLeft(), rect.bottomRight())
         edge = QLinearGradient(rect.topLeft(), rect.topRight())
-        for offset, fill, border in ((0., "#122942", "#765437"), (.4, "#0B192C", "#FFDA91"),
-                                     (1., "#071121", "#8A6E48")):
+        for offset, fill, border in ((0., "#102B42", "#634C31"), (.4, "#07101E", "#B99B66"),
+                                     (1., "#0C1A30", "#5E4D37")):
             surface.setColorAt(offset, QColor(fill))
             edge.setColorAt(offset, QColor(border))
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.Antialiasing)
             painter.setBrush(surface)
             painter.setPen(QPen(edge, 1))
-            painter.drawRoundedRect(rect, 9, 9)
+            painter.drawRoundedRect(rect, 14, 14)
 
     def showEvent(self, event):
         self.refresh()
@@ -217,24 +208,33 @@ class OverlayWindow(QFrame):
 
     def _augments(self):
         c = self.controller
-        for i, rec in enumerate(c.recommendations):
+        if (len(c.recommendations) == 3 and c.recommendations[0].reasons
+                and all(r.action_label == "建议重随" for r in c.recommendations)):
+            self.content.addWidget(label(c.recommendations[0].reasons[0], 12, AMBER, True, True))
+        for rec in c.recommendations:
             meta = c.repo.get_augment(rec.augment_id)
-            panel = card(rec.is_best)
+            action = rec.action_label or ("首选" if rec.is_best else "可选")
+            if not rec.games:
+                action = "未评级"
+            preferred = action == "首选"
+            panel = card(preferred)
             box = QVBoxLayout(panel)
             box.setContentsMargins(7, 5, 7, 5)
             box.setSpacing(4)
             top = QHBoxLayout()
             top.setSpacing(4)
-            top.addWidget(IconLabel(c, "augment", rec.augment_id, 24, GOLD if rec.is_best else None))
+            top.addWidget(IconLabel(c, "augment", rec.augment_id, 24, GOLD if preferred else None))
             top.addWidget(label(meta.name if meta else str(rec.augment_id), 13, TEXT, True, True), 1)
-            position = f"第 {i+1} 名" if rec.games else "未评级"
-            top.addWidget(badge("TOP PICK" if rec.is_best else position, GOLD if rec.is_best else MUTED))
+            color = GOLD if preferred else RED if action == "建议重随" else CYAN if rec.games else MUTED
+            tag = badge("首选 TOP PICK" if preferred else action, color)
+            tag.setToolTip("\n".join(rec.reasons))
+            top.addWidget(tag)
             if rec.tier:
-                top.addWidget(badge(rec.tier, TIER_COLORS[rec.tier]))
+                top.addWidget(badge(f"{rec.tier} {rec.tier_cn}".strip(), TIER_COLORS[rec.tier]))
             box.addLayout(top)
             row = QHBoxLayout()
             if rec.games:
-                rate = label(f"{rec.smoothed_win_rate:.1%}", 16, GOLD if rec.is_best else TEXT, True)
+                rate = label(f"{rec.smoothed_win_rate:.1%}", 18, GOLD if preferred else TEXT, True)
                 rate.setToolTip("平滑胜率")
                 row.addWidget(rate)
                 delta = label(f"{rec.delta_win_rate:+.1%}", 12, RED if rec.delta_win_rate < 0 else CYAN)
@@ -243,9 +243,9 @@ class OverlayWindow(QFrame):
                 if rec.low_sample:
                     row.addWidget(label("低样本", 12, AMBER))
             else:
-                row.addWidget(label("暂无分段样本", 12, MUTED))
+                row.addWidget(label("当前分段暂无样本", 12, MUTED))
             row.addStretch()
-            pick = button("确认已选", "primary" if rec.is_best else "")
+            pick = button("确认已选", "primary" if preferred else "")
             pick.clicked.connect(lambda checked=False, aid=rec.augment_id: c.confirm_pick(aid))
             row.addWidget(pick)
             self.confirm_buttons.append(pick)
@@ -281,8 +281,19 @@ class OverlayWindow(QFrame):
     def _live(self):
         c = self.controller
         advice = c.build_advice
-        self.content.addWidget(label(advice.threat_summary, 13, AMBER, True, True))
-        self.content.addWidget(label(advice.reasons[1], 13, CYAN, wrap=True))
+        hero = display_hero(c.repo, advice.hero_id)
+        row = QHBoxLayout()
+        row.addWidget(IconLabel(c, "hero", advice.hero_id, 34, CYAN))
+        title = QVBoxLayout()
+        title.setSpacing(1)
+        title.addWidget(label(hero.name if hero else str(advice.hero_id), 14, TEXT, True))
+        threats = label(threat_tags(advice.threats), 12, CYAN, True, True)
+        threats.setToolTip(advice.threat_summary)
+        title.addWidget(threats)
+        row.addLayout(title, 1)
+        self.content.addLayout(row)
+        if not advice.core_items:
+            self.content.addWidget(label("暂无核心出装数据", 12, MUTED))
         for ident in advice.core_items:
             row = QHBoxLayout()
             color = GOLD if ident == advice.next_item else CYAN if ident in advice.completed_items else None
@@ -294,5 +305,14 @@ class OverlayWindow(QFrame):
             elif ident in advice.completed_items:
                 row.addWidget(badge("已完成", CYAN))
             self.content.addLayout(row)
-        for reason in advice.reasons[2:5]:
-            self.content.addWidget(label(reason, 12, MUTED, wrap=True))
+        if advice.optional_items:
+            row = QHBoxLayout()
+            row.addWidget(badge("备选", CYAN))
+            for ident in advice.optional_items[:5]:
+                row.addWidget(IconLabel(c, "item", ident, 26))
+            row.addStretch()
+            self.content.addLayout(row)
+        if advice.reasons[2:]:
+            note = label(advice.reasons[2], 12, MUTED, wrap=True)
+            note.setToolTip("\n".join(advice.reasons[2:]))
+            self.content.addWidget(note)

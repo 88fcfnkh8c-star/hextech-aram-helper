@@ -1,82 +1,16 @@
-"""选人监控。倒计时独立刷新，阵容或分段变化时再重排候补。"""
+"""选人倒计时独立更新，只有阵容、策略或数据变化才重绘建议。"""
 
 from math import ceil
 
-from PySide6.QtCore import QPointF, Qt
-from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF, QRadialGradient
-from PySide6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QVBoxLayout, QWidget
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QVBoxLayout, QWidget
 
 from ...engine.build import first_core_items
 from ...engine.recommender import hero_tier
 from ..theme import (
     AMBER, BORDER, CORE_BUILD_SOURCE, CYAN, GOLD, MUTED, RARITY_COLORS, RED, ROLES, TEXT,
-    TIER_COLORS, IconLabel, badge, button, card, clear_layout, display_hero, label, swap_badge,
+    TIER_COLORS, IconLabel, augment_effect, badge, card, clear_layout, display_hero, label, swap_badge,
 )
-
-
-def _divider():
-    line = QFrame()
-    line.setFixedWidth(1)
-    line.setStyleSheet(f"background: {BORDER}; border: none")
-    return line
-
-
-def _swap_reason(rec):
-    """短板逐项合并成一行，完整分析保留在悬停提示中。"""
-    actions = []
-    for reason in rec.reasons:
-        if reason.startswith(("改善阵容短板", "换人后需留意")):
-            gap = reason.partition("「")[2].rstrip("」").split("，")[-1]
-            actions.append(gap.replace("缺", "补", 1) if reason.startswith("改善") else f"留意{gap}")
-    if actions:
-        return "、".join(actions)
-    if rec.delta_win_rate is None:
-        return "暂无可比胜率"
-    change = "更高" if rec.delta_win_rate > 0 else "更低" if rec.delta_win_rate < 0 else "相同"
-    return f"阵容短板不变，胜率{change}"
-
-
-class _Crest(QWidget):
-    """待机纹章只使用矢量线条，离线和高分屏也能显示。"""
-
-    def __init__(self):
-        super().__init__()
-        self.setFixedSize(230, 140)
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.translate(self.width() / 2, self.height() / 2)
-        glow = QRadialGradient(0, 0, 72)
-        glow.setColorAt(0, QColor(10, 200, 185, 92))
-        glow.setColorAt(1, QColor(10, 200, 185, 0))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(glow)
-        painter.drawEllipse(QPointF(), 72, 72)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        for radius, color in ((60, BORDER), (44, GOLD)):
-            painter.setPen(QColor(color))
-            painter.drawEllipse(QPointF(), radius, radius)
-        for _ in range(6):
-            painter.setPen(QPen(QColor(GOLD), 1.5))
-            painter.drawPolyline(QPolygonF([QPointF(-29, -50), QPointF(29, -50), QPointF(14, -24)]))
-            painter.drawLine(0, -45, 0, -54)
-            painter.setPen(QColor(CYAN))
-            painter.drawLine(-15, -26, 15, -26)
-            painter.drawEllipse(QPointF(0, -60), 2, 2)
-            painter.rotate(60)
-        for _ in range(2):
-            painter.setPen(QColor(GOLD))
-            painter.drawLine(67, 0, 110, 0)
-            painter.setPen(QColor(BORDER))
-            painter.drawLine(65, -6, 92, -6)
-            painter.drawLine(65, 6, 92, 6)
-            painter.rotate(180)
-        painter.setPen(QPen(QColor(CYAN), 2))
-        painter.setBrush(QColor(10, 200, 185, 110))
-        painter.drawPolygon(QPolygonF([QPointF(0, -20), QPointF(13, 0), QPointF(0, 20), QPointF(-13, 0)]))
-        painter.drawLine(0, -20, 0, 20)
-        painter.end()
 
 
 class ChampSelectView(QWidget):
@@ -84,132 +18,42 @@ class ChampSelectView(QWidget):
         super().__init__(parent)
         self.controller = controller
         self._displayed = None
-        self._compact = False
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(8)
+        root.setSpacing(7)
         header = QHBoxLayout()
-        header.addWidget(label("选人监控", 19, TEXT, True))
-        self.clock = label("", 13, GOLD, True)
-        header.addSpacing(4)
-        header.addWidget(self.clock)
+        header.addWidget(label("英雄选择", 13, GOLD, True))
         header.addStretch()
-        self.scenarios = QWidget()
-        actions = QHBoxLayout(self.scenarios)
-        actions.setContentsMargins(0, 0, 0, 0)
-        actions.addWidget(label("演练阵容", 13, MUTED))
-        self.mage_button = button("五法师")
-        self.marksman_button = button("五射手")
-        self.balanced_button = button("均衡阵容")
-        for btn, mode in ((self.mage_button, "mage"), (self.marksman_button, "marksman"),
-                          (self.balanced_button, "balanced")):
-            btn.clicked.connect(lambda checked=False, key=mode: controller.demo_select(key))
-            actions.addWidget(btn)
-        header.addWidget(self.scenarios)
+        self.clock = label("", 12, CYAN, True)
+        header.addWidget(self.clock)
         root.addLayout(header)
         self.content = QVBoxLayout()
-        self.content.setSpacing(8)
+        self.content.setSpacing(7)
         root.addLayout(self.content)
         root.addStretch()
         controller.select_changed.connect(self.refresh)
-        controller.mode_changed.connect(self.refresh)
+        controller.strategy_changed.connect(self.refresh)
         self.refresh()
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        # 以窗口宽度判断，避免滚动条出现或消失时触发重复重排。
-        compact = self.window().width() < 920
-        if compact != self._compact:
-            self._compact = compact
-            self.layout().setSpacing(6 if compact else 8)
-            self.content.setSpacing(6 if compact else 8)
-            self.refresh()
 
     def refresh(self):
         c = self.controller
-        self.scenarios.setVisible(c.demo)
         state = c.champ_select
         self.clock.setText(
-            f"剩余 {ceil(state.remaining_seconds)} 秒  ·  可重随 {state.rerolls} 次" if state else ""
+            f"可重随 {state.rerolls} 次  ·  剩余 {ceil(state.remaining_seconds)} 秒" if state else ""
         )
         lineup = (state.hero_id, state.ally_hero_ids, state.bench) if state else None
-        key = (id(c.repo.bundle), c.repo.band, c.demo, lineup, self._compact)
+        key = (id(c.repo.bundle), c.repo.band, c.settings.strategy, lineup)
         if self._displayed == key:
             return
         self._displayed = key
         clear_layout(self.content)
-        if not state:
-            self._standby()
-            return
-        if state.hero_id:
+        if state and state.hero_id:
             self.content.addWidget(self._hero_card(state.hero_id))
         else:
-            self.content.addWidget(label("等待分配英雄", 17, GOLD, True))
-        if c.champ_advice:
+            self.content.addWidget(label("等待分配英雄", 15, MUTED, True))
+        if state and c.champ_advice:
             self.content.addWidget(self._team_card(state, c.champ_advice))
             self.content.addWidget(self._bench_card(c.champ_advice))
-
-    def _standby(self):
-        c = self.controller
-        empty = card(highlight=True)
-        row = QHBoxLayout(empty)
-        row.setContentsMargins(20, 12, 20, 12)
-        box = QVBoxLayout()
-        box.setSpacing(12)
-        box.addWidget(label("等待进入选人阶段", 19, GOLD, True))
-        tip = ("点击右上方的演练阵容，比较不同组合的短板与换人建议。" if c.demo else
-               "进入英雄联盟选人界面后，将自动分析当前英雄、己方阵容与候补池。")
-        box.addWidget(label(tip, 14, TEXT, wrap=True))
-        actions = QHBoxLayout()
-        if not c.demo:
-            start = button("演练选人", "accent")
-            start.clicked.connect(lambda: c.set_demo(True))
-            actions.addWidget(start)
-        picker = button("海克斯三选一  →")
-        picker.clicked.connect(lambda: c.navigate.emit(1))
-        actions.addWidget(picker)
-        actions.addStretch()
-        box.addLayout(actions)
-        row.addLayout(box, 1)
-        row.addWidget(_Crest())
-        self.content.addWidget(empty)
-
-        # 待机期间展示真实统计，避免将推荐的英雄误认为已选阵容。
-        preview = card()
-        layout = QVBoxLayout(preview)
-        layout.setContentsMargins(14, 10, 14, 14)
-        layout.setSpacing(12)
-        title = QHBoxLayout()
-        heading = "当前样本胜率前五" if c.repo.using_fallback else "当前分段胜率前五"
-        title.addWidget(label(heading, 16, GOLD, True))
-        title.addStretch()
-        more = button("查看英雄胜率榜  →")
-        more.clicked.connect(lambda: c.navigate.emit(3))
-        title.addWidget(more)
-        layout.addLayout(title)
-        leaders = QHBoxLayout()
-        heroes = sorted(c.repo.list_heroes(), key=lambda h: h.win_rate, reverse=True)
-        center = Qt.AlignmentFlag.AlignHCenter
-        for rank, hero in enumerate(heroes[:5], 1):
-            if rank > 1:
-                leaders.addWidget(_divider())
-            col = QVBoxLayout()
-            col.setSpacing(4)
-            tier = hero_tier(hero.win_rate)
-            col.addWidget(IconLabel(c, "hero", hero.hero_id, 50, border_color=TIER_COLORS[tier]), 0, center)
-            title = QHBoxLayout()
-            title.setSpacing(4)
-            name = label(hero.name, 13, TEXT, True, True)
-            name.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            title.addWidget(name)
-            title.addWidget(badge(tier, TIER_COLORS[tier]))
-            col.addLayout(title)
-            col.setAlignment(title, center)
-            col.addWidget(label(f"{hero.win_rate:.2%}", 20, CYAN, True), 0, center)
-            col.addWidget(label(f"登场率  {hero.pick_rate:.2%}", 12, MUTED), 0, center)
-            leaders.addLayout(col, 1)
-        layout.addLayout(leaders)
-        self.content.addWidget(preview)
 
     def _hero_card(self, hero_id):
         c = self.controller
@@ -217,182 +61,134 @@ class ChampSelectView(QWidget):
         stat = repo.get_hero(hero_id)
         hero = stat or display_hero(repo, hero_id)
         panel = card(highlight=True)
-        row = QHBoxLayout(panel)
-        pad = 6 if self._compact else 9
-        row.setContentsMargins(12, pad, 12, pad)
-        row.setSpacing(10)
-        identity = QVBoxLayout()
-        identity.setSpacing(4)
-        summary = QHBoxLayout()
-        tier = hero_tier(stat.win_rate) if stat else None
-        size = 40 if self._compact else 46
-        summary.addWidget(IconLabel(c, "hero", hero_id, size, border_color=TIER_COLORS.get(tier, GOLD)))
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(10, 9, 10, 9)
+        layout.setSpacing(7)
+        row = QHBoxLayout()
+        row.setSpacing(7)
+        row.addWidget(IconLabel(c, "hero", hero_id, 48, border_color=GOLD))
         names = QVBoxLayout()
-        names.setSpacing(1)
+        names.setSpacing(0)
         names.addWidget(label(hero.name if hero else f"英雄 {hero_id}", 16, TEXT, True, True))
-        names.addWidget(label(hero.title if hero else "暂无英雄资料", 12, MUTED, wrap=True))
-        summary.addLayout(names, 1)
-        if tier:
-            summary.addWidget(badge(tier, TIER_COLORS[tier]))
-        identity.addLayout(summary)
+        names.addWidget(label(hero.title if hero else "暂无英雄资料", 11, MUTED, wrap=True))
+        row.addLayout(names, 1)
         if stat:
-            stats = QHBoxLayout()
-            for name, value, color in (("胜率", stat.win_rate, CYAN), ("登场率", stat.pick_rate, GOLD)):
-                group = QVBoxLayout()
-                group.setSpacing(0)
-                group.addWidget(label(f"{value:.2%}", 20, color, True))
-                group.addWidget(label(name, 12, MUTED))
-                stats.addLayout(group)
-            identity.addLayout(stats)
-            identity.addWidget(label(f"排名  #{stat.rank}    ·    {stat.games:,} 场", 12, MUTED))
+            tier = hero_tier(stat.win_rate)
+            row.addWidget(badge(tier, TIER_COLORS[tier]))
+            metrics = QVBoxLayout()
+            metrics.setSpacing(0)
+            metrics.addWidget(label(f"{stat.win_rate:.1%}", 21, CYAN, True), 0, Qt.AlignRight)
+            metrics.addWidget(label(f"登场率 {stat.pick_rate:.1%}", 11, MUTED), 0, Qt.AlignRight)
+            row.addLayout(metrics)
         else:
-            identity.addWidget(label("当前分段暂无统计", 13, MUTED))
-        row.addLayout(identity, 29)
-        row.addWidget(_divider())
-        build = QVBoxLayout()
-        build.setSpacing(3)
-        heading = QHBoxLayout()
-        heading.addWidget(label("核心三件套", 15, GOLD, True))
-        heading.addStretch()
-        build.addLayout(heading)
+            row.addWidget(label("暂无统计", 12, MUTED))
+        layout.addLayout(row)
+        build = QHBoxLayout()
+        build.setSpacing(5)
         core = first_core_items(repo, hero_id)
-        if core:
-            source = label("优先前 5%" if self._compact else "优先前 5% · 样本不足时用全体", 12, MUTED)
-            source.setToolTip(CORE_BUILD_SOURCE)
-            heading.addWidget(source)
-            items = QHBoxLayout()
-            items.setSpacing(4)
-            for iid in core:
-                item = repo.get_item(iid)
-                col = QVBoxLayout()
-                col.setSpacing(2)
-                col.addWidget(IconLabel(c, "item", iid, 28 if self._compact else 32), 0, Qt.AlignmentFlag.AlignHCenter)
-                name = label(item.name if item else str(iid), 12, TEXT, wrap=True)
-                name.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
-                col.addWidget(name, 1)
-                items.addLayout(col, 1)
-            build.addLayout(items)
-        else:
-            build.addWidget(label("暂无成套出装数据", 13, MUTED))
+        heading = label("核心三件套" if core else "暂无出装样本", 12, GOLD, True)
+        heading.setToolTip(CORE_BUILD_SOURCE)
+        build.addWidget(heading)
+        for iid in core:
+            icon = IconLabel(c, "item", iid, 30)
+            icon.setToolTip(f"{icon.toolTip()}\n{CORE_BUILD_SOURCE}")
+            build.addWidget(icon)
         spells = repo.get_hero_spells(hero_id)
-        combo = " + ".join(spells[0].spell_names) if spells else "暂无统计"
-        build.addWidget(label(f"召唤师技能   {combo}", 12, TEXT, wrap=True))
-        row.addLayout(build, 38)
-        row.addWidget(_divider())
-        popular = QVBoxLayout()
-        popular.setSpacing(4)
-        title = QHBoxLayout()
-        title.addWidget(label("热门海克斯", 15, GOLD, True))
-        title.addStretch()
-        title.addWidget(label("胜率", 12, MUTED))
-        popular.addLayout(title)
-        augments = repo.get_hero_augments(hero_id)[:3]
-        if not augments:
-            popular.addWidget(label("暂无海克斯数据", 13, MUTED))
-        for entry in augments:
-            aug = repo.get_augment(entry.augment_id)
-            if not aug:
-                continue
-            line = QHBoxLayout()
-            size = 24 if self._compact else 26
-            line.addWidget(IconLabel(c, "augment", entry.augment_id, size, border_color=RARITY_COLORS[aug.rarity]))
-            name = label(aug.name, 13, RARITY_COLORS[aug.rarity], True, True)
-            name.setToolTip(f"{entry.games:,} 场   ·   {aug.summary or aug.description}")
-            line.addWidget(name, 1)
-            line.addWidget(label(f"{entry.win_rate:.2%}", 13, TEXT, True))
-            popular.addLayout(line)
-        row.addLayout(popular, 31)
+        combo = " + ".join(spells[0].spell_names) if spells else "暂无技能样本"
+        skills = label(combo, 12, TEXT, wrap=True)
+        skills.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        skills.setToolTip("召唤师技能")
+        build.addWidget(skills, 1)
+        layout.addLayout(build)
+
+        stats = repo.get_hero_augments(hero_id)
+        best = c.recommender.recommend_augments(
+            hero_id, (e.augment_id for e in stats if e.games), strategy=c.settings.strategy,
+        )[:3]
+        if best:
+            augments = QHBoxLayout()
+            augments.setSpacing(4)
+            for rec in best:
+                meta = repo.get_augment(rec.augment_id)
+                color = RARITY_COLORS[meta.rarity]
+                chip = label(meta.name, wrap=True)
+                chip.setAlignment(Qt.AlignCenter)
+                chip.setStyleSheet(
+                    f"color:{color}; border-radius:9px; background:#20{color[1:]};"
+                    "font-size:12px; font-weight:600; padding:3px 4px;"
+                )
+                chip.setToolTip(f"优选海克斯 · 平滑胜率 {rec.smoothed_win_rate:.2%}\n"
+                                f"{augment_effect(meta)}")
+                augments.addWidget(chip, 1)
+            layout.addLayout(augments)
         return panel
 
     def _team_card(self, state, advice):
         c = self.controller
         panel = card()
-        layout = QVBoxLayout(panel)
-        pad = 6 if self._compact else 8
-        layout.setContentsMargins(12, pad, 12, pad)
-        layout.setSpacing(4 if self._compact else 6)
-        header = QHBoxLayout()
-        header.addWidget(label("己方阵容", 15, GOLD, True))
-        header.addSpacing(4)
-        roles = [f"{ROLES[role]} {n}" for role, n in advice.composition.items() if n]
-        header.addWidget(label("   ".join(roles), 12, MUTED, wrap=True), 1)
-        if advice.weaknesses:
-            header.addWidget(badge("  ·  ".join(advice.weaknesses), AMBER))
-        else:
-            header.addWidget(badge("暂无明显短板", CYAN))
-        layout.addLayout(header)
-        team = QHBoxLayout()
+        row = QHBoxLayout(panel)
+        row.setContentsMargins(8, 6, 8, 6)
+        row.setSpacing(4)
         ids = [state.hero_id, *state.ally_hero_ids]
         for index, hid in enumerate((ids + [None] * 5)[:5]):
-            member = QHBoxLayout()
-            member.setSpacing(5)
-            if hid:
-                hero = display_hero(c.repo, hid)
-                member.addWidget(IconLabel(c, "hero", hid, 32, border_color=BORDER if index else CYAN))
-                lines = QVBoxLayout()
-                lines.setSpacing(0)
-                name = hero.name if hero else f"英雄 {hid}"
-                lines.addWidget(label(name, 13, CYAN if not index else TEXT, True, True))
-                tags = "·".join(ROLES[t] for t in hero.tags if t in ROLES) if hero else ""
-                lines.addWidget(label(("我 · " if not index else "") + tags, 11, MUTED, wrap=True))
-                member.addLayout(lines, 1)
+            icon = IconLabel(c, "hero", hid, 30, border_color=BORDER if index else CYAN)
+            hero = display_hero(c.repo, hid) if hid else None
+            if hero:
+                role = " · ".join(ROLES[t] for t in hero.tags if t in ROLES)
+                icon.setToolTip(("我 · " if not index else "") + f"{hero.name}  {role}")
             else:
-                member.addWidget(label("等待选择", 13, MUTED))
-            team.addLayout(member, 1)
-        layout.addLayout(team)
+                icon.setToolTip("等待选择")
+            row.addWidget(icon)
+        row.addStretch()
+        gaps = QGridLayout()
+        gaps.setSpacing(3)
+        gap_columns = 2 if len(advice.weaknesses) == 3 else 1
+        for i, reason in enumerate(advice.weaknesses):
+            short = reason.split("，")[0].replace("过于", "过")
+            chip = badge(short, AMBER)
+            chip.setToolTip(reason)
+            gaps.addWidget(chip, i // gap_columns, i % gap_columns, 1, 2 if i == 2 else 1, Qt.AlignRight)
+        if not advice.weaknesses:
+            gaps.addWidget(badge("阵容均衡", CYAN), 0, 0)
+        row.addLayout(gaps)
         return panel
 
     def _bench_card(self, advice):
         c = self.controller
         panel = card()
         layout = QVBoxLayout(panel)
-        pad = 6 if self._compact else 9
-        layout.setContentsMargins(12, pad, 12, pad)
-        layout.setSpacing(4 if self._compact else 6)
+        layout.setContentsMargins(8, 8, 8, 3)
+        layout.setSpacing(0)
         title = QHBoxLayout()
-        title.addWidget(label("候补池推荐", 15, GOLD, True))
-        title.addSpacing(4)
-        title.addWidget(label("综合胜率与阵容短板排序", 12, MUTED))
+        title.addWidget(label("候补池推荐", 13, GOLD, True))
         title.addStretch()
-        picker = button("海克斯三选一  →")
-        picker.clicked.connect(self._open_picker)
-        title.addWidget(picker)
+        title.addWidget(label("胜率  ·  相对当前英雄涨跌", 11, MUTED))
         layout.addLayout(title)
         if not advice.bench:
-            layout.addWidget(label("候补池暂无可替换的英雄", 14, MUTED))
-            return panel
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(3 if self._compact else 7)
-        for col, weight in enumerate((17, 9, 12, 13, 49), 2):
-            grid.setColumnStretch(col, weight)
-        for col, name in enumerate(("序", "", "英雄", "梯队", "胜率", "胜率差", "推荐理由", "换人建议")):
-            heading = label(name, 12, MUTED)
-            if col == 5:
-                heading.setToolTip("相对当前英雄的胜率差，单位为百分点")
-            grid.addWidget(heading, 0, col)
-        for rank, rec in enumerate(advice.bench, 1):
+            layout.addWidget(label("候补池暂无可替换的英雄", 13, MUTED))
+        for rec in advice.bench:
+            row = QWidget()
+            row.setMinimumHeight(47)
+            row.setToolTip("\n".join(rec.reasons))
+            layout.addWidget(row)
+            line = QHBoxLayout(row)
+            line.setContentsMargins(0, 3, 0, 3)
+            line.setSpacing(5)
             hid = rec.target_hero_id
             hero = display_hero(c.repo, hid)
-            grid.addWidget(label(f"{rank:02d}", 13, GOLD if rank <= 3 else MUTED, True), rank, 0)
             tier_color = TIER_COLORS.get(rec.target_tier, MUTED)
-            grid.addWidget(IconLabel(c, "hero", hid, 24 if self._compact else 30, border_color=tier_color), rank, 1)
-            grid.addWidget(label(hero.name if hero else f"英雄 {hid}", 13, TEXT, True), rank, 2)
-            grid.addWidget(badge(rec.target_tier or "—", tier_color), rank, 3)
+            avatar = IconLabel(c, "hero", hid, 32, border_color=tier_color)
+            avatar.setToolTip(row.toolTip())
+            line.addWidget(avatar)
+            line.addWidget(label(hero.name if hero else f"英雄 {hid}", 13, TEXT, True, True), 1)
+            line.addWidget(badge(rec.target_tier or "—", tier_color))
             rate = rec.target_win_rate
-            grid.addWidget(label("—" if rate is None else f"{rate:.2%}", 13), rank, 4)
+            line.addWidget(label("—" if rate is None else f"{rate:.1%}", 14, TEXT, True))
             delta = rec.delta_win_rate
             color = MUTED if not delta else CYAN if delta > 0 else RED
-            grid.addWidget(label("—" if delta is None else f"{delta * 100:+.2f}", 13, color, True), rank, 5)
-            why = label(_swap_reason(rec), 12, TEXT, wrap=True)
-            why.setToolTip("\n".join(rec.reasons))
-            grid.addWidget(why, rank, 6)
-            grid.addWidget(swap_badge(rec), rank, 7)
-        layout.addLayout(grid)
+            diff = label("—" if delta is None else f"{delta:+.1%}", 12, color, True)
+            diff.setMinimumWidth(49)
+            diff.setAlignment(Qt.AlignCenter)
+            line.addWidget(diff)
+            line.addWidget(swap_badge(rec))
         return panel
-
-    def _open_picker(self):
-        c = self.controller
-        if c.champ_select and c.champ_select.hero_id:
-            c.set_hero(c.champ_select.hero_id)
-        c.navigate.emit(1)

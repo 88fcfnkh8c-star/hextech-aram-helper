@@ -11,7 +11,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QByteArray, QPoint, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QPushButton
+from PySide6.QtWidgets import QApplication, QDialog, QLabel, QPushButton
 
 from hextech_aram.config import AppSettings, DEFAULT_OCR_REGIONS
 from hextech_aram.data.repository import DataRepository
@@ -19,6 +19,7 @@ from hextech_aram.monitor import MatchSnapshot
 from hextech_aram.ui import theme
 from hextech_aram.ui.app_controller import AppController
 from hextech_aram.ui.hotkeys import GlobalHotkeys, parse_hotkey
+from hextech_aram.ui.main_window import MainWindow
 from hextech_aram.ui.region_calibrator import RegionCalibrator
 from hextech_aram.ui.views.settings_view import SettingsView
 
@@ -156,6 +157,62 @@ def controller(app, tmp_path):
         c.shutdown()
 
 
+def test_live_top_augments_follow_rankings_and_yield_to_choices(controller, app, monkeypatch):
+    theme.apply_theme(app)
+    c = controller
+    c.set_demo(True)
+    c.set_hero(1)
+    c.demo_live()
+    window = MainWindow(c, register_hotkeys=False)
+    panel = window.match_view.live_view.top_augments
+
+    def check_rows():
+        app.processEvents()
+        assert panel.isVisible()
+        icons = [icon for icon in panel.findChildren(theme.IconLabel) if icon.isVisible()]
+        labels = [widget for widget in panel.findChildren(QLabel) if widget.isVisible()]
+        texts = {widget.text() for widget in labels}
+        assert {"本英雄优选海克斯 Top 4", "平滑胜率"} <= texts
+        stats = c.repo.get_hero_augments(c.hero_id)
+        expected = c.recommender.recommend_augments(
+            c.hero_id, [s.augment_id for s in stats if s.games], c.picked_ids, strategy=c.settings.strategy,
+        )[:4]
+        assert len(icons) == 4
+        for icon, rec in zip(icons, expected):
+            meta = c.repo.get_augment(rec.augment_id)
+            assert (icon.kind, icon.ident) == ("augment", rec.augment_id)
+            assert {meta.name, f"{rec.smoothed_win_rate:.1%}"} <= texts
+            assert any("●" in label.text() and theme.RARITY_NAMES[meta.rarity] in label.text()
+                       and theme.RARITY_COLORS[meta.rarity] in label.styleSheet() for label in labels)
+        return icons
+
+    try:
+        window.show()
+        icons = check_rows()
+        area = window.match_view.currentWidget()
+        assert area.horizontalScrollBar().maximum() == area.verticalScrollBar().maximum() == 0
+        c.live_changed.emit()
+        assert check_rows() == icons
+        c.set_candidates([icon.ident for icon in icons[:3]])
+        assert not panel.isVisible()
+        c.confirm_pick(icons[0].ident)
+        assert not c.candidate_ids and c.picked_ids
+        assert all(icon.ident not in c.picked_ids for icon in check_rows())
+        c.set_band("high")
+        check_rows()
+        c.set_hud_preference("strategy", "highroll")
+        check_rows()
+        monkeypatch.setitem(c.repo.bundle.bands["casual"].hero_augments, c.hero_id, [])
+        c.set_band("casual")
+        assert not panel.isVisible()
+        c.set_band("all")
+        check_rows()
+        c.demo_end()
+        assert not panel.isVisible()
+    finally:
+        window.quit_application()
+
+
 def test_three_hotkeys_dispatch_persist_swap_and_rollback(controller, monkeypatch):
     c = controller
     c.set_demo(True)
@@ -214,6 +271,55 @@ def test_visibility_settings_and_three_way_conflict_validation(controller):
         show_overlay_on_game_start=True, restore_main_on_game_end=False, close_to_tray=False)
 
 
+def test_hud_controls_and_independent_legacy_ocr(controller):
+    c = controller
+    view = SettingsView(c)
+    reranked = Mock()
+    c.strategy_changed.connect(reranked)
+    try:
+        assert view.strategy.currentText() == "稳健上分"
+        assert view.hud_auto_scan.isChecked() and not view.auto_ocr.isChecked()
+        for combo, value in ((view.strategy, "highroll"), (view.hud_label_position, "inside_top"),
+                             (view.hud_background_mode, "solid"), (view.corner_position, "top_left")):
+            combo.setCurrentIndex(combo.findData(value))
+        reranked.assert_called_once()
+        view.auto_ocr.click()
+        assert view.hud_auto_scan.isChecked()
+        for check in (view.hud_auto_scan, view.hud_overlay_enabled, view.corner_trigger_enabled, view.dock_to_client):
+            check.click()
+        assert not view.hud_label_position.isEnabled() and not view.corner_position.isEnabled()
+        assert AppSettings.load(c.settings_path) == AppSettings(
+            strategy="highroll", hud_auto_scan=False, hud_overlay_enabled=False,
+            hud_label_position="inside_top", hud_background_mode="solid",
+            corner_trigger_enabled=False, corner_position="top_left", dock_to_client=False, auto_ocr=True)
+    finally:
+        view.close()
+
+
+def test_peek_hotkey_conflict_and_global_key_takeover(controller):
+    c = controller
+    c.set_demo(True)
+    c.start(register_hotkeys=False)
+    view = SettingsView(c)
+    try:
+        key = view.peek_hotkey
+        assert [key.itemData(i) for i in range(key.count())] == [""] + [f"F{i}" for i in range(1, 12)]
+        key.setCurrentIndex(key.findData("F8"))
+        assert "F8" in view.hud_hint.text()
+        assert key.currentData() == c.settings.peek_hotkey == "F1"
+        key.setCurrentIndex(key.findData(""))
+        assert not AppSettings.load(c.settings_path).peek_hotkey
+        key.setCurrentIndex(key.findData("F11"))
+        assert "F8" not in view.hud_hint.text() and AppSettings.load(c.settings_path).peek_hotkey == "F11"
+        view.ocr_hotkey.setText("Ctrl+F11")
+        QTest.keyClick(view.ocr_hotkey, Qt.Key_Return)
+        assert key.currentData() == "" and "全局热键" in view.hud_hint.text()
+        saved = AppSettings.load(c.settings_path)
+        assert saved.ocr_hotkey == "Ctrl+F11" and not saved.peek_hotkey
+    finally:
+        view.close()
+
+
 def test_retry_unchanged_hotkeys_after_startup_conflict(controller, monkeypatch):
     c = controller
     c.set_demo(True)
@@ -240,7 +346,7 @@ def test_retry_unchanged_hotkeys_after_startup_conflict(controller, monkeypatch)
         view.close()
 
 
-@pytest.mark.parametrize("finish", ["EndOfGame", "ChampSelect"])
+@pytest.mark.parametrize("finish", ["EndOfGame", "ChampSelect", "Lobby"])
 def test_game_visibility_once_per_real_match(controller, finish):
     c = controller
     visibility, overlays = [], []
@@ -270,7 +376,7 @@ def test_game_visibility_once_per_real_match(controller, finish):
     assert not c.in_game and visibility == [True, False, True] and len(overlays) == 3
 
 
-@pytest.mark.parametrize("finish", ["EndOfGame", "ChampSelect"])
+@pytest.mark.parametrize("finish", ["EndOfGame", "ChampSelect", "Lobby"])
 def test_game_end_keeps_previously_hidden_main_window_hidden(controller, finish):
     c = controller
     changes = []

@@ -7,6 +7,8 @@ from unicodedata import normalize
 
 from ..models import AugmentMeta
 
+HIGH_CONFIDENCE = 0.85
+
 
 def normalize_text(text: str) -> str:
     return "".join(ch for ch in normalize("NFKC", text).casefold() if ch.isalnum())
@@ -36,7 +38,7 @@ class AugmentMatch:
 
     @property
     def low_confidence(self) -> bool:
-        return self.score < 0.85
+        return self.score < HIGH_CONFIDENCE
 
 
 def _score(name: str, text: str, lines: set[str]) -> float:

@@ -133,7 +133,7 @@ def test_release_api_and_hash_selection(kind, source, endpoint):
         doc["assets"].append({"name": name + ".sha256", "browser_download_url": URL + ".sha256"})
     server = Server({endpoint: doc, URL + ".sha256": f"{digest.upper()}  {name}\n".encode()})
     service = AppUpdater(session=server)
-    assert service.check_for_update(source) == ReleaseInfo(
+    assert service.check_for_update(source, "0.3.1") == ReleaseInfo(
         "0.4.0", "稳定版", doc["body"], URL, digest, 314,
         doc["html_url"], kind, doc["published_at"],
     )
@@ -141,23 +141,24 @@ def test_release_api_and_hash_selection(kind, source, endpoint):
     server.calls.clear()
     assert service.check_for_update(endpoint, "0.4.0") is None
     assert server.calls == [endpoint]
+    assert service.check_for_update(endpoint) is None
 
 
 def test_manifest_and_optional_sha():
     doc = {"version": "v0.4.0", "notes": "优化体验", "download_url": URL, "size_bytes": 54,
            "html_url": "https://example.org/1", "sha256": "A" * 64}
     service = AppUpdater(session=Server({MANIFEST: doc}))
-    assert service.check_for_update(MANIFEST) == ReleaseInfo(
+    assert service.check_for_update(MANIFEST, "0.3.1") == ReleaseInfo(
         "0.4.0", "v0.4.0", "优化体验", URL, "a" * 64, 54, doc["html_url"],
     )
     doc["sha256"] = "错"
     with pytest.raises(UpdateError, match="SHA-256"):
-        service.check_for_update(MANIFEST)
+        service.check_for_update(MANIFEST, "0.3.1")
     del doc["sha256"]
-    assert service.check_for_update(MANIFEST).sha256 == ""
+    assert service.check_for_update(MANIFEST, "0.3.1").sha256 == ""
     for key in ("download_url", "html_url"):
         with pytest.raises(UpdateError, match="地址"):
-            AppUpdater(Server({MANIFEST: {**doc, key: "file:///x"}})).check_for_update(MANIFEST)
+            AppUpdater(Server({MANIFEST: {**doc, key: "file:///x"}})).check_for_update(MANIFEST, "0.3.1")
 
 
 @pytest.mark.parametrize("source,prior,success", [

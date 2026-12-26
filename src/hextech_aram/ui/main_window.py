@@ -1,70 +1,82 @@
-"""桌面应用外壳、六个导航页与独立浮窗的生命周期。"""
+"""无边框伴侣窗、内联导航、设置与托盘生命周期。"""
 
-from PySide6.QtCore import QPoint, QSignalBlocker, QSize, Qt, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap, QPolygon
+from PySide6.QtCore import QPointF, QSignalBlocker, QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QMainWindow,
-    QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QScrollArea, QSizePolicy, QStackedWidget,
-    QSystemTrayIcon, QVBoxLayout, QWidget,
+    QApplication, QDialog, QFrame, QGraphicsDropShadowEffect, QHBoxLayout, QMainWindow, QMenu,
+    QMessageBox, QPlainTextEdit, QProgressBar, QSizePolicy, QStackedWidget, QSystemTrayIcon,
+    QVBoxLayout, QWidget,
 )
 
 from ..config import APP_VERSION, FROZEN, is_safe_url
+from ..monitor.window_tracker import find_lol_game_window
 from .app_controller import AppController
+from .game_hud import _desktop_area
+from .hud_monitor import HudMonitor
 from .overlay_window import OverlayWindow
 from .region_calibrator import RegionCalibrator
 from .theme import (
-    BAND_NAMES, CYAN, GOLD, MUTED, PHASES, TEXT, apply_theme, apply_windows_dark_titlebar,
-    badge, brand_icon, button, emblem, label,
+    AMBER, BAND_NAMES, CYAN, GOLD, MUTED, PHASES, TEXT, TitleBar, apply_theme, brand_icon,
+    button, emblem, label, segments,
 )
-from .views.augment_picker_view import AugmentPickerView
-from .views.champ_select_view import ChampSelectView
 from .views.history_view import HistoryView, MatchDialog
-from .views.live_match_view import LiveMatchView
-from .views.settings_view import SettingsView
+from .views.match_view import MatchView
+from .views.settings_view import SettingsDialog
 from .views.tier_list_view import TierListView
 
-_PAGES = (("选人监控", ChampSelectView), ("海克斯推荐", AugmentPickerView),
-          ("局内监控", LiveMatchView), ("英雄胜率榜", TierListView),
-          ("个人战绩", HistoryView), ("设置与数据", SettingsView))
-_MINIMUM = QSize(820, 540)
+_MINIMUM = QSize(356, 540)
+_NARROW, _WIDE = 384, 760
 
 
-def _symbol(index):
-    pixmap = QPixmap(72, 72)
+def _symbol(name):
+    """在不同 DPI 和字体环境下绘制一致的线性窗口图标。"""
+    pixmap = QPixmap(60, 60)
     pixmap.fill(Qt.transparent)
-    p = QPainter(pixmap)
-    p.scale(3, 3)
-    p.setRenderHint(QPainter.Antialiasing)
-    p.setPen(QPen(QColor(GOLD), 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-
-    def path(*points):
-        p.drawPolyline(QPolygon([QPoint(x, y) for x, y in points]))
-
-    if index == 0:
-        p.drawEllipse(8, 3, 8, 8)
-        path((3, 20), (5, 15), (12, 13), (19, 15), (21, 20))
-    elif index == 1:
-        path((8, 6), (12, 2), (16, 6), (12, 10), (8, 6))
-        path((2, 13), (6, 9), (10, 13), (6, 19), (2, 13))
-        path((14, 13), (18, 9), (22, 13), (18, 19), (14, 13))
-    elif index == 2:
-        path((2, 13), (6, 13), (10, 4), (14, 20), (17, 10), (19, 13), (22, 13))
-    elif index == 3:
-        path((3, 20), (3, 12), (8, 12), (8, 5), (15, 5), (15, 9), (21, 9), (21, 20), (3, 20))
-        p.drawLine(8, 12, 8, 20)
-        p.drawLine(15, 9, 15, 20)
-    elif index == 4:
-        p.drawEllipse(3, 3, 18, 18)
-        path((12, 7), (12, 12), (16, 15))
-    else:
-        path((12, 1), (21, 6), (21, 17), (12, 23), (3, 17), (3, 6), (12, 1))
-        if index == 5:
-            p.drawEllipse(8, 8, 8, 8)
+    with QPainter(pixmap) as painter:
+        painter.scale(3, 3)
+        painter.translate(10, 10)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(QColor("#B9CDE3"), 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        if name == "settings":
+            painter.drawEllipse(QPointF(), 2.6, 2.6)
+            painter.drawEllipse(QPointF(), 6.2, 6.2)
+            painter.setPen(QPen(QColor("#B9CDE3"), 2.5))
+            for _ in range(8):
+                painter.drawLine(0, 6, 0, 8)
+                painter.rotate(45)
+        elif name == "close":
+            painter.drawLine(-5, -5, 5, 5)
+            painter.drawLine(-5, 5, 5, -5)
         else:
-            p.setBrush(QColor(CYAN))
-            p.drawPolygon(QPolygon([QPoint(12, 5), QPoint(17, 11), QPoint(12, 19), QPoint(7, 11)]))
-    p.end()
+            x, y = (7, 3) if name == "expand" else (3, 7)
+            for _ in range(4):
+                painter.drawLine(x, x, y, x)
+                painter.drawLine(x, x, x, y)
+                painter.rotate(90)
     return QIcon(pixmap)
+
+
+class _ResizeHandle(QWidget):
+    def __init__(self, parent, horizontal, vertical):
+        super().__init__(parent)
+        self.horizontal, self.vertical = horizontal, vertical
+        self.setCursor(Qt.SizeFDiagCursor if horizontal and vertical
+                       else Qt.SizeHorCursor if horizontal else Qt.SizeVerCursor)
+        self.start = None
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.start = event.globalPosition().toPoint()
+            self.original = self.window().size()
+
+    def mouseMoveEvent(self, event):
+        if self.start is not None and event.buttons() & Qt.LeftButton:
+            delta = event.globalPosition().toPoint() - self.start
+            self.window().resize(self.original.width() + (delta.x() if self.horizontal else 0),
+                                 self.original.height() + (delta.y() if self.vertical else 0))
+
+    def mouseReleaseEvent(self, event):
+        self.start = None
 
 
 class UpdateBanner(QFrame):
@@ -74,27 +86,36 @@ class UpdateBanner(QFrame):
         super().__init__()
         self.controller = controller
         self.setObjectName("highlight")
-        row = QHBoxLayout(self)
-        row.setContentsMargins(20, 7, 20, 7)
-        self.summary = label("", 14, GOLD, True)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(9, 4, 9, 4)
+        layout.setSpacing(2)
+        top = QHBoxLayout()
+        self.summary = label("", 12, GOLD, True)
         self.summary.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        row.addWidget(self.summary, 1)
-        self.status = label("", 12, CYAN)
+        top.addWidget(self.summary, 1)
+        self.collapse = button("收起")
+        top.addWidget(self.collapse)
+        layout.addLayout(top)
+        row = QHBoxLayout()
+        row.setSpacing(5)
+        self.status = label("", 11, CYAN)
+        self.status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.progress = QProgressBar()
-        self.progress.setFixedSize(130, 8)
+        self.progress.setFixedSize(50, 5)
         self.progress.setTextVisible(False)
-        row.addWidget(self.status)
+        row.addWidget(self.status, 1)
         row.addWidget(self.progress)
         self.install = button("立即更新", "accent")
         self.details = button("查看说明")
         self.ignore = button("忽略")
-        self.collapse = button("收起")
+        layout.addLayout(row)
         self.collapse.setCheckable(True)
         self.install.clicked.connect(self._confirm)
         self.details.clicked.connect(self._details)
         self.ignore.clicked.connect(lambda: controller.ignore_update(self.release))
         self.collapse.toggled.connect(self._collapse)
-        for b in (self.install, self.details, self.ignore, self.collapse):
+        self.setStyleSheet("QPushButton {min-height:16px; font-size:11px; padding:1px 6px; border-radius:8px;}")
+        for b in (self.install, self.details, self.ignore):
             row.addWidget(b)
         controller.update_available.connect(self.show_release)
         controller.update_progress.connect(self._progress)
@@ -111,18 +132,17 @@ class UpdateBanner(QFrame):
         self._busy()
 
     def _collapse(self, collapsed):
-        padding = 2 if collapsed else 7
-        self.layout().setContentsMargins(20, padding, 20, padding)
-        self.collapse.setStyleSheet("padding: 1px 10px; min-height: 17px;" if collapsed else "")
         self.collapse.setText("展开" if collapsed else "收起")
-        for b in (self.install, self.details, self.ignore):
+        for b in (self.install, self.details, self.ignore, self.status):
             b.setVisible(not collapsed)
+        self.progress.setVisible(self.controller.update_busy and not collapsed)
         if self.release:
             text = f"发现新版本 v{self.release.version}"
             brief = " ".join((self.release.notes or self.release.title)[:256].split())
             if brief and not collapsed:
-                text += "  ·  " + (brief if len(brief) <= 32 else brief[:31] + "…")
-            self.summary.setText(text)
+                text += "  ·  " + brief
+            self.summary.setToolTip(text)
+            self.summary.setText(self.summary.fontMetrics().elidedText(text, Qt.ElideRight, 244))
 
     def _busy(self):
         busy = self.controller.update_busy
@@ -136,10 +156,11 @@ class UpdateBanner(QFrame):
 
     def _progress(self, done, total, message):
         if self.controller.update_busy:
-            self.progress.show()
+            self.progress.setVisible(not self.collapse.isChecked())
             self.progress.setRange(0, total)
             self.progress.setValue(done)
-            self.status.setText(f"{message}  {done / total:.0%}" if total else message)
+            self.status.setText(f"{done / total:.0%}" if total else "更新中")
+            self.status.setToolTip(message)
 
     def _details(self):
         release = self.release
@@ -200,53 +221,63 @@ class UpdateBanner(QFrame):
 
 class MainWindow(QMainWindow):
     def __init__(self, controller: AppController, overlay=None, *, register_hotkeys=True):
-        super().__init__()
+        super().__init__(None, Qt.Window | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
         self.controller = c = controller
         self.setWindowTitle("海克斯大乱斗助手")
         icon = brand_icon()
-        self.setWindowIcon(_symbol(6) if icon.isNull() else icon)
-        self.resize(980, 640)
+        self.setWindowIcon(brand_icon("hextech_emblem.png") if icon.isNull() else icon)
         self._screen = None
+        self.wide = False
+        self.resize(_NARROW, 630)
         self._resize_for_area(self.screen().availableGeometry())
         self.overlay = overlay or OverlayWindow(c)
+        self.hud_monitor = HudMonitor(c, self)
         self.calibrator = None
         self._hidden_for_capture = []
         self._before_hide = None
         self._pending_dialog = None
         self._quitting = self._tray_notified = False
         self._init_tray()
-        shell = QWidget()
+        shell = QFrame()
         shell.setObjectName("shell")
-        # 小屏幕下保留完整工具栏和侧栏，通过滚动访问超出的内容。
-        shell.setMinimumSize(_MINIMUM)
-        viewport = QScrollArea()
-        viewport.setWidgetResizable(True)
-        viewport.setWidget(shell)
-        self.setCentralWidget(viewport)
+        self.setCentralWidget(shell)
         layout = QVBoxLayout(shell)
         layout.setSpacing(0)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self._header())
+        layout.setContentsMargins(11, 0, 11, 1)
+        self.bar = self._header()
+        layout.addWidget(self.bar)
         self.update_banner = UpdateBanner(c)
         layout.addWidget(self.update_banner)
         c.update_available.connect(self._notify_update)
-        body = QHBoxLayout()
-        body.setSpacing(0)
-        layout.addLayout(body, 1)
-        body.addWidget(self._sidebar())
+        nav, self.nav_group = segments(("对局", "榜单", "战绩"), 34)
+        nav.setStyleSheet("QPushButton#segment { font-size:13px; border-radius:13px; }")
+        self.nav_buttons = self.nav_group.buttons()
+        self.nav_group.idClicked.connect(self.navigate)
+        layout.addWidget(nav)
+        layout.addSpacing(9)
         self.stack = QStackedWidget()
-        body.addWidget(self.stack, 1)
-        self.pages = []
-        for _, page_type in _PAGES:
-            page = page_type(c)
-            self.pages.append(page)
-            scroll = QScrollArea()
-            scroll.setWidgetResizable(True)
-            scroll.setViewportMargins(14, 12, 12, 10)
-            scroll.setWidget(page)
-            self.stack.addWidget(scroll)
-        self.champ_view, self.picker_view, self.live_view, self.tier_view, self.history_view, self.settings_view = self.pages
+        self.stack.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        layout.addWidget(self.stack, 1)
+        self.match_view = MatchView(c)
+        self.tier_view = TierListView(c)
+        self.history_view = HistoryView(c)
+        self.pages = (self.match_view, self.tier_view, self.history_view)
+        for page in self.pages:
+            self.stack.addWidget(page)
+        self.match_view.hero_requested.connect(self._hero)
+        self.match_view.augment_requested.connect(self._augment)
+        self.match_view.preview_requested.connect(self.preview_hud)
+        layout.addSpacing(6)
         layout.addWidget(self._footer())
+        self.settings_dialog = SettingsDialog(c, self)
+        self.settings_view = self.settings_dialog.view
+        self.settings_view.preview_requested.connect(self.preview_hud)
+        self.settings_view.title_calibration_requested.connect(lambda: self.calibrate(titles=True))
+        self.settings_view.scene_requested.connect(self._scene)
+        self.right_grip = _ResizeHandle(self, True, False)
+        self.bottom_grip = _ResizeHandle(self, False, True)
+        self.corner_grip = _ResizeHandle(self, True, True)
         c.navigate.connect(self.navigate)
         c.toggle_overlay.connect(self.toggle_overlay)
         c.hide_all_requested.connect(self.toggle_hide_all)
@@ -270,7 +301,6 @@ class MainWindow(QMainWindow):
         self.navigate(0)
         self._settings()
         self._status()
-        self._sync_state()
         c.start(register_hotkeys=register_hotkeys)
         if c.store_error:
             self.show_notice("个人战绩已停用，请先备份原库并恢复数据。")
@@ -283,7 +313,6 @@ class MainWindow(QMainWindow):
         super().showEvent(event)
         self.controller.main_window_hidden = self.isMinimized()
         if self._screen is None:
-            apply_windows_dark_titlebar(self)
             self.windowHandle().screenChanged.connect(self._watch_screen)
             self._watch_screen(self.screen())
 
@@ -301,113 +330,124 @@ class MainWindow(QMainWindow):
             self._resize_for_area(screen.availableGeometry())
 
     def _resize_for_area(self, area):
-        available = (area.size() - QSize(16, 48)).expandedTo(QSize(1, 1))
+        available = area.size().expandedTo(QSize(1, 1))
         self.setMinimumSize(_MINIMUM.boundedTo(available))
         if not self.isMaximized():
             self.resize(self.size().boundedTo(available))
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if not hasattr(self, "corner_grip"):
+            return
+        w, h = self.width(), self.height()
+        self.right_grip.setGeometry(w - 6, 10, 6, h - 24)
+        self.bottom_grip.setGeometry(10, h - 6, w - 24, 6)
+        self.corner_grip.setGeometry(w - 14, h - 14, 14, 14)
+        wide = w >= 700
+        if self.wide != wide:
+            self.wide = wide
+            self.match_view.set_wide(wide)
+            self.tier_view.set_wide(wide)
+            self.expand_button.setIcon(_symbol("shrink" if wide else "expand"))
+            action = "收窄为伴侣模式" if wide else "展开为宽浏览模式"
+            self.expand_button.setToolTip(action)
+            self.expand_button.setAccessibleName(action)
+
+    def toggle_wide(self):
+        area = self.screen().availableGeometry()
+        target = _NARROW if self.wide else _WIDE
+        self.resize(min(area.width(), target), self.height())
+        self.move(max(area.left(), min(self.x(), area.right() + 1 - self.width())), self.y())
+
     def _header(self):
         c = self.controller
-        frame = QFrame()
-        frame.setObjectName("mast")
-        frame.setFixedHeight(46)
-        row = QHBoxLayout(frame)
-        row.setContentsMargins(12, 5, 12, 5)
-        row.setSpacing(7)
-        row.addWidget(emblem(26))
-        row.addWidget(label("海克斯大乱斗助手", 16, TEXT, True))
-        row.addSpacing(3)
-        self.connection = badge("", CYAN)
-        self.phase_label = badge("")
+        bar = TitleBar()
+        bar.setFixedHeight(40)
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
+        logo = emblem(22)
+        glow = QGraphicsDropShadowEffect(logo, blurRadius=10, color=QColor("#AB32DADD"))
+        glow.setOffset(0)
+        logo.setGraphicsEffect(glow)
+        row.addWidget(logo)
+        row.addWidget(label("海克斯助手", 14, TEXT, True))
+        self.connection = label("")
+        self.connection.setFixedSize(10, 10)
         row.addWidget(self.connection)
-        row.addWidget(self.phase_label)
         row.addStretch()
-        row.addWidget(label("分段", 13, MUTED))
-        self.band_combo = QComboBox()
+        self.band_button = button("")
+        self.band_button.setObjectName("pill")
+        self.band_button.setFixedSize(54, 23)
+        self.band_button.setToolTip("切换统计分段")
+        self.band_menu = QMenu(self.band_button)
+        self.band_actions = {}
         for key, name in BAND_NAMES.items():
-            self.band_combo.addItem(name, key)
-        self.band_combo.setFixedWidth(82)
-        self.band_combo.currentIndexChanged.connect(lambda: c.set_band(self.band_combo.currentData()))
-        row.addWidget(self.band_combo)
-        self.demo_button = button("演练模式")
-        self.demo_button.setCheckable(True)
-        self.demo_button.clicked.connect(c.set_demo)
-        row.addWidget(self.demo_button)
-        self.overlay_button = button("")
-        self.overlay_button.setCheckable(True)
-        self.overlay_button.clicked.connect(self.toggle_overlay)
-        row.addWidget(self.overlay_button)
-        self.sync_button = button("同步数据", "primary")
-        self.sync_button.clicked.connect(c.sync_data)
-        row.addWidget(self.sync_button)
-        self.hide_button = button("隐藏")
-        self.hide_button.clicked.connect(self.toggle_hide_all)
-        row.addWidget(self.hide_button)
-        return frame
+            action = self.band_menu.addAction(name)
+            action.setCheckable(True)
+            action.triggered.connect(lambda checked=False, band=key: c.set_band(band))
+            self.band_actions[key] = action
+        self.band_button.setMenu(self.band_menu)
+        row.addWidget(self.band_button)
+        self.strategy_button = button("")
+        self.strategy_button.setObjectName("pill")
+        self.strategy_button.setFixedSize(40, 23)
+        self.strategy_button.setToolTip("稳健上分优先稳定胜率，娱乐追胡偏好高上限联动。点击切换")
+        self.strategy_button.clicked.connect(lambda: c.set_hud_preference(
+            "strategy", "highroll" if c.settings.strategy == "balanced" else "balanced"))
+        row.addWidget(self.strategy_button)
 
-    def _sidebar(self):
-        c = self.controller
-        frame = QFrame()
-        frame.setObjectName("rail")
-        frame.setFixedWidth(134)
-        layout = QVBoxLayout(frame)
-        layout.setContentsMargins(7, 12, 7, 10)
-        layout.setSpacing(4)
-        self.nav_group = QButtonGroup(self)
-        self.nav_buttons = []
-        for i, (title, _) in enumerate(_PAGES):
-            if i in (0, 3):
-                if i:
-                    layout.addSpacing(6)
-                layout.addWidget(label("   对局助手" if not i else "   数据与工具", 12, MUTED, True))
-            b = button("  " + title)
-            b.setIcon(_symbol(i))
-            b.setIconSize(QSize(17, 17))
-            b.setCheckable(True)
-            b.setObjectName("nav")
-            self.nav_group.addButton(b, i)
-            self.nav_buttons.append(b)
-            layout.addWidget(b)
-        self.nav_group.idClicked.connect(self.navigate)
-        layout.addStretch()
-        self.scenes = QWidget()
-        box = QVBoxLayout(self.scenes)
-        box.setSpacing(4)
-        box.setContentsMargins(2, 0, 2, 0)
-        box.addWidget(label("   演练场景", 12, CYAN, True))
-        self.scene_buttons = []
-        for title, action, page in (("选人", c.demo_select, 0), ("海克斯三选一", c.demo_draw, 1),
-                                    ("局内混战", c.demo_live, 2), ("模拟结算", c.demo_end, 2)):
-            b = button(title)
-            b.clicked.connect(lambda checked=False, fn=action, index=page: self._scene(fn, index))
-            box.addWidget(b)
-            self.scene_buttons.append(b)
-        layout.addWidget(self.scenes)
-        return frame
+        def tool(name, tip, action):
+            control = button("隐" if name == "hide" else "")
+            control.setObjectName("close" if name == "close" else "tool")
+            control.setFixedSize(23, 25)
+            if name != "hide":
+                control.setIcon(_symbol(name))
+                control.setIconSize(QSize(18, 18))
+            control.setAccessibleName(tip)
+            control.setToolTip(tip)
+            control.clicked.connect(action)
+            row.addWidget(control)
+            return control
+
+        self.expand_button = tool("expand", "展开为宽浏览模式", self.toggle_wide)
+        self.settings_button = tool("settings", "设置", self.open_settings)
+        self.hide_button = tool("hide", "隐藏", self.toggle_hide_all)
+        self.close_button = tool("close", "关闭", self.close)
+        return bar
 
     def _footer(self):
         frame = QFrame()
         frame.setObjectName("footer")
-        frame.setFixedHeight(26)
+        frame.setFixedHeight(22)
         row = QHBoxLayout(frame)
-        row.setContentsMargins(12, 2, 12, 2)
-        self.source = label("", 12, GOLD)
+        row.setContentsMargins(1, 0, 1, 0)
+        row.setSpacing(5)
+        self.source = label("", 11, GOLD)
         row.addWidget(self.source)
-        self.message = label("", 12, MUTED)
+        self.message = label("", 11, MUTED)
         self.message.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        row.addSpacing(8)
+        self.message.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.message.hide()
         row.addWidget(self.message, 1)
         self.progress = QProgressBar()
-        self.progress.setFixedSize(88, 5)
+        self.progress.setFixedSize(56, 4)
         self.progress.setTextVisible(False)
         row.addWidget(self.progress)
-        self.keys = label("", 12, MUTED)
-        row.addWidget(self.keys)
+        self.keys = label("", 11, MUTED)
+        self.keys.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        row.addWidget(self.keys, 1)
+        self._notice_timer = QTimer(self, singleShot=True, interval=5500)
+        self._notice_timer.timeout.connect(self.message.hide)
+        self._notice_timer.timeout.connect(self.keys.show)
         return frame
 
     def show_notice(self, text):
-        self.message.setText(text)
         self.message.setToolTip(text)
+        self.message.setText(self.message.fontMetrics().elidedText(" ".join(text.split()), Qt.ElideRight, 225))
+        self.keys.hide()
+        self.message.show()
+        self._notice_timer.start()
 
     def _progress(self, step, total, message):
         self.progress.setRange(0, total)
@@ -417,45 +457,77 @@ class MainWindow(QMainWindow):
     def _sync_state(self):
         c = self.controller
         self.progress.setVisible(c.sync_busy and not c.sync_silent)
-        self.sync_button.setEnabled(not c.sync_busy and not c.offline)
-        if c.offline:
-            self.sync_button.setToolTip("离线模式不访问外网，可在设置中导入离线包")
         if c.sync_busy and not c.sync_silent:
             self.progress.setRange(0, 0)
             self.show_notice("正在处理统计数据…")
+        state = "同步中" if c.sync_busy else "离线样本" if c.repo.using_fallback else "已同步"
+        self.source.setText(f"{c.repo.meta.patch} · {state}")
+        self.source.setToolTip(c.settings.last_data_sync_at or state)
 
     def _status(self):
         c = self.controller
-        self.connection.setText("演练中" if c.demo else "未连接" if c.phase == "Disconnected" else "已连接")
-        phase = "模拟结算" if c.demo and c.phase == "EndOfGame" else PHASES[c.phase]
+        phase = "模拟结算" if c.demo and c.phase == "EndOfGame" else PHASES.get(c.phase, c.phase)
         if not c.demo and c.game_mode:
-            phase = f"{c.game_mode} · 不自动记录" if c.is_other_mode else f"{phase} · {c.game_mode}"
-        self.phase_label.setText(phase)
-        self.phase_label.setToolTip(phase)
-        self.demo_button.setChecked(c.demo)
-        self.scenes.setVisible(c.demo)
-        self.source.setText(f"{c.repo.meta.patch}   ·   {'离线样本' if c.repo.using_fallback else '完整缓存'}")
+            phase += f" · {c.game_mode}" + (" · 不自动记录" if c.is_other_mode else "")
+        if c.demo:
+            state, color = "演练", AMBER
+        elif c.phase in ("InProgress", "GameStart", "Augment"):
+            state, color = "对局中", CYAN
+        elif c.phase == "Disconnected":
+            state, color = "未连接", "#73849D"
+        else:
+            state, color = "已连接", "#59E3A0"
+        self.connection.setStyleSheet(f"background:{color}; border:2px solid #193048; border-radius:5px;")
+        self.connection.setToolTip(f"{state} · {phase}\n海克斯助手 v{APP_VERSION} · 数据 {c.repo.meta.patch}")
+        self.connection.setAccessibleName(state)
+        self._sync_state()
 
     def _settings(self):
         s = self.controller.settings
-        self.overlay_button.setText("浮窗")
-        self.overlay_button.setToolTip(f"显示或隐藏迷你浮窗（{s.overlay_hotkey}）")
         self.hide_button.setToolTip(f"隐藏或恢复全部窗口（{s.hide_hotkey}）")
-        shortcuts = f"{s.ocr_hotkey} 识图  ·  {s.overlay_hotkey} 浮窗  ·  {s.hide_hotkey} 隐藏"
-        self.keys.setToolTip(shortcuts)
-        self.keys.setText(shortcuts if self.keys.fontMetrics().horizontalAdvance(shortcuts) <= 450
+        self.close_button.setToolTip("关闭到托盘" if s.close_to_tray else "退出程序")
+        peek = f"{s.peek_hotkey} 出装 · " if s.peek_hotkey else ""
+        shortcuts = f"{peek}{s.ocr_hotkey} 识图 · {s.hide_hotkey} 隐藏"
+        self.keys.setToolTip(f"{shortcuts} · {s.overlay_hotkey} 浮窗")
+        self.keys.setText(shortcuts if self.keys.fontMetrics().horizontalAdvance(shortcuts) <= 234
                           else "悬停查看全局热键")
         self.tray_overlay.setText(f"显示 / 隐藏迷你浮窗（{s.overlay_hotkey}）")
         self.tray_ocr.setText(f"截屏识别海克斯（{s.ocr_hotkey}）")
         self.tray_hide.setText(f"一键隐藏全部（{s.hide_hotkey}）")
         with QSignalBlocker(self.tray_auto_hide):
             self.tray_auto_hide.setChecked(s.hide_main_on_game_start)
-        with QSignalBlocker(self.band_combo):
-            self.band_combo.setCurrentIndex(self.band_combo.findData(s.band))
+        self.band_button.setText(BAND_NAMES[s.band] + " ▾")
+        for band, action in self.band_actions.items():
+            action.setChecked(s.band == band)
+        self.strategy_button.setText("稳健" if s.strategy == "balanced" else "追胡")
 
-    def _scene(self, action, index):
-        action()
-        self.navigate(index)
+    def open_settings(self):
+        dialog = self.settings_dialog
+        if not dialog.isVisible():
+            bounds = self.screen().availableGeometry()
+            dialog.resize(QSize(520, 600).boundedTo(bounds.size()))
+            pos = self.geometry().center() - dialog.rect().center()
+            dialog.move(max(bounds.left(), min(pos.x(), bounds.right() - dialog.width() + 1)),
+                        max(bounds.top(), min(pos.y(), bounds.bottom() - dialog.height() + 1)))
+            dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def preview_hud(self):
+        if not self._quitting and not self.calibrator:
+            self.hud_monitor.preview_hud()
+
+    def _scene(self):
+        self.settings_dialog.hide()
+        self.navigate(0)
+
+    def _hero(self, ident):
+        self.navigate(1)
+        self.tier_view.show_hero(ident)
+
+    def _augment(self, ident):
+        self.navigate(1)
+        self.tier_view.show_augment(ident)
 
     def navigate(self, index):
         self.nav_buttons[index].setChecked(True)
@@ -463,8 +535,10 @@ class MainWindow(QMainWindow):
 
     def _ocr_result(self, matches):
         if any(m.matched for m in matches):
-            self.navigate(1)
-            if not self.controller.main_window_hidden and not self.isActiveWindow():
+            self.navigate(0)
+            if self.settings_dialog.isVisible():
+                self.settings_dialog.hide()
+            elif not self.controller.main_window_hidden and not self.isActiveWindow():
                 self.show_overlay()
 
     def _init_tray(self):
@@ -473,6 +547,7 @@ class MainWindow(QMainWindow):
         menu.addAction("显示 / 隐藏主窗口", self.toggle_main)
         self.tray_overlay = menu.addAction("迷你浮窗", self.toggle_overlay)
         self.tray_ocr = menu.addAction("截屏识别", lambda: c.request_ocr())
+        self.tray_preview = menu.addAction("预览游戏内直贴 HUD", self.preview_hud)
         self.tray_hide = menu.addAction("一键隐藏", self.toggle_hide_all)
         menu.addSeparator()
         self.tray_auto_hide = menu.addAction("进游戏自动隐藏主窗口")
@@ -501,7 +576,7 @@ class MainWindow(QMainWindow):
 
     def _tray_activated(self, reason):
         if reason == QSystemTrayIcon.DoubleClick:
-            self.toggle_main()
+            self.open_main()
 
     def toggle_main(self):
         if self.isVisible() and not self.isMinimized():
@@ -511,6 +586,7 @@ class MainWindow(QMainWindow):
 
     def _hide_main(self):
         self.controller.dismiss_ocr_overlay()
+        self.settings_dialog.hide()
         self._hidden_for_capture.clear()
         self.controller.main_window_hidden = True
         # 模态窗口独立于主窗。保留尚未保存的战绩草稿，其余确认框按取消处理。
@@ -529,6 +605,8 @@ class MainWindow(QMainWindow):
 
     def _game_visibility(self, entering):
         self._before_hide = None
+        self.hud_monitor.stop_preview()
+        self.hud_monitor.pause(False)
         if entering:
             if self.calibrator:
                 self.calibrator.reject()
@@ -542,13 +620,15 @@ class MainWindow(QMainWindow):
             self.calibrator.reject()
         main = (self.isVisible() and not self.isMinimized()) or self in self._hidden_for_capture
         overlay = self.overlay.isVisible() or self.overlay in self._hidden_for_capture
-        if main or overlay:
-            self._before_hide = (main, overlay)
+        if main or overlay or self.hud_monitor.hud.isVisible():
+            self._before_hide = (main, overlay, self.settings_dialog.isVisible())
+            self.hud_monitor.pause(True)
             self._hide_main()
             self.overlay.hide()
             return
-        restore_main, restore_overlay = self._before_hide or (True, False)
+        restore_main, restore_overlay, settings = self._before_hide or (True, False, False)
         self._before_hide = None
+        self.hud_monitor.pause(False)
         if self.controller.in_game:
             self.show_overlay()
             return
@@ -556,6 +636,8 @@ class MainWindow(QMainWindow):
             self.open_main()
         if restore_overlay:
             self.overlay.show()
+        if settings:
+            self.open_settings()
 
     def show_overlay(self):
         if self._quitting or self.calibrator:
@@ -568,21 +650,21 @@ class MainWindow(QMainWindow):
         if self.controller.closed:
             return
         if active:
-            self._hidden_for_capture = [w for w in (self, self.overlay)
+            self._hidden_for_capture = [w for w in (self, self.settings_dialog, self.overlay)
                                         if w.isVisible() and not w.isMinimized()
-                                        and (w is self.overlay or self.isActiveWindow())]
+                                        and (w is not self or self.isActiveWindow() or self.settings_dialog.isVisible())]
             for window in self._hidden_for_capture:
                 window.hide()
         else:
             for window in self._hidden_for_capture:
                 window.setAttribute(Qt.WA_ShowWithoutActivating)
                 window.show()
-                if window is self:
+                if window is not self.overlay:
                     window.setAttribute(Qt.WA_ShowWithoutActivating, False)
             self._hidden_for_capture.clear()
 
     def _overlay_state(self, visible):
-        self.overlay_button.setChecked(visible)
+        self.settings_view.overlay_button.setChecked(visible)
 
     def toggle_overlay(self):
         if not self.calibrator and not self._hidden_for_capture:
@@ -592,6 +674,7 @@ class MainWindow(QMainWindow):
 
     def open_main(self):
         self._before_hide = None
+        self.hud_monitor.pause(False)
         if self.isMinimized():
             self.showNormal()
         else:
@@ -602,11 +685,14 @@ class MainWindow(QMainWindow):
             self._pending_dialog.open()
             self._pending_dialog = None
 
-    def calibrate(self):
+    def calibrate(self, *, titles=False):
         if self.calibrator or self.controller.ocr_busy:
             return
         self.controller.calibrating = True
-        self.calibrator = RegionCalibrator(self.controller)
+        self.hud_monitor.stop_preview()
+        self.calibrator = RegionCalibrator(self.controller, titles=titles)
+        settings_visible = self.settings_dialog.isVisible()
+        self.settings_dialog.hide()
         was_visible = self.overlay.isVisible()
         self.overlay.hide()
         self.hide()
@@ -618,9 +704,17 @@ class MainWindow(QMainWindow):
             if not self._quitting:
                 self.show()
                 self.overlay.setVisible(was_visible)
+                if settings_visible:
+                    self.open_settings()
 
         self.calibrator.finished.connect(restore)
-        self.calibrator.showFullScreen()
+        game = find_lol_game_window() if titles else None
+        if game:
+            geometry, _ = _desktop_area(game[1])
+            self.calibrator.setGeometry(geometry)
+            self.calibrator.show()
+        else:
+            self.calibrator.showFullScreen()
         self.calibrator.activateWindow()
 
     def quit_application(self):
@@ -642,6 +736,8 @@ class MainWindow(QMainWindow):
             self.calibrator.reject()
         if self.tray:
             self.tray.hide()
+        self.settings_dialog.close()
+        self.hud_monitor.close()
         self.overlay.close()
         self.controller.shutdown()
         super().closeEvent(event)

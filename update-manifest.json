@@ -1,8 +1,8 @@
 {
-  "version": "0.3.1",
-  "notes": "海克斯大乱斗助手 v0.3.1 支持后台定时检查新版，局内延后提醒，局外可从托盘打开助手一键更新。新增备用更新源、下载加速和本地包更新。",
-  "sha256": "e5354deddfdf992a90c7432b783c7d80abc777401c750bde4a7ff1af3df7e852",
-  "size_bytes": 61059123,
-  "download_url": "https://github.com/88fcfnkh8c-star/hextech-aram-helper/releases/download/v0.3.1/HextechAramHelper-v0.3.1-win64.zip",
-  "html_url": "https://github.com/88fcfnkh8c-star/hextech-aram-helper/releases/tag/v0.3.1"
+  "version": "1.0.0",
+  "notes": "海克斯大乱斗助手 v1.0.0 采用极简竖版伴侣窗和三卡直贴 HUD。按住 F1 或移入角落热区查看出装。局内没有候选卡时展示本英雄优选海克斯 Top 4。优化贴片排版，修复数据同步后图标停留在占位字的问题。",
+  "sha256": "9e0328c57503234218ff2f12da6ef80622c5b1d3caf433121946a5f327f8e9b8",
+  "size_bytes": 104548296,
+  "download_url": "https://github.com/88fcfnkh8c-star/hextech-aram-helper/releases/download/v1.0.0/HextechAramHelper-v1.0.0-win64.zip",
+  "html_url": "https://github.com/88fcfnkh8c-star/hextech-aram-helper/releases/tag/v1.0.0"
 }

@@ -8,6 +8,7 @@ from threading import Thread
 from time import monotonic, sleep
 
 import pytest
+import mss
 from PIL import Image, ImageDraw, ImageFont, ImageGrab
 
 from hextech_aram.data.repository import DataRepository
@@ -67,6 +68,10 @@ def test_manual_search(matcher):
 
 
 def test_capture_three_regions_in_one_frame(monkeypatch):
+    def unavailable():
+        raise mss.ScreenShotError("模拟无法使用高速截图")
+
+    monkeypatch.setattr(mss, "MSS", unavailable)
     screen = Image.new("RGB", (300, 100), "black")
     draw = ImageDraw.Draw(screen)
     for index, gray in enumerate((80, 120, 160)):

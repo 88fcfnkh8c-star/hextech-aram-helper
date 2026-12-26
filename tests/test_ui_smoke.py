@@ -70,6 +70,17 @@ def click(button):
     QApplication.processEvents()
 
 
+def settings_tab(w, index):
+    if not w.settings_dialog.isVisible():
+        click(w.settings_button)
+    click(w.settings_view.tab_group.button(index))
+    return w.settings_view
+
+
+def demo_scene(w, index):
+    click(settings_tab(w, 3).scene_buttons[index])
+
+
 def make_controller(tmp_path, **kwargs):
     return AppController(settings_path=tmp_path / "settings.json", db_path=tmp_path / "test.db",
                          icon_dir=tmp_path / "icons", seed=123, **kwargs)
@@ -101,7 +112,7 @@ def desktop(app, tmp_path, monkeypatch):
 def test_distribution_settings_and_update_banner(desktop):
     w = desktop
     c, view = w.controller, w.settings_view
-    click(w.nav_buttons[5])
+    settings_tab(w, 2)
     assert "源码运行版" in visible_text(view) and f"v{APP_VERSION}" in visible_text(view)
     assert not view.check_update_button.isEnabled() and not c._startup_timer.isActive()
     view.sync_interval.setValue(12)
@@ -143,7 +154,7 @@ def test_update_preferences_and_local_zip_button(desktop, monkeypatch, tmp_path)
     w, view, c = desktop, desktop.settings_view, desktop.controller
     w._resize_for_area(QRect(0, 0, 1920, 1080))
     w.resize(980, 640)
-    click(w.nav_buttons[5])
+    settings_tab(w, 2)
     assert view.update_source.text() == DEFAULT_UPDATE_SOURCE
     assert (view.update_interval.minimum(), view.update_interval.maximum(), view.update_interval.value()) == (5, 1440, 30)
     view.update_interval.setValue(75)
@@ -170,7 +181,9 @@ def test_update_preferences_and_local_zip_button(desktop, monkeypatch, tmp_path)
     visible_text(w)
     assert not w.update_banner.install.isEnabled() and "SHA-256" in w.update_banner.install.toolTip()
     for btn in (view.check_update_button, view.local_update_button, view.reset_update_source):
-        viewport = w.stack.currentWidget().viewport()
+        scroll = view.tabs.currentWidget()
+        scroll.ensureWidgetVisible(btn)
+        viewport = scroll.viewport()
         assert viewport.rect().contains(btn.mapTo(viewport, btn.rect().bottomRight()))
 
 
@@ -311,7 +324,7 @@ def test_manual_update_progress_and_source_download(app, tmp_path, monkeypatch):
                           sha256="a" * 64)
     w = MainWindow(c, register_hotkeys=False)
     w.show()
-    w.navigate(5)
+    settings_tab(w, 2)
     view, banner = w.settings_view, w.update_banner
     downloaded, gate = [], Event()
     c.update_downloaded.disconnect(banner._downloaded)
@@ -405,8 +418,8 @@ def test_swap_badges_match_in_selection_and_overlay(desktop, monkeypatch):
     state = ChampSelectState(1, (99, 25, 30, 63), tuple(BenchChampionInfo(i) for i in (36, 126, 22)))
     c._apply_snapshot(MatchSnapshot("ChampSelect", champ_select=state))
     assert [rec.target_hero_id for rec in c.champ_advice.bench] == [36, 126, 22]
-    badges = ["强烈推荐", "可补短板", "保持当前"]
-    for window in (desktop.champ_view, desktop.overlay):
+    badges = ["必换", "可补", "留着"]
+    for window in (desktop.match_view.champ_view, desktop.overlay):
         text = visible_text(window)
         assert all(name in text for name in badges)
         rows = [w for w in window.findChildren(QLabel) if w.isVisible() and w.text() in badges]
@@ -427,35 +440,35 @@ def test_overlay_distinguishes_low_and_missing_samples(desktop, monkeypatch):
 def test_selection_and_tier_table_use_same_source_route(desktop):
     c = desktop.controller
     c._apply_snapshot(MatchSnapshot("Disconnected"))
-    assert "当前样本胜率前五" in visible_text(desktop.champ_view)
+    assert "TOP 5" in visible_text(desktop.match_view.idle)
     c._apply_snapshot(MatchSnapshot("ChampSelect", champ_select=ChampSelectState(1)))
     builds = c.repo.get_core_builds(1)
     assert builds[0].items != max(builds, key=lambda b: b.games).items
-    for page in (desktop.champ_view, desktop.tier_view):
+    for page in (desktop.match_view.champ_view, desktop.tier_view):
         if page is desktop.tier_view:
-            click(desktop.nav_buttons[3])
-            page.search.setText("Annie")
-        assert "优先前 5%" in visible_text(page)
+            click(desktop.nav_buttons[1])
+            page.show_hero(1)
+            assert "优先前 5%" in visible_text(page)
+        else:
+            assert any("优先前 5%" in field.toolTip() for field in page.findChildren(QLabel))
         items = [w.ident for w in page.findChildren(IconLabel) if w.isVisible() and w.kind == "item"]
         assert tuple(items[:3]) == builds[0].items
 
 
 def test_navigation_render_overlay_and_settings(desktop):
     w = desktop
-    w.resize(980, 640)
     c, overlay = w.controller, w.overlay
-    assert w.stack.count() == len(w.nav_buttons) == 6
+    assert w.stack.count() == len(w.nav_buttons) == 3
     assert overlay.isWindow() and overlay.windowFlags() & Qt.WindowStaysOnTopHint
-    for index, title in enumerate(("选人监控", "海克斯三选一", "局内实时监控", "英雄胜率榜",
-                                   "个人战绩库", "设置与数据")):
+    for index, title in enumerate(("对局", "榜单", "战绩")):
         click(w.nav_buttons[index])
         page = w.pages[index]
         assert w.stack.currentIndex() == index and page.isVisible()
-        assert title in visible_text(page)
+        assert w.nav_buttons[index].text() == title
         image = page.grab()
-        assert image.width() > 800 and image.height() > 480 and not image.isNull()
-    assert "CC BY-NC 4.0" in visible_text(w)
-    assert not w.sync_button.isEnabled()
+        assert image.width() == 360 and image.height() > 480 and not image.isNull()
+    assert "CC BY-NC 4.0" in visible_text(settings_tab(w, 3))
+    assert not w.settings_view.sync_button.isEnabled()
     overlay.slider.setValue(71)
     assert w.settings_view.opacity.value() == 71
     w.settings_view.opacity.setValue(82)
@@ -470,36 +483,35 @@ def test_navigation_render_overlay_and_settings(desktop):
     QTest.mouseMove(overlay.bar, QPoint(25, 30))
     QTest.mouseRelease(overlay.bar, Qt.LeftButton, pos=QPoint(25, 30))
     assert overlay.pos() == start + QPoint(15, 20)
-    click(w.overlay_button)
+    click(settings_tab(w, 0).overlay_button)
     assert not overlay.isVisible()
     c.toggle_overlay.emit()
-    assert overlay.isVisible() and w.overlay_button.isChecked()
-    click(w.settings_view.calibrate_button)
+    assert overlay.isVisible() and w.settings_view.overlay_button.isChecked()
+    click(settings_tab(w, 1).calibrate_button)
     assert w.calibrator.isVisible() and not overlay.isVisible() and not w.isVisible()
     QTest.keyClick(w.calibrator, Qt.Key_Escape)
     assert w.isVisible() and overlay.isVisible() and w.calibrator is None
 
 
-@pytest.mark.parametrize("width,height", [(980, 640), (840, 540), (820, 540)])
+@pytest.mark.parametrize("width,height", [(384, 630), (760, 630), (356, 540)])
 def test_compact_layout_all_pages(desktop, app, width, height):
     w = desktop
     w._resize_for_area(QRect(0, 0, 1920, 1080))
-    assert w.minimumSize() == QSize(820, 540)
+    assert w.minimumSize() == QSize(356, 540)
     w.resize(width, height)
-    for index, page in enumerate(w.pages):
+    for index, page in enumerate((w.match_view, w.match_view, *w.pages)):
         if index < 3:
-            click(w.scene_buttons[index])
-        w.navigate(index)
+            demo_scene(w, index)
+        w.navigate(max(0, index - 2))
         for _ in range(3):
             app.processEvents()
         assert w.size() == QSize(width, height)
         assert not w.grab().isNull() and not w.overlay.grab().isNull()
         assert w.overlay.width() == 304
-        assert w.centralWidget().verticalScrollBar().maximum() == 0
-        scroll = w.stack.currentWidget()
-        assert 0 < page.width() <= scroll.viewport().width()
-        if width == 980 and index < 3:
-            assert scroll.verticalScrollBar().maximum() == 0
+        assert w.stack.currentWidget() is page
+        assert page.width() == width - 24
+        if height == 630 and index < 3:
+            assert w.match_view.currentWidget().verticalScrollBar().maximum() == 0
         # 允许说明或较长列表纵向滚动，页面、表格和外框均无需横向滚动。
         for area in w.findChildren(QAbstractScrollArea):
             if area.isVisible():
@@ -581,8 +593,7 @@ def test_close_to_tray_toggle_preferences_and_exit(desktop):
     w.tray_auto_hide.trigger()
     assert not c.settings.hide_main_on_game_start
     assert not w.settings_view.hide_main_on_game_start.isChecked()
-    w.navigate(5)
-    click(w.settings_view.hide_main_on_game_start)
+    click(settings_tab(w, 0).hide_main_on_game_start)
     assert w.tray_auto_hide.isChecked()
     w.tray_overlay.trigger()
     assert w.overlay.isVisible()
@@ -619,8 +630,8 @@ def test_hidden_empty_manual_ocr_shows_retry_hint(desktop, monkeypatch):
 
 def test_hide_all_preserves_pending_match_edits(desktop, app):
     w = desktop
-    w.navigate(4)
-    click(w.history_view.add_button)
+    w.navigate(2)
+    w.history_view.add_action.trigger()
     dialog = app.activeModalWidget()
     assert isinstance(dialog, MatchDialog)
     dialog.notes.setPlainText("对局备注草稿")
@@ -633,8 +644,7 @@ def test_hide_all_preserves_pending_match_edits(desktop, app):
 
 def test_settings_reload_three_keys_and_disable_close_to_tray(desktop):
     w, c = desktop, desktop.controller
-    w.navigate(5)
-    view = w.settings_view
+    view = settings_tab(w, 1)
     for edit, text in ((view.ocr_hotkey, "Alt+Q"), (view.overlay_hotkey, "Alt+W"),
                        (view.hide_hotkey, "Ctrl+Shift+X")):
         edit.setText(text)
@@ -647,7 +657,7 @@ def test_settings_reload_three_keys_and_disable_close_to_tray(desktop):
     QTest.keyClick(view.hide_hotkey, Qt.Key_Return)
     assert "相同" in view.hotkey_hint.text()
     assert AppSettings.load(c.settings_path).hide_hotkey == "Ctrl+Shift+X"
-    click(view.close_to_tray)
+    click(settings_tab(w, 0).close_to_tray)
     assert not AppSettings.load(c.settings_path).close_to_tray
     w.close()
     assert c.closed and not w.overlay.isVisible()
@@ -656,18 +666,18 @@ def test_settings_reload_three_keys_and_disable_close_to_tray(desktop):
 def test_band_changes_table_and_ranking(desktop):
     w = desktop
     c = w.controller
-    w.scene_buttons[1].click()
-    click(w.nav_buttons[3])
+    demo_scene(w, 1)
+    click(w.nav_buttons[1])
     table = w.tier_view.table
     assert table.rowCount() == 173
     values = []
     for band in ("all", "high", "casual"):
-        w.band_combo.setCurrentIndex(w.band_combo.findData(band))
+        w.band_actions[band].trigger()
         assert c.repo.band == band
         row = next(i for i in range(173) if table.item(i, 0).data(Qt.UserRole) == c.hero_id)
         expected = c.repo.get_hero(c.hero_id, band)
         assert table.item(row, 3).text() == f"{expected.win_rate:.2%}"
-        assert w.picker_view.baseline.text().endswith(table.item(row, 3).text())
+        assert w.match_view.picker_view.baseline.text().endswith(table.item(row, 3).text())
         assert c.recommendations == c.recommender.recommend_augments(c.hero_id, c.candidate_ids, band=band)
         values.append((table.item(row, 3).text(), tuple(r.score for r in c.recommendations)))
         value = f"{c.recommendations[0].smoothed_win_rate:.1%}"
@@ -681,49 +691,53 @@ def test_band_changes_table_and_ranking(desktop):
     view.role_combo.setCurrentIndex(view.role_combo.findData("Support"))
     assert not view.table.rowCount() and not view.simulate_button.isEnabled()
     view.role_combo.setCurrentIndex(0)
+    QTest.keyClick(view.search, Qt.Key_Return)
     click(view.simulate_button)
-    assert c.hero_id == 157 and w.stack.currentIndex() == 1 and len(c.recommendations) == 3
+    assert c.hero_id == 157 and w.stack.currentIndex() == 0 and len(c.recommendations) == 3
 
 
 def test_all_demo_scenes_and_confirm_from_overlay(desktop):
     w = desktop
     c, o = w.controller, w.overlay
-    click(w.scene_buttons[0])
+    demo_scene(w, 0)
     assert c.phase == "ChampSelect" and len(c.champ_advice.bench) == 5
     assert "缺前排" in visible_text(w) and "候补池推荐" in visible_text(o)
-    click(w.champ_view.marksman_button)
+    click(settings_tab(w, 3).scenarios["marksman"])
     assert c.champ_advice.composition["Marksman"] == 5
-    click(w.champ_view.balanced_button)
+    click(settings_tab(w, 3).scenarios["balanced"])
     assert not c.champ_advice.weaknesses
-    click(w.scene_buttons[1])
+    demo_scene(w, 1)
     assert "海克斯三选一" in visible_text(w) and "TOP PICK" in visible_text(o)
     for rarity in ("prismatic", "gold", "silver"):
-        w.picker_view.rarity_combo.setCurrentIndex(w.picker_view.rarity_combo.findData(rarity))
-        click(w.picker_view.draw_button)
+        w.match_view.picker_view.rarity_combo.setCurrentIndex(w.match_view.picker_view.rarity_combo.findData(rarity))
+        click(w.match_view.picker_view.draw_button)
         assert len(c.recommendations) == 3
         assert {c.repo.get_augment(a).rarity for a in c.candidate_ids} == {rarity}
     aid = c.recommendations[0].augment_id
     click(o.confirm_buttons[0])
     assert c.picked_ids == (aid,) and not c.recommendations
-    click(w.scene_buttons[2])
+    demo_scene(w, 2)
     assert c.phase == "InProgress" and c.live_match.player.augment_ids == (aid,)
     assert len(c.live_match.allies) == 4 and len(c.live_match.enemies) == 5
+    click(w.match_view.live_view.team_button)
     assert "敌方威胁" in visible_text(w) and "复活" in visible_text(w)
     assert "下一件" in visible_text(o) and c.build_advice.next_item
-    click(w.live_view.tank_button)
+    click(settings_tab(w, 3).scenarios["tank"])
     assert c.build_advice.threats.frontline == 5
-    click(w.live_view.healing_button)
+    click(settings_tab(w, 3).scenarios["healing"])
     assert c.build_advice.threats.healing == 5
-    click(w.scene_buttons[3])
+    demo_scene(w, 3)
     assert c.phase == "EndOfGame" and "模拟结算" in visible_text(o)
-    assert "模拟结算" in visible_text(w.live_view)
+    assert "模拟结算" in visible_text(w.match_view.live_view)
     assert c.last_record.player.augment_ids == (aid,) and not c.store.list_matches()
 
 
 def test_manual_search_rank_and_remove(desktop):
     w = desktop
-    c, view = w.controller, w.picker_view
-    click(w.nav_buttons[1])
+    c, view = w.controller, w.match_view.picker_view
+    demo_scene(w, 1)
+    c.set_candidates(())
+    click(w.match_view.live_view.quick_button)
     ids = [s.augment_id for s in c.repo.get_hero_augments(c.hero_id)[:3]]
     ranked = c.recommender.recommend_augments(c.hero_id, ids)
     for i, rec in enumerate(reversed(ranked)):
@@ -736,7 +750,7 @@ def test_manual_search_rank_and_remove(desktop):
         field.setText(name)
         assert len(view.confirm_buttons) == i + 1
     assert c.recommendations == ranked and ranked[0].is_best
-    assert "TOP PICK" in visible_text(w) and "TOP PICK" in visible_text(w.overlay)
+    assert "首选" in visible_text(w) and "TOP PICK" in visible_text(w.overlay)
     click(view.confirm_buttons[0])
     assert c.picked_ids == (ranked[0].augment_id,) and not c.candidate_ids
     assert all(not f.text() for f in view.inputs)
@@ -778,9 +792,9 @@ def test_real_three_card_ocr_updates_ui_and_reaps_worker(desktop, tmp_path, monk
     assert received, desktop.message.text()
     assert [m.name for m in received[0]] == names
     assert len(calls) >= 3 and all(t != main_thread() for t in calls)
-    assert [f.text() for f in desktop.picker_view.inputs] == names
+    assert [f.text() for f in desktop.match_view.picker_view.inputs] == names
     assert c.recommendations[0].is_best and len(c.recommendations) == 3
-    assert all(name in visible_text(desktop.picker_view) for name in names)
+    assert all(name in visible_text(desktop.match_view.picker_view) for name in names)
     assert "TOP PICK" in visible_text(desktop.overlay)
     worker = c.ocr._process
     assert worker.poll() is None
@@ -791,9 +805,9 @@ def test_real_three_card_ocr_updates_ui_and_reaps_worker(desktop, tmp_path, monk
 def test_history_dialogs_summary_and_delete(desktop, app):
     w = desktop
     c, view = w.controller, w.history_view
-    click(w.scene_buttons[3])
-    click(w.nav_buttons[4])
-    click(view.demo_button)
+    demo_scene(w, 3)
+    click(w.nav_buttons[2])
+    view.demo_action.trigger()
     assert view.kpis["games"].text() == "1" and view.kpis["win_rate"].text() == "100.00%"
     assert view.hero_table.rowCount() == 1 and view.augment_table.rowCount() > 0
     record = view.records[0]
@@ -810,9 +824,10 @@ def test_history_dialogs_summary_and_delete(desktop, app):
                 dialog.reject()
 
     QTimer.singleShot(0, edit)
-    click(view.edit_button)
-    assert view.table.item(0, 6).text() == "等闪现再开团"
-    assert extra.name in view.table.item(0, 5).text()
+    QTest.mouseClick(view.table.viewport(), Qt.LeftButton, pos=view.table.visualItemRect(view.table.item(0, 0)).center())
+    app.processEvents()
+    assert "等闪现再开团" in view.table.item(0, 0).text()
+    assert extra.name in view.table.item(0, 0).text()
     assert c.store.get_match(record.match_id).player.augment_ids[-1] == extra.augment_id
     view.result_filter.setCurrentIndex(2)
     assert view.table.rowCount() == 0
@@ -823,8 +838,11 @@ def test_history_dialogs_summary_and_delete(desktop, app):
         if isinstance(dialog, QMessageBox):
             next(b for b in dialog.buttons() if b.text() == "确认删除").click()
 
+    view._edit()
+    dialog = app.activeModalWidget()
+    assert isinstance(dialog, MatchDialog)
     QTimer.singleShot(0, remove)
-    click(view.delete_button)
+    click(dialog.delete_button)
     assert view.kpis["games"].text() == "0" and view.kpis["recent_win_rate"].text() == "0.00%"
     assert view.table.rowCount() == view.augment_table.rowCount() == view.hero_table.rowCount() == 0
     assert not c.store.get_match(record.match_id)
@@ -848,12 +866,12 @@ def test_poll_pause_stale_result_and_resume(app, tmp_path, monkeypatch):
     try:
         wait_for(started.is_set)
         assert "等待 LOL 客户端" in visible_text(w.overlay)
-        click(w.demo_button)
+        click(settings_tab(w, 3).demo_button)
         release.set()
         wait_for(lambda: not c._poll_busy)
         assert c.demo and c.phase == "ChampSelect" and not c._poll_timer.isActive()
         assert len(calls) == 1
-        click(w.demo_button)
+        click(w.settings_view.demo_button)
         wait_for(lambda: c.phase == "Lobby", timeout=1)
         assert c._poll_timer.isActive() and 1500 <= c._poll_timer.interval() <= 2000
         assert len(calls) == 2 and all(t != main_thread() for t in calls)
@@ -955,7 +973,7 @@ def test_live_picks_reconcile_and_record(app, tmp_path, monkeypatch):
         wait_for(lambda: c.last_record is not None)
         assert c.store.get_match("123").player.augment_ids == (aid,)
         assert w.history_view.kpis["games"].text() == "1"
-        assert "珠光护手" in w.history_view.table.item(0, 5).text()
+        assert "珠光护手" in w.history_view.table.item(0, 0).text()
     finally:
         w.quit_application()
 
@@ -976,7 +994,7 @@ def test_damaged_database_main_window_still_works(app, tmp_path):
         c.demo_draw()
         assert len(c.recommendations) == 3
         c.save_demo_record()
-        assert "原库已保留" in w.message.text()
+        assert "原库已保留" in w.message.toolTip()
     finally:
         w.quit_application()
     assert path.read_bytes() == original
@@ -988,8 +1006,8 @@ def test_small_screen_and_settings_disclosure(desktop):
     QApplication.processEvents()
     assert w.minimumWidth() <= 720 and w.minimumHeight() <= 480
     assert w.width() <= 720 and w.height() <= 480
-    assert w.centralWidget().horizontalScrollBar().maximum() > 0
-    w.navigate(5)
+    assert w.match_view.currentWidget().horizontalScrollBar().maximum() == 0
+    settings_tab(w, 3)
     text = visible_text(w.settings_view)
     assert all(term in text for term in ("非官方", "Riot Games", "个人学习", "非商用", "相关性", "因果"))
     assert any(ARAMHEX_LICENSE_URL in link.text() and link.openExternalLinks()
@@ -1005,7 +1023,7 @@ def test_empty_ocr_and_context_changes_clear_old_recommendations(desktop, monkey
     c.request_ocr("unused.png")
     wait_for(lambda: not c.ocr_busy)
     assert not c.candidate_ids and not c.recommendations and c.card_slots == (None,) * 3
-    assert not desktop.overlay.confirm_buttons and all(not f.text() for f in desktop.picker_view.inputs)
+    assert not desktop.overlay.confirm_buttons and all(not f.text() for f in desktop.match_view.picker_view.inputs)
     c.set_candidates([1002])
     c.set_hero(22 if c.hero_id != 22 else 1)
     assert not c.candidate_ids and not c.recommendations
@@ -1028,8 +1046,8 @@ def test_classic_shows_recording_disabled_in_real_mode(app, tmp_path, monkeypatc
         w.show()
         w.overlay.show()
         wait_for(lambda: c.phase == "EndOfGame")
-        assert "CLASSIC" in w.phase_label.text() and "不自动记录" in visible_text(w.overlay)
-        assert "不自动记录" in w.live_view.hint.text()
+        assert "CLASSIC" in w.connection.toolTip() and "不自动记录" in visible_text(w.overlay)
+        assert "不自动记录" in w.match_view.live_view.hint.text()
         assert not c.store.list_matches()
     finally:
         w.quit_application()
@@ -1097,7 +1115,7 @@ def test_manual_correction_during_settlement_reaches_stored_record(app, tmp_path
         release.set()
         wait_for(lambda: c.last_record and c.last_record.player.augment_ids == (aid,))
         assert c.store.get_match("777") == c.last_record and c.picked_ids == (aid,)
-        assert "珠光护手" in w.history_view.table.item(0, 5).text()
+        assert "珠光护手" in w.history_view.table.item(0, 0).text()
         c.clear_picks()
         wait_for(lambda: not c.last_record.player.augment_ids)
         assert c.store.get_match("777") == c.last_record
