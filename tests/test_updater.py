@@ -1,0 +1,436 @@
+"""在隔离目录和模拟网络中验证便携更新，包括实际的 Windows 文件替换。"""
+
+import json
+import os
+import stat
+import subprocess
+import sys
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+from threading import Event
+from zipfile import ZipFile, ZipInfo
+
+import pytest
+import requests
+
+from hextech_aram import updater
+from hextech_aram.config import DEFAULT_UPDATE_REPO_URL, DEFAULT_UPDATE_SOURCE, AppSettings
+from hextech_aram.updater import (
+    AppUpdater, ReleaseInfo, UpdateError, is_newer_version, launch_updater_script, parse_version,
+    resolve_update_endpoint, stage_and_apply_portable_update, verify_local_update_zip,
+)
+
+MANIFEST = "https://example.org/update-manifest.json"
+URL = "https://example.org/portable.zip"
+EXE = "HextechAramHelper.exe"
+GITHUB = "https://api.github.com/repos/name/repo/releases/latest"
+JSDELIVR = "https://cdn.jsdelivr.net/gh/name/repo@main/update-manifest.json"
+FASTLY = "https://fastly.jsdelivr.net/gh/name/repo@main/update-manifest.json"
+RAW = "https://raw.githubusercontent.com/name/repo/main/update-manifest.json"
+ASSET = "https://github.com/name/repo/releases/download/v0.4.0/portable-win64.zip"
+PROXY = f"https://gh-proxy.com/{ASSET}"
+GHFAST = f"https://ghfast.top/{ASSET}"
+
+
+def test_default_update_source_and_explicit_opt_out(tmp_path):
+    path = tmp_path / "settings.json"
+    assert DEFAULT_UPDATE_SOURCE == "88fcfnkh8c-star/hextech-aram-helper"
+    assert DEFAULT_UPDATE_REPO_URL == "https://github.com/" + DEFAULT_UPDATE_SOURCE
+    assert AppSettings().update_source == AppSettings.load(path).update_source == DEFAULT_UPDATE_SOURCE
+    path.write_text('{"band": "high"}', encoding="utf-8")
+    settings = AppSettings.load(path)
+    assert settings.update_source == DEFAULT_UPDATE_SOURCE and settings.band == "high"
+    assert settings.auto_check_app_update and settings.app_update_check_minutes == 30
+    settings.update_source = ""
+    settings.save(path)
+    assert AppSettings.load(path).update_source == ""
+
+
+@pytest.mark.parametrize("minutes, expected", [
+    (5, 5), (1440, 1440), (4, 30), (1441, 30), (True, 30), ("60", 30), (10.5, 30),
+])
+def test_update_check_interval(tmp_path, minutes, expected):
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"app_update_check_minutes": minutes}), encoding="utf-8")
+    assert AppSettings.load(path).app_update_check_minutes == expected
+
+
+class Server:
+    def __init__(self, routes):
+        self.routes = routes
+        self.calls = []
+
+    def get(self, url, *, stream, timeout, headers, allow_redirects):
+        assert stream and timeout > 0 and not allow_redirects
+        self.calls.append(url)
+        body = self.routes[url]
+        if isinstance(body, Exception):
+            raise body
+        response = requests.Response()
+        if isinstance(body, tuple):
+            response.status_code, response.headers["Location"] = body
+            body = b""
+        else:
+            response.status_code = 200
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        response.raw = BytesIO(data)
+        return response
+
+
+def archive(files):
+    stream = BytesIO()
+    with ZipFile(stream, "w") as pack:
+        for name, content in files.items():
+            pack.writestr(name, content)
+    return stream.getvalue()
+
+
+def release(data: bytes):
+    return ReleaseInfo("0.3.0", download_url=URL, sha256=sha256(data).hexdigest(), size_bytes=len(data))
+
+
+@pytest.mark.parametrize("remote,current,expected", [
+    ("v0.2.1", "0.2.0", True), ("0.10.0", "0.2.9", True), ("v0.2", "0.2.0", False),
+    ("0.2.1-alpha", "0.2.0", True), ("0.2.1-beta", "0.2.1", False),
+    ("0.2.1", "0.2.1-rc.1", True), ("1.0.0-rc.10", "1.0.0-rc.2", True),
+    ("1.1rc1", "1.1rc2", False), ("1.1.0+2", "1.1.0+1", False), ("未知", "1.0", False),
+])
+def test_version_order(remote, current, expected):
+    assert parse_version("v0.10.1-beta.2+build") == (0, 10, 1)
+    assert is_newer_version(remote, current) is expected
+
+
+@pytest.mark.parametrize("source", [
+    "", "file:///C:/更新包.zip", "javascript://test", "http://localhost.invalid",
+    "http://example.org", "http://localhost@example.org", "https://bad:99999",
+    "https://bad\\@example.org", "https:///example.org", "gitee:owner/../repo",
+])
+def test_reject_untrusted_endpoints(source):
+    with pytest.raises(UpdateError):
+        resolve_update_endpoint(source)
+
+
+@pytest.mark.parametrize("kind,source,endpoint", [
+    ("github", "name/repo", "https://api.github.com/repos/name/repo/releases/latest"),
+    ("gitee", "gitee:name/repo", "https://gitee.com/api/v5/repos/name/repo/releases/latest"),
+])
+def test_release_api_and_hash_selection(kind, source, endpoint):
+    assert resolve_update_endpoint(source) == resolve_update_endpoint(endpoint) == (kind, endpoint)
+    digest = sha256(b"zip").hexdigest()
+    name = "hextech-win64-v0.4.0.zip"
+    doc = {
+        "tag_name": "v0.4.0", "name": "稳定版", "body": f"更新说明\nSHA-256: {digest}",
+        "html_url": "https://example.org/changelog", "published_at": "2026-10-10T10:10:10Z",
+        "assets": [
+            {"name": "hextech-linux.zip", "browser_download_url": "https://example.org/linux"},
+            {"name": "docs.zip", "browser_download_url": "https://example.org/docs"},
+            {"name": name, "browser_download_url" if kind == "github" else "url": URL, "size": 314},
+        ],
+    }
+    if kind == "github":
+        doc["body"] = "更新说明"
+        doc["assets"].append({"name": name + ".sha256", "browser_download_url": URL + ".sha256"})
+    server = Server({endpoint: doc, URL + ".sha256": f"{digest.upper()}  {name}\n".encode()})
+    service = AppUpdater(session=server)
+    assert service.check_for_update(source) == ReleaseInfo(
+        "0.4.0", "稳定版", doc["body"], URL, digest, 314,
+        doc["html_url"], kind, doc["published_at"],
+    )
+    assert (URL + ".sha256" in server.calls) == (kind == "github")
+    server.calls.clear()
+    assert service.check_for_update(endpoint, "0.4.0") is None
+    assert server.calls == [endpoint]
+
+
+def test_manifest_and_optional_sha():
+    doc = {"version": "v0.4.0", "notes": "优化体验", "download_url": URL, "size_bytes": 54,
+           "html_url": "https://example.org/1", "sha256": "A" * 64}
+    service = AppUpdater(session=Server({MANIFEST: doc}))
+    assert service.check_for_update(MANIFEST) == ReleaseInfo(
+        "0.4.0", "v0.4.0", "优化体验", URL, "a" * 64, 54, doc["html_url"],
+    )
+    doc["sha256"] = "错"
+    with pytest.raises(UpdateError, match="SHA-256"):
+        service.check_for_update(MANIFEST)
+    del doc["sha256"]
+    assert service.check_for_update(MANIFEST).sha256 == ""
+    for key in ("download_url", "html_url"):
+        with pytest.raises(UpdateError, match="地址"):
+            AppUpdater(Server({MANIFEST: {**doc, key: "file:///x"}})).check_for_update(MANIFEST)
+
+
+@pytest.mark.parametrize("source,prior,success", [
+    ("name/repo", {GITHUB: requests.Timeout()}, JSDELIVR),
+    (GITHUB, {GITHUB: (403, ""), JSDELIVR: requests.ConnectionError()}, FASTLY),
+    ("name/repo", {GITHUB: (404, ""), JSDELIVR: {"version": "0.2"}, FASTLY: (503, "")}, RAW),
+])
+def test_github_release_manifest_fallback(source, prior, success):
+    manifest = {"version": "v0.4.0", "download_url": ASSET, "sha256": "A" * 64, "notes": "改进更新"}
+    server = Server({**prior, success: manifest})
+    info = AppUpdater(server).check_for_update(source, "0.3.1")
+    assert info == ReleaseInfo("0.4.0", "v0.4.0", "改进更新", ASSET, "a" * 64)
+    assert server.calls == [*prior, success]
+
+
+def test_github_unreachable_or_no_newer_release():
+    server = Server({url: requests.Timeout() for url in (GITHUB, JSDELIVR, FASTLY, RAW)})
+    service = AppUpdater(server)
+    with pytest.raises(UpdateError):
+        service.check_for_update(GITHUB)
+    assert server.calls == [GITHUB, JSDELIVR, FASTLY, RAW]
+    server.routes[FASTLY] = {"version": "v0.3.1"}
+    assert service.check_for_update(GITHUB, "0.3.1") is None
+
+
+def test_github_asset_digest_avoids_blocked_sidecar():
+    server = Server({GITHUB: {"tag_name": "v0.4.0", "assets": [
+        {"name": "win64.zip", "browser_download_url": ASSET, "digest": "sha256:" + "a" * 64},
+        {"name": "win64.zip.sha256", "browser_download_url": ASSET + ".sha256"},
+    ]}})
+    assert AppUpdater(server).check_for_update("name/repo", "0.3.1").sha256 == "a" * 64
+    assert server.calls == [GITHUB]
+
+
+def test_redirect_checked_before_request():
+    server = Server({MANIFEST: (301, "http://example.org/update.json")})
+    with pytest.raises(UpdateError, match="重定向"):
+        AppUpdater(server).check_for_update(MANIFEST)
+    assert server.calls == [MANIFEST]
+    with pytest.raises(UpdateError):
+        AppUpdater(Server({MANIFEST: requests.Timeout()})).check_for_update(MANIFEST)
+
+
+def test_reject_oversized_release_before_display():
+    doc = {"version": "9.9.9", "download_url": URL, "size_bytes": 10 ** 400}
+    with pytest.raises(UpdateError, match="体积"):
+        AppUpdater(Server({MANIFEST: doc})).check_for_update(MANIFEST, "0.2.0")
+
+
+def test_stream_sha256_and_atomic_download(tmp_path):
+    data = archive({EXE: b"program", "data/fallback/meta.json": b"{}"})
+    server = Server({URL: data})
+    events = []
+    service = AppUpdater(server)
+    path = service.download_update(release(data), tmp_path, lambda *args: events.append(args))
+    assert path.read_bytes() == data
+    assert events[-1][:2] == (len(data), len(data))
+    server.routes[URL] = data + b"!"
+    with pytest.raises(UpdateError, match="SHA-256"):
+        service.download_update(release(data), tmp_path)
+    assert list(tmp_path.iterdir()) == [path] and path.read_bytes() == data
+
+
+def test_github_download_restarts_after_interrupted_stream(tmp_path, monkeypatch):
+    data = archive({EXE: b"program"})
+    info = ReleaseInfo("0.4.0", download_url=ASSET, sha256=sha256(data).hexdigest().upper())
+    server = Server({ASSET: b"partial", PROXY: requests.Timeout(), GHFAST: data})
+    original = requests.Response.iter_content
+
+    def interrupted(response, size):
+        for chunk in original(response, size):
+            yield chunk
+            if chunk == b"partial":
+                raise requests.ConnectionError()
+
+    monkeypatch.setattr(requests.Response, "iter_content", interrupted)
+    result = AppUpdater(server).download_update(info, tmp_path)
+    assert server.calls == [ASSET, PROXY, GHFAST]
+    assert result.read_bytes() == data and list(tmp_path.iterdir()) == [result]
+
+
+def test_github_proxy_requires_hash_and_never_retries_bad_payloads(tmp_path):
+    data = archive({EXE: b"program"})
+    server = Server({ASSET: requests.Timeout(), PROXY: data})
+    service = AppUpdater(server)
+    with pytest.raises(UpdateError):
+        service.download_update(ReleaseInfo("0.4.0", download_url=ASSET), tmp_path)
+    assert server.calls == [ASSET]
+    server.calls.clear()
+    with pytest.raises(UpdateError, match="SHA-256"):
+        service.download_update(ReleaseInfo("0.4.0", download_url=ASSET, sha256="错"), tmp_path)
+    assert not server.calls
+    with pytest.raises(UpdateError, match="SHA-256"):
+        service.download_update(ReleaseInfo("0.4.0", download_url=ASSET, sha256="0" * 64), tmp_path)
+    assert server.calls == [ASSET, PROXY]
+    server.calls.clear()
+    bad = archive({EXE: b"x", "../file": b"x"})
+    server.routes[PROXY] = bad
+    with pytest.raises(UpdateError, match="路径"):
+        service.download_update(ReleaseInfo("0.4.0", download_url=ASSET,
+                                            sha256=sha256(bad).hexdigest()), tmp_path)
+    assert server.calls == [ASSET, PROXY]
+    assert not list(tmp_path.iterdir())
+
+
+def test_github_direct_unverified_response_is_not_installed_or_proxied(tmp_path):
+    server = Server({ASSET: archive({EXE: b"program"})})
+    for digest in ("", "0" * 64):
+        server.calls.clear()
+        with pytest.raises(UpdateError, match="SHA-256"):
+            AppUpdater(server).download_update(ReleaseInfo("0.4.0", download_url=ASSET,
+                                                          sha256=digest), tmp_path)
+        assert server.calls == [ASSET]
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("url", [
+    URL, ASSET + "?token=private", ASSET.replace("github.com", "github.com.test"),
+])
+def test_never_proxy_other_hosts_or_private_links(tmp_path, url):
+    server = Server({url: requests.Timeout()})
+    with pytest.raises(UpdateError):
+        AppUpdater(server).download_update(ReleaseInfo("0.4", download_url=url, sha256="a" * 64), tmp_path)
+    assert server.calls == [url]
+
+
+def test_cancel_and_limit_even_without_content_length(tmp_path, monkeypatch):
+    data = archive({EXE: b"x" * 300000})
+    service = AppUpdater(Server({URL: data}))
+    stop = Event()
+    with pytest.raises(UpdateError, match="取消"):
+        service.download_update(release(data), tmp_path, lambda *args: stop.set(), stop)
+    monkeypatch.setattr(updater, "MAX_DOWNLOAD_BYTES", 1024)
+    with pytest.raises(UpdateError, match="体积"):
+        service.download_update(ReleaseInfo("0.4", download_url=URL), tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("name", [
+    "../outside", "dir/../../outside", "dir\\..\\outside", "/abs", "//host/path", "C:/abs",
+    "C:relative", "settings.json:ads", "logs./file", "DATA /personal.db", "SETTIN~1.JSO",
+    "data/aux.txt", "data//folder",
+])
+def test_zip_slip_and_windows_aliases(tmp_path, name):
+    data = archive({EXE: b"program", name: b"escape"})
+    with pytest.raises(UpdateError, match="路径"):
+        AppUpdater(Server({URL: data})).download_update(release(data), tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+def test_reject_links_duplicates_crc_and_bad_zip(tmp_path):
+    link = ZipInfo("assets")
+    link.create_system = 3
+    link.external_attr = (stat.S_IFLNK | 0o777) << 16
+    for data in (archive({link: b"../settings.json"}), archive({EXE: b"x", EXE.upper(): b"x"}),
+                 archive({"dir": b"file", "DIR/sub": b"conflict"}),
+                 archive({EXE: b"some text"}).replace(b"some text", b"corrupted"), b"not zip"):
+        with pytest.raises(UpdateError):
+            AppUpdater(Server({URL: data})).download_update(release(data), tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("suffix", [".zip.sha256", ".sha256"])
+def test_local_portable_sha256_verified_again_before_install(tmp_path, monkeypatch, suffix):
+    path = tmp_path / "本地更新.zip"
+    data = archive({"HextechAramHelper/" + EXE: b"program", "HextechAramHelper/_internal/x": b"x"})
+    path.write_bytes(data)
+    assert verify_local_update_zip(path) == path
+    sidecar = path.with_suffix(suffix)
+    sidecar.write_text(f"{sha256(data).hexdigest().upper()}  {path.name}\n", encoding="utf-8-sig")
+    assert AppUpdater().verify_local_update_zip(path) == path
+    path.write_bytes(archive({EXE: b"changed"}))
+    with pytest.raises(UpdateError, match="SHA-256"):
+        verify_local_update_zip(path)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    with pytest.raises(UpdateError, match="SHA-256"):
+        stage_and_apply_portable_update(path, tmp_path / "app", 1)
+    sidecar.write_text("内容错误", encoding="utf-8")
+    with pytest.raises(UpdateError, match="SHA-256"):
+        verify_local_update_zip(path)
+
+
+def test_local_zip_checks_portable_layout_paths_and_crc(tmp_path):
+    path = tmp_path / "update.zip"
+    path.write_bytes(archive({EXE: b"program"}))
+    assert verify_local_update_zip(path) == path
+    for data in (archive({"other.exe": b"x"}), archive({EXE: b""}),
+                 archive({EXE: b"p", "../settings.json": b"escape"}),
+                 archive({EXE: b"program"}).replace(b"program", b"damaged"), b"broken"):
+        path.write_bytes(data)
+        with pytest.raises(UpdateError):
+            verify_local_update_zip(path)
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_source_mode_and_recheck_before_stage(tmp_path, monkeypatch):
+    app = tmp_path / "app"
+    path = tmp_path / "update.zip"
+    path.write_bytes(archive({EXE: b"exe"}))
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    assert stage_and_apply_portable_update(path, app, 1) == path
+    with pytest.raises(UpdateError):
+        launch_updater_script(path)
+    assert not app.exists()
+    monkeypatch.setattr(sys, "frozen", True)
+    with pytest.raises(UpdateError, match="SHA-256"):
+        stage_and_apply_portable_update(path, app, 1, expected_sha256="c" * 64)
+    path.write_bytes(archive({"other.exe": b"exe"}))
+    with pytest.raises(UpdateError, match="缺少主程序"):
+        stage_and_apply_portable_update(path, app, 1)
+    path.write_bytes(archive({EXE: b"exe", "../outside": b"!"}))
+    with pytest.raises(UpdateError, match="路径"):
+        stage_and_apply_portable_update(path, app, 1)
+    assert not list((app / "data/updates").iterdir())
+
+
+def test_detached_updater_launch(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    started = []
+    monkeypatch.setattr(subprocess, "Popen", lambda args, **kw: started.append((args, kw)))
+    script = tmp_path / "含空格 的目录" / "apply_update.ps1"
+    launch_updater_script(script)
+    args, options = started[0]
+    assert args[-2:] == ["-File", script]
+    assert options["creationflags"] == subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS
+    assert options["env"]["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+
+
+def run_script(script):
+    return subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+         "-File", script], timeout=30, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+
+
+def test_powershell_replaces_and_restarts_without_touching_user_files(tmp_path, monkeypatch):
+    app = tmp_path / "便携版 [测试] ' A"
+    protected = ["settings.json", "data/personal.db", "data/personal.db-wal", "data/personal.db-shm",
+                 "data/cache/a/b.json", "data/icons/a.png", "data/updates/existing.zip", "logs/app.log"]
+    for name in protected + [EXE, "_internal/old.dll"]:
+        target = app / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"keep")
+    # 用系统自带的短命令模拟新版主程序，不启动真实桌面程序。
+    executable = (Path(os.environ["SystemRoot"]) / "System32/whoami.exe").read_bytes()
+    package = tmp_path / "update.zip"
+    files = {EXE: executable, "_internal/old.dll": b"new", "data/fallback/new.json": b"{}",
+             **{name.upper(): b"overwrite" for name in protected}}
+    package.write_bytes(archive({"HextechAramHelper/" + k: v for k, v in files.items()}))
+    process = subprocess.Popen([sys.executable, "-c", "pass"], creationflags=subprocess.CREATE_NO_WINDOW)
+    assert process.wait(timeout=10) == 0
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    script = AppUpdater().stage_and_apply_portable_update(
+        package, app, process.pid, expected_sha256=sha256(package.read_bytes()).hexdigest(),
+    )
+    assert script.name == "apply_update.ps1" and script.is_relative_to(app / "data/updates")
+    result = run_script(script)
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert (app / EXE).read_bytes() == executable and (app / "_internal/old.dll").read_bytes() == b"new"
+    assert (app / "data/fallback/new.json").read_bytes() == b"{}"
+    assert all((app / name).read_bytes() == b"keep" for name in protected)
+    assert not (script.parent / "stage").exists()
+    assert not (script.parent / "backup").exists()
+
+
+def test_powershell_rolls_back_after_copy_conflict(tmp_path, monkeypatch):
+    app = tmp_path / "app"
+    (app / "z.txt").mkdir(parents=True)
+    (app / EXE).write_bytes(b"old")
+    package = tmp_path / "new.zip"
+    package.write_bytes(archive({EXE: b"new", "z.txt": b"conflict"}))
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    script = stage_and_apply_portable_update(package, app, 2147483647)
+    assert run_script(script).returncode != 0
+    assert (app / EXE).read_bytes() == b"old" and (app / "z.txt").is_dir()
+    assert (script.parent / "error.txt").is_file()

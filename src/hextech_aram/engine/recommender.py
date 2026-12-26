@@ -1,0 +1,165 @@
+"""选人、海克斯和局内推荐。所有胜率与分差均使用比例，数据只从仓库读取。"""
+
+from collections import Counter
+from collections.abc import Iterable
+from dataclasses import replace
+from functools import cache
+from math import isfinite
+
+from ..config import Band
+from ..data.repository import DataRepository
+from ..models import (
+    AugmentRecommendation, BuildAdvice, ChampSelectAdvice, ChampSelectState,
+    ChampSwapRecommendation, LiveMatchState,
+)
+from .build import build_advice, hero_tags, prefers_magic
+
+_ROLES = ("Tank", "Fighter", "Mage", "Assassin", "Marksman", "Support")
+_TIERS = ("S+", "S", "A", "B", "C", "D")
+
+
+def smoothed_win_rate(wins: int, games: int, prior_wr: float, k: float = 300) -> float:
+    """先验相当于 k 场该英雄的平均表现，零样本时直接回退到先验。"""
+    if not 0 <= wins <= games or not 0 <= prior_wr <= 1 or not isfinite(k) or k < 0:
+        raise ValueError("胜场、场次、先验胜率或平滑权重无效")
+    return (wins + prior_wr * k) / (games + k) if games else prior_wr
+
+
+def hero_tier(win_rate: float) -> str:
+    return _TIERS[sum(win_rate < t for t in (0.55, 0.53, 0.50, 0.48, 0.46))]
+
+
+def augment_tier(smoothed_wr: float, hero_base_wr: float) -> str:
+    delta = round(smoothed_wr - hero_base_wr, 10)
+    return _TIERS[sum(delta < t for t in (0.05, 0.03, 0.01, -0.01, -0.03))]
+
+
+def _composition(roles: list[tuple[str, ...]]) -> tuple[dict[str, int], dict[str, float]]:
+    """双定位计入两个标签，估算伤害倾向时每名英雄仅算一次。"""
+    counts = Counter(tag for tags in roles for tag in tags)
+    magic = sum(prefers_magic(tags) for tags in roles)
+    physical = sum(not prefers_magic(tags) and bool({"Marksman", "Fighter", "Assassin"}.intersection(tags))
+                   for tags in roles)
+    gaps = {}
+    if roles:
+        if not counts["Tank"] and not counts["Fighter"]:
+            gaps["缺前排"] = 0.05
+        if not counts["Marksman"] and not counts["Fighter"]:
+            gaps["缺持续输出"] = 0.025
+        if magic - physical >= 3:
+            gaps["AP 过于集中，缺物理伤害"] = (magic - physical - 2) * 0.015
+        if physical - magic >= 3:
+            gaps["AD 过于集中，缺法术伤害"] = (physical - magic - 2) * 0.015
+    return {key: counts[key] for key in _ROLES}, gaps
+
+
+class Recommender:
+    """复用调用方仓库，单次指定分段不会修改仓库的默认分段。"""
+
+    def __init__(self, repo: DataRepository):
+        self.repo = repo
+
+    def recommend_champ_select(self, state: ChampSelectState, band: Band | None = None) -> ChampSelectAdvice:
+        current_id = state.hero_id or 0
+        current = self.repo.get_hero(current_id, band)
+        teammates = [hero_tags(self.repo, hid, band) for hid in state.ally_hero_ids if hid]
+        roles = teammates + ([hero_tags(self.repo, current_id, band)] if current_id else [])
+        composition, gaps = _composition(roles)
+        bench = []
+        seen = {current_id, *state.ally_hero_ids}
+        for entry in state.bench:
+            hid = entry.hero_id
+            if not entry.available or hid in seen or hid <= 0:
+                continue
+            seen.add(hid)
+            target = self.repo.get_hero(hid, band)
+            _, after = _composition(teammates + [hero_tags(self.repo, hid, band)])
+            # 比较换人前后整队的短板，防止换掉唯一前排仍被奖励。
+            bonus = sum(gaps.values()) - sum(after.values())
+            reasons = [f"改善阵容短板「{gap}」" for gap, cost in gaps.items() if cost > after.get(gap, 0)]
+            reasons += [f"换人后需留意「{gap}」" for gap, cost in after.items() if cost > gaps.get(gap, 0)]
+            delta = target.win_rate - current.win_rate if target and current else None
+            if delta is not None:
+                reasons.append(f"{target.name}较{current.name}胜率相差 {delta * 100:+.2f} 个百分点")
+            elif target:
+                reasons.append(f"{target.name}分段胜率 {target.win_rate:.2%}，当前英雄无可比数据")
+            else:
+                reasons.append("候补英雄暂无该分段统计，仅供阵容参考")
+            # 缺失数据不参与胜率对比，也不标成最佳换人。
+            score = target.win_rate + bonus if target else 0.0
+            bench.append(ChampSwapRecommendation(
+                current_hero_id=current_id, target_hero_id=hid, score=score,
+                score_delta=score - current.win_rate if current and target else 0.0,
+                current_win_rate=current.win_rate if current else None,
+                target_win_rate=target.win_rate if target else None, delta_win_rate=delta,
+                current_tier=hero_tier(current.win_rate) if current else "",
+                target_tier=hero_tier(target.win_rate) if target else "",
+                reasons=tuple(reasons),
+            ))
+        bench.sort(key=lambda row: row.score, reverse=True)
+        return ChampSelectAdvice(composition, tuple(gaps), bench, [row for row in bench if row.score_delta > 0])
+
+    def recommend_augments(
+        self, hero_id: int, candidate_ids: Iterable[int], picked_ids: Iterable[int] = (),
+        band: Band | None = None,
+    ) -> list[AugmentRecommendation]:
+        hero = self.repo.get_hero(hero_id, band)
+        base = hero.win_rate if hero else 0.5
+        stats = {s.augment_id: s for s in self.repo.get_hero_augments(hero_id, band)}
+        picked = set(picked_ids)
+        choices = []
+        for aid in dict.fromkeys(candidate_ids):
+            if aid in picked or aid <= 0:
+                continue
+            stat = stats.get(aid)
+            games = stat.games if stat else 0
+            raw = stat.win_rate if stat and games else None
+            wr = smoothed_win_rate(stat.wins if stat else 0, games, base)
+            delta = wr - base
+            low = stat is None or games == 0 or stat.low_sample
+            linked = tuple(self.repo.get_augment_items(hero_id, aid))
+            meta = self.repo.get_augment(aid)
+            name = meta.name if meta else f"海克斯 {aid}"
+            if raw is None:
+                reasons = [f"{name}暂无该英雄的分段样本，无法评定强度"]
+            else:
+                reasons = [
+                    f"{name}共 {games:,} 场，原始胜率 {raw:.2%}，平滑后 {wr:.2%}",
+                    f"相对英雄基准 {base:.2%} 相差 {delta * 100:+.2f} 个百分点",
+                ]
+                if low:
+                    reasons.append("样本较少，结果波动较大")
+            if linked:
+                reasons.append("联动装备可选" + "、".join(ref.name for ref in linked))
+            choices.append(AugmentRecommendation(
+                augment_id=aid, score=wr if games else 0.0, reasons=tuple(reasons), stat=stat,
+                raw_win_rate=raw, smoothed_win_rate=wr, delta_win_rate=delta, games=games,
+                low_sample=low, tier=augment_tier(wr, base) if games else "",
+                linked_items=linked,
+            ))
+        choices.sort(key=lambda choice: (choice.score, choice.games), reverse=True)
+        if choices and choices[0].games:
+            choices[0] = replace(choices[0], is_best=True)
+        return choices
+
+    def recommend_live_build(self, match: LiveMatchState, band: Band | None = None) -> BuildAdvice:
+        return build_advice(self.repo, match, band)
+
+
+@cache
+def _default_engine() -> Recommender:
+    return Recommender(DataRepository())
+
+
+def recommend_champ_select(state: ChampSelectState, band: Band | None = None) -> ChampSelectAdvice:
+    return _default_engine().recommend_champ_select(state, band)
+
+
+def recommend_augments(
+    hero_id: int, candidate_ids: Iterable[int], picked_ids: Iterable[int] = (), band: Band | None = None,
+) -> list[AugmentRecommendation]:
+    return _default_engine().recommend_augments(hero_id, candidate_ids, picked_ids, band)
+
+
+def recommend_live_build(match: LiveMatchState, band: Band | None = None) -> BuildAdvice:
+    return _default_engine().recommend_live_build(match, band)

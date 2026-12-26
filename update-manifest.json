@@ -1,0 +1,8 @@
+{
+  "version": "0.3.1",
+  "notes": "海克斯大乱斗助手 v0.3.1 支持后台定时检查新版，局内延后提醒，局外可从托盘打开助手一键更新。新增备用更新源、下载加速和本地包更新。",
+  "sha256": "e5354deddfdf992a90c7432b783c7d80abc777401c750bde4a7ff1af3df7e852",
+  "size_bytes": 61059123,
+  "download_url": "https://github.com/88fcfnkh8c-star/hextech-aram-helper/releases/download/v0.3.1/HextechAramHelper-v0.3.1-win64.zip",
+  "html_url": "https://github.com/88fcfnkh8c-star/hextech-aram-helper/releases/tag/v0.3.1"
+}

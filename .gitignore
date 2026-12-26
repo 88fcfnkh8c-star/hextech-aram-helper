@@ -1,0 +1,25 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+build/
+dist/
+*.spec
+*.egg-info/
+
+!/assets/hextech_emblem.png
+!/assets/hextech_icon.ico
+!/update-manifest.json
+
+# 本地配置、个人记录及可重新下载的缓存。data/fallback 随项目分发。
+/settings.json
+/data/cache/
+/data/icons/
+/data/updates/
+/data/personal.db
+/data/personal.db-*
+/个人战绩.json
+/海克斯统计.json
+/aramhex.json
+/logs/

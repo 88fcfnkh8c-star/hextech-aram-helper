@@ -1,0 +1,165 @@
+"""只模拟网络返回与最终启动脚本，实际运行 Qt 定时器、后台队列和本地包校验。"""
+
+import hashlib
+import os
+import sys
+import zipfile
+from threading import current_thread, main_thread
+from time import monotonic, sleep
+from types import SimpleNamespace
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtWidgets import QApplication
+
+from hextech_aram.config import DEFAULT_UPDATE_SOURCE, AppSettings
+from hextech_aram.data.repository import DataRepository
+from hextech_aram.monitor import MatchSnapshot
+from hextech_aram.ui import app_controller
+from hextech_aram.updater import ReleaseInfo
+
+
+@pytest.fixture
+def controller(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    c = app_controller.AppController(
+        repo=DataRepository(tmp_path / "cache"), settings=AppSettings(auto_sync_data=False),
+        settings_path=tmp_path / "settings.json", db_path=tmp_path / "test.db", icon_dir=tmp_path / "icons",
+    )
+    monkeypatch.setattr(c, "_start_polling", lambda: None)
+    try:
+        yield c
+    finally:
+        c.shutdown()
+        app.processEvents()
+        assert not c._startup_timer.isActive() and not c._update_timer.isActive()
+
+
+def wait_for(condition):
+    deadline = monotonic() + 5
+    while not condition():
+        assert monotonic() < deadline, "等待后台检查或安装任务超时"
+        QApplication.processEvents()
+        sleep(.01)
+
+
+def test_update_timers_follow_preferences_and_mode(controller, monkeypatch):
+    c = controller
+    checks = []
+    monkeypatch.setattr(c, "check_app_update", lambda *, silent: checks.append(silent))
+    c.start(register_hotkeys=False)
+    assert c._startup_timer.isActive() and c._startup_timer.interval() == 3000
+    assert c._update_timer.isActive() and c._update_timer.interval() == 30 * 60_000
+    c._startup_timer.start(1)
+    wait_for(lambda: checks)
+    c._update_timer.timeout.emit()
+    assert checks == [True, True]
+    for enabled, source in ((False, DEFAULT_UPDATE_SOURCE), (True, "")):
+        c.set_update_preferences(enabled, source)
+        assert not c._update_timer.isActive()
+        c._startup_checks()
+        c._update_timer.timeout.emit()
+        assert len(checks) == 2
+    c.set_update_preferences(True, DEFAULT_UPDATE_SOURCE, 5)
+    assert c._update_timer.isActive() and c._update_timer.interval() == 5 * 60_000
+    assert AppSettings.load(c.settings_path).app_update_check_minutes == 5
+    c.set_demo(True)
+    assert not c._update_timer.isActive()
+    c.set_demo(False)
+    assert c._startup_timer.isActive() and c._update_timer.isActive()
+
+
+def test_game_defers_only_latest_update_and_manual_check_can_restore_it(controller, monkeypatch):
+    c = controller
+    older, newer = ReleaseInfo("0.4.0"), ReleaseInfo("0.5.0")
+    replies = iter([older, newer, older, newer, older, newer, newer, newer])
+    monkeypatch.setattr(c.updater, "check_for_update", lambda source: next(replies))
+    updates = []
+    c.update_available.connect(updates.append)
+    c._apply_snapshot(MatchSnapshot("InProgress"))
+    for _ in range(3):
+        c.check_app_update(silent=True)
+        wait_for(lambda: not c.update_busy)
+        assert not updates and c.available_update is None
+    c._apply_snapshot(MatchSnapshot("EndOfGame"))
+    assert updates == [newer] and c.available_update == newer
+    c._apply_snapshot(MatchSnapshot("Lobby"))
+    for _ in range(2):
+        c.check_app_update(silent=True)
+        wait_for(lambda: not c.update_busy)
+    assert updates == [newer]
+    c.ignore_update(newer)
+    c.check_app_update(silent=True)
+    wait_for(lambda: not c.update_busy)
+    assert updates == [newer, None]
+    c.check_app_update()
+    wait_for(lambda: not c.update_busy)
+    assert updates == [newer, None, newer]
+    c.set_update_preferences(True, "another/repo")
+    c.check_app_update(silent=True)
+    wait_for(lambda: not c.update_busy)
+    assert updates == [newer, None, newer, None]
+
+
+def test_disabling_checks_drops_pending_and_late_results(controller, monkeypatch):
+    c = controller
+    monkeypatch.setattr(c.updater, "check_for_update", lambda source: ReleaseInfo("0.4.0"))
+    updates = []
+    c.update_available.connect(updates.append)
+    c._apply_snapshot(MatchSnapshot("InProgress"))
+    c.check_app_update(silent=True)
+    wait_for(lambda: not c.update_busy)
+    c.check_app_update(silent=True)
+    c.set_update_preferences(True, "")
+    wait_for(lambda: not c.update_busy)
+    c._apply_snapshot(MatchSnapshot("Lobby"))
+    assert not updates and not c.available_update
+
+
+def test_local_update_in_source_mode_never_starts_installation(controller, tmp_path):
+    c = controller
+    notices = []
+    c.notice.connect(notices.append)
+    c.install_local_update(tmp_path / "本地包.zip")
+    assert not c.update_busy and "绿色便携版" in c.update_status and notices == [c.update_status]
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_offline_portable_update_validates_before_launch(controller, tmp_path, monkeypatch, valid):
+    c = controller
+    c.offline = True
+    c.start(register_hotkeys=False)
+    assert not c._startup_timer.isActive() and not c._update_timer.isActive()
+    package = tmp_path / "本地包.zip"
+    with zipfile.ZipFile(package, "w") as archive:
+        archive.writestr("绿色版/HextechAramHelper.exe", b"test program")
+    digest = hashlib.sha256(package.read_bytes()).hexdigest() if valid else "0" * 64
+    package.with_suffix(".zip.sha256").write_text(digest, encoding="utf-8")
+    events = []
+    verify = c.updater.verify_local_update_zip
+
+    def verify_in_worker(path):
+        assert current_thread() != main_thread()
+        events.append("校验")
+        return verify(path)
+
+    def launch(script):
+        assert current_thread() == main_thread()
+        assert (script.parent / "stage/HextechAramHelper.exe").read_bytes() == b"test program"
+        events.append("启动")
+
+    monkeypatch.setattr(c.updater, "verify_local_update_zip", verify_in_worker)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(app_controller, "FROZEN", True)
+    monkeypatch.setattr(app_controller, "APP_DIR", tmp_path)
+    monkeypatch.setattr(app_controller, "launch_updater_script", launch)
+    monkeypatch.setattr(app_controller, "QCoreApplication", SimpleNamespace(quit=lambda: events.append("退出")))
+    c.install_local_update(package)
+    wait_for(lambda: not c.update_busy or "退出" in events)
+    if valid:
+        assert events == ["校验", "启动", "退出"]
+    else:
+        assert events == ["校验"] and "SHA-256" in c.update_status
+        assert not (tmp_path / "data/updates").exists()

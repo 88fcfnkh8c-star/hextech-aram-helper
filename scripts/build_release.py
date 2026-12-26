@@ -1,0 +1,315 @@
+"""在项目虚拟环境中构建、验证并打包 Windows x64 绿色版。"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import sysconfig
+import tomllib
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from zipfile import ZIP_DEFLATED, ZipFile
+
+from PIL import Image, ImageDraw, ImageOps
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from hextech_aram.config import (
+    APP_VERSION, ARAMHEX_LICENSE_URL, ARAMHEX_SOURCE, DEFAULT_UPDATE_REPO_URL,
+    DEFAULT_UPDATE_SOURCE, is_safe_url,
+)
+from hextech_aram.data.snapshot import ALL_FILES
+from hextech_aram.updater import MAX_DOWNLOAD_BYTES, verify_local_update_zip
+
+NAME = "HextechAramHelper"
+EXE = f"{NAME}.exe"
+ARCHIVE = f"{NAME}-v{APP_VERSION}-win64.zip"
+MANIFEST = "update-manifest.json"
+DEFAULT_NOTES = (
+    f"海克斯大乱斗助手 v{APP_VERSION} 支持后台定时检查新版，局内延后提醒，"
+    "局外可从托盘打开助手一键更新。新增备用更新源、下载加速和本地包更新。"
+)
+ASSETS = ROOT / "assets"
+ICON = ASSETS / "hextech_icon.ico"
+EMBLEM = ASSETS / "hextech_emblem.png"
+ICON_SIZES = (16, 24, 32, 48, 64, 128, 256)
+GUIDE = f"""海克斯大乱斗助手 v{APP_VERSION}  ·  Windows x64 绿色便携版
+
+请将整个压缩包解压到有写入权限的目录，保留 _internal 文件夹，双击 {EXE}。
+无需安装 Python。请勿直接在压缩包里运行或仅复制 exe。
+
+首次使用
+• 默认使用内置离线样本，正常启动后自动同步统计。若网络较慢，可在「设置与数据」
+  中更换数据源或导入朋友导出的统计包。演练模式无需启动游戏。
+• 建议使用无边框窗口。实机进游戏时默认隐藏主窗口和浮窗，回到选人或结算时
+  恢复主窗口。演练不触发自动隐藏。可在「设置与数据」中调整这几项行为。
+• F8 截屏识别，主窗口已隐藏时只弹出迷你浮窗。F9 切换浮窗。F10 隐藏全部，
+  再按恢复，局内优先只显示浮窗。识别需 Windows PowerShell 和系统简体中文
+  OCR 功能。请在实际选择前核对结果。
+• 点击关闭按钮默认隐藏到系统托盘。双击托盘图标切换主窗口，右键可识别、
+  切换浮窗或选择「退出程序」。三组热键均可在设置中更改。
+• 个人战绩在 data/personal.db，设置在 settings.json。迁移前请先退出助手并备份
+  整个目录。分享时请发送原版 ZIP，避免泄露战绩和个人配置。
+
+程序更新
+• 已预设 {DEFAULT_UPDATE_SOURCE}。正常启动约 3 秒后检查新版，默认每 30 分钟复查。
+  局内延至对局结束后提醒。点击托盘通知或双击托盘图标，打开主窗口后点击
+  「立即更新」。更新后自动重启，保留设置、个人战绩和缓存。
+• 在「设置与数据」中可手动检查、调整间隔（5～1440 分钟）或停用自动检查。
+  演练和离线模式会暂停自动检查。清空发布源可关闭联网检查，已存的空值会保留，
+  需要重新启用时点击「恢复默认」。联网更新须通过 SHA-256 和压缩包完整性校验。
+• 联网更新不畅时，从可信发布者获取原版 ZIP 和同名 .zip.sha256 文件，放在
+  同一目录。点击「本地包更新」直接选择 ZIP，无需解压。校验失败请重新下载。
+  发布页  {DEFAULT_UPDATE_REPO_URL}/releases
+
+非官方社区项目，仅供学习与非商用，未经 Riot Games 认可或赞助。
+胜率统计来自 AramHex，离线样本按场次抽样。统计结果不保证本局胜负。
+{ARAMHEX_SOURCE}
+CC BY-NC 4.0  {ARAMHEX_LICENSE_URL}
+静态资料来自 Riot Data Dragon 和 CommunityDragon。
+"""
+
+
+def _fallback_emblem() -> Image.Image:
+    """四倍采样绘制金色倒角、对称翼纹和蓝水晶切面，分别缩小到各档 DPI。"""
+    image = Image.new("RGBA", (1024, 1024))
+    pen = ImageDraw.Draw(image)
+
+    def facet(color, *points):
+        pen.polygon([(x * 4, y * 4) for x, y in points], fill=color)
+
+    def hexagon(radius):
+        dx, dy = round(radius * .866), radius // 2
+        return [(128, 128 - radius), (128 + dx, 128 - dy), (128 + dx, 128 + dy),
+                (128, 128 + radius), (128 - dx, 128 + dy), (128 - dx, 128 - dy)]
+
+    facet("#102037", *hexagon(126))
+    outer, inner = hexagon(123), hexagon(109)
+    for i, color in enumerate(("#f9cb78", "#bc7c39", "#815020", "#dfa04e", "#ffe8ad", "#fff4cd")):
+        facet(color, outer[i-1], outer[i], inner[i], inner[i-1])
+    facet("#89572c", *inner)
+    facet("#ffda90", *hexagon(106))
+    mask = Image.new("L", image.size)
+    ImageDraw.Draw(mask).polygon([(x*4, y*4) for x, y in hexagon(103)], fill=255)
+    halo = ImageOps.colorize(Image.radial_gradient("L"), "#0677ad", "#040c23", whitepoint=158)
+    image.paste(halo.resize(image.size), mask=mask)
+
+    for side in (-1, 1):
+        for y, length, color in ((81, 36, "#fff0b0"), (109, 23, "#ecc479"), (137, 35, "#cc8939")):
+            x = 128 + side * 80
+            tail = x - side * length
+            facet(color, (x, y), (tail, y + length // 2), (tail, y + length // 2 + 13), (x, y+12))
+            facet("#9e5c23", (x, y+12), (tail, y + length // 2 + 13),
+                  (tail, y + length // 2 + 17))
+
+    top, left, bottom, right = (128, 41), (76, 115), (128, 215), (180, 115)
+    crest, core = (128, 86), (128, 143)
+    facet("#091834", (128, 32), (68, 114), (128, 227), (188, 114))
+    facet("#a3ffff", top, left, crest)
+    facet("#29cdfd", top, crest, right)
+    facet("#12a9fd", crest, left, core)
+    facet("#0073ce", crest, core, right)
+    facet("#0056ae", left, bottom, core)
+    facet("#082874", right, core, bottom)
+    facet("#efffff", top, (92, 111), left)
+    facet("#40edff", left, (92, 111), bottom)
+    facet("#0290e3", right, (166, 111), bottom)
+    facet("#88ffff", top, (166, 111), right)
+    facet("#8afaff", crest, (110, 115), core, (146, 115))
+    facet("#ffffff", (128, 97), (122, 115), (128, 131), (134, 115))
+    return image
+
+
+def _brand_image(raw: Path) -> Image.Image:
+    if not raw.exists():
+        return _fallback_emblem()
+    # 裁去外围留白，四倍采样保留金属棱角和圆角边缘的透明度。
+    with Image.open(raw) as source:
+        image = ImageOps.fit(ImageOps.exif_transpose(source), (1024, 1024),
+                             method=Image.Resampling.LANCZOS, bleed=0.09).convert("RGBA")
+    mask = Image.new("L", image.size)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, 1023, 1023), radius=204, fill=255)
+    image.putalpha(mask)
+    return image
+
+
+def draw_icon(path: Path, image: Image.Image | None = None) -> None:
+    path.parent.mkdir(exist_ok=True, parents=True)
+    if image is None:
+        image = _brand_image(ASSETS / "hextech_emblem_raw.jpg")
+    image.save(path, format="ICO", sizes=[(s, s) for s in ICON_SIZES])
+
+
+def prepare_brand_assets(assets_dir: Path = ASSETS) -> None:
+    """从同一张原图生成窗口徽标和多分辨率系统图标。"""
+    image = _brand_image(assets_dir / "hextech_emblem_raw.jpg")
+    draw_icon(assets_dir / ICON.name, image)
+    image.resize((256, 256), Image.Resampling.LANCZOS).save(assets_dir / EMBLEM.name)
+
+
+def freeze(work: Path) -> Path:
+    version = tuple(map(int, APP_VERSION.split("."))) + (0,)
+    version_file = work / "version.txt"
+    version_file.write_text(f"""VSVersionInfo(
+  ffi=FixedFileInfo(filevers={version}, prodvers={version}, OS=0x40004, fileType=1),
+  kids=[StringFileInfo([StringTable('080404B0', [
+    StringStruct('FileDescription', '海克斯大乱斗助手'),
+    StringStruct('ProductName', '海克斯大乱斗助手'),
+    StringStruct('OriginalFilename', '{EXE}'),
+    StringStruct('FileVersion', '{APP_VERSION}'),
+    StringStruct('ProductVersion', '{APP_VERSION}')])]),
+    VarFileInfo([VarStruct('Translation', [2052, 1200])])])""", encoding="utf-8")
+    args = [
+        sys.executable, "-m", "PyInstaller", "--onedir", "--windowed", "--noupx",
+        "--name", NAME, "--icon", str(ICON), "--paths", str(ROOT / "src"),
+        "--specpath", str(work), "--workpath", str(work / "build"),
+        "--distpath", str(work / "out"), "--log-level", "WARN",
+        "--exclude-module", "pytest", "--exclude-module", "_pytest",
+        "--version-file", str(version_file), "--exclude-module", "tkinter",
+        "--add-data", f"{ICON}:assets", "--add-data", f"{EMBLEM}:assets",
+    ]
+    # 与源码包共用离线样本白名单，避免夹带临时备份、配置或个人记录。
+    for name in ALL_FILES:
+        src = ROOT / "data" / "fallback" / name
+        args.extend(["--add-data", f"{src}:{src.parent.relative_to(ROOT).as_posix()}"])
+    subprocess.run([*args, str(ROOT / "run.py")], cwd=ROOT, check=True,
+                   env={**os.environ, "PYINSTALLER_CONFIG_DIR": str(work / "cache")})
+    app = work / "out" / NAME
+    (app / "使用说明.txt").write_text(GUIDE, encoding="utf-8")
+    return app
+
+
+def verify_exe(app: Path) -> None:
+    for flags in (["--check"], ["--offline", "--check"]):
+        result = subprocess.run([app / EXE, *flags], cwd=app, timeout=60, capture_output=True,
+                                encoding="utf-8", errors="replace")
+        sources = ("离线样本",) if "--offline" in flags else ("离线样本", "完整缓存")
+        if (result.returncode or not result.stdout.startswith(sources)
+                or not all(s in result.stdout for s in ("英雄", "海克斯", "装备"))):
+            raise RuntimeError(f"运行 {' '.join(flags)} 失败（退出码 {result.returncode}）"
+                               f"\n{result.stdout}\n{result.stderr}")
+        print(" ".join(flags), result.stdout.strip())
+
+
+def package(app: Path, download_url: str = "", notes: str = DEFAULT_NOTES, *,
+            repo: str = DEFAULT_UPDATE_SOURCE) -> None:
+    if {path.name for path in app.iterdir()} != {EXE, "_internal", "使用说明.txt"}:
+        raise ValueError("绿色版根目录内容异常，已停止打包以免夹带个人数据")
+    archive = app.parent / ARCHIVE
+    with ZipFile(archive, "w", compression=ZIP_DEFLATED) as bundle:
+        for path in sorted(app.rglob("*")):
+            if path.is_symlink() or path.is_junction():
+                raise ValueError(f"打包目录包含链接，已停止打包。{path}")
+            if path.is_file():
+                bundle.write(path, path.relative_to(app.parent).as_posix())
+    if archive.stat().st_size > MAX_DOWNLOAD_BYTES:
+        raise ValueError("生成的 ZIP 超过程序更新器下载上限，请检查打包内容")
+    with archive.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    archive.with_suffix(".zip.sha256").write_text(f"{digest}  {ARCHIVE}\n", encoding="utf-8")
+    # 使用实际更新器校验即将发给用户的 ZIP 和校验文件，避免发布无法安装的包。
+    verify_local_update_zip(archive)
+    releases = f"https://github.com/{repo}/releases"
+    manifest = {
+        "version": APP_VERSION, "notes": notes, "sha256": digest, "size_bytes": archive.stat().st_size,
+        "download_url": download_url or f"{releases}/download/v{APP_VERSION}/{ARCHIVE}",
+        "html_url": f"{releases}/tag/v{APP_VERSION}",
+    }
+    (app.parent / MANIFEST).write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+
+
+def _contains_link(path: Path) -> bool:
+    return any(p.is_symlink() or p.is_junction() for p in (*reversed(path.parents), path))
+
+
+def publish(output: Path, dist: Path) -> None:
+    """只发布本次构建的文件，保留旧目录里运行时产生的数据以及其他分发包。"""
+    # 先替换主程序，若仍在运行就提前失败。全部文件就绪后再发布清单。
+    paths = [Path(NAME, EXE), Path(NAME, "使用说明.txt")]
+    paths.extend(src.relative_to(output) for src in (output / NAME / "_internal").rglob("*")
+                 if src.is_file())
+    paths.extend(map(Path, (ARCHIVE, f"{ARCHIVE}.sha256", MANIFEST)))
+    files = [(output / path, dist / path) for path in paths]
+    # 两份清单均在构建临时目录中准备好，最后原子替换，避免发布半写入的 JSON。
+    root_copy = output / "root-manifest.json"
+    files.append((root_copy, dist.parent / MANIFEST))
+    for _, dest in files:
+        if _contains_link(dest) or dest.is_dir():
+            raise ValueError(f"发布目标存在链接或同名目录，请先检查 {dest}")
+    with root_copy.open("xb") as copy:
+        copy.write((output / MANIFEST).read_bytes())
+    for src, dest in files:
+        dest.parent.mkdir(exist_ok=True, parents=True)
+        src.replace(dest)
+
+
+def verify_distribution(dist: Path) -> None:
+    """核对最终 ZIP、校验文件、更新清单和发布目录中的关键文件。"""
+    archive = dist / ARCHIVE
+    raw = (dist / MANIFEST).read_bytes()
+    if (dist.parent / MANIFEST).read_bytes() != raw:
+        raise ValueError("项目根目录和 dist 的更新清单不一致")
+    manifest = json.loads(raw.decode("utf-8"))
+    with archive.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    checksum = archive.with_suffix(".zip.sha256").read_text(encoding="utf-8")
+    if (checksum != f"{digest}  {ARCHIVE}\n" or manifest["sha256"] != digest
+            or manifest["size_bytes"] != archive.stat().st_size or manifest["version"] != APP_VERSION):
+        raise ValueError("发布包与校验文件或更新清单不一致")
+    with ZipFile(archive) as bundle:
+        for filename in (EXE, "使用说明.txt", f"_internal/assets/{ICON.name}", f"_internal/assets/{EMBLEM.name}"):
+            if bundle.read(f"{NAME}/{filename}") != (dist / NAME / filename).read_bytes():
+                raise ValueError(f"发布包内容不一致。{filename}")
+    print(f"SHA-256  {digest}")
+
+
+def remove_previous_archive(dist: Path) -> None:
+    """仅清理校验文件与内容匹配的旧版发布包，原有解压目录中可能含有用户数据。"""
+    archive = dist / f"{NAME}-v0.3.0-win64.zip"
+    checksum = archive.with_suffix(".zip.sha256")
+    if not all(not _contains_link(p) and p.is_file() for p in (archive, checksum)):
+        return
+    with archive.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if checksum.read_text(encoding="utf-8", errors="replace").split() == [digest, archive.name]:
+        archive.unlink()
+        checksum.unlink()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", default=DEFAULT_UPDATE_SOURCE, help="发布仓库，格式为 owner/repo")
+    parser.add_argument("--download-url", default="", help="自托管 ZIP 地址，留空时使用 GitHub Release")
+    parser.add_argument("--notes", default=DEFAULT_NOTES, help="更新说明")
+    args = parser.parse_args()
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+/[a-zA-Z0-9_-][a-zA-Z0-9._-]*", args.repo):
+        parser.error("请使用 owner/repo 格式的 GitHub 仓库名")
+    if args.download_url and not is_safe_url(args.download_url):
+        parser.error("请使用 HTTPS 下载地址，或使用本机 HTTP 地址进行测试")
+    if sysconfig.get_platform() != "win-amd64":
+        parser.error("请使用 Windows x64 Python 打包")
+    if tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"] != APP_VERSION:
+        parser.error("请先统一 pyproject.toml 和 config.py 的版本号")
+    prepare_brand_assets()
+    dist = ROOT / "dist"
+    if _contains_link(dist):
+        parser.error("发布目录不能位于链接中")
+    dist.mkdir(exist_ok=True)
+    # 从空目录构建，禁止 PyInstaller 自动清空用户可能已实际运行过的 dist 目录。
+    with TemporaryDirectory(prefix=".release-", dir=dist) as stage:
+        app = freeze(Path(stage))
+        verify_exe(app)
+        package(app, args.download_url, args.notes, repo=args.repo)
+        publish(app.parent, dist)
+    verify_distribution(dist)
+    remove_previous_archive(dist)
+    print(f"已生成 {dist / ARCHIVE}、校验文件及更新清单，并同步到 {ROOT / MANIFEST}")
+
+
+if __name__ == "__main__":
+    main()

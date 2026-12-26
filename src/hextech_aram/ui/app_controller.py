@@ -1,0 +1,878 @@
+"""桌面端共享状态。所有视图（含浮窗）订阅同一份主线程状态。"""
+
+import os
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from sqlite3 import DatabaseError
+from time import monotonic
+
+import requests
+from PySide6.QtCore import QCoreApplication, QObject, QTimer, Signal
+from PySide6.QtGui import QGuiApplication
+
+from ..config import (
+    APP_DIR, DB_PATH, FROZEN, ICON_CACHE_DIR, SETTINGS_PATH, AppSettings, DataMirror,
+    UPDATE_CHECK_MINUTES_RANGE, VISIBILITY_SETTINGS, normalize_data_url, normalize_update_source,
+)
+from ..data.icons import IconCache
+from ..data.repository import DataRepository
+from ..data.sync_service import SyncService
+from ..engine import DemoSimulator, Recommender
+from ..monitor import LcuClient, LiveClientMonitor, MatchOrchestrator, MatchSnapshot
+from ..ocr import WinRtOcrEngine
+from ..storage import MatchStore
+from ..updater import AppUpdater, ReleaseInfo, is_newer_version, launch_updater_script
+from .hotkeys import GlobalHotkeys
+from .tasks import BackgroundTasks, recognize_cards
+
+
+class AppController(QObject):
+    mode_changed = Signal()
+    phase_changed = Signal()
+    hero_changed = Signal()
+    select_changed = Signal()
+    live_changed = Signal()
+    recommendations_changed = Signal()
+    picks_changed = Signal()
+    history_changed = Signal()
+    data_changed = Signal()
+    band_changed = Signal()
+    settings_changed = Signal()
+    hotkey_error_changed = Signal(str)
+    sync_busy_changed = Signal()
+    sync_progress = Signal(int, int, str)
+    update_available = Signal(object)
+    update_busy_changed = Signal()
+    update_progress = Signal(int, int, str)
+    update_status_changed = Signal(str)
+    update_downloaded = Signal(object)
+    ocr_busy_changed = Signal()
+    ocr_finished = Signal(object)
+    capturing = Signal(bool)
+    icon_ready = Signal(str, int, str)
+    notice = Signal(str)
+    navigate = Signal(int)
+    calibrate_requested = Signal()
+    toggle_overlay = Signal()
+    hide_all_requested = Signal()
+    game_visibility_changed = Signal(bool)
+    show_overlay_requested = Signal()
+    open_main = Signal()
+    quit_requested = Signal()
+
+    def __init__(self, repo=None, *, settings=None, settings_path=SETTINGS_PATH,
+                 db_path=DB_PATH, icon_dir=ICON_CACHE_DIR, offline=False, demo=None,
+                 seed=None, parent=None):
+        super().__init__(parent)
+        self.settings_path = Path(settings_path)
+        self.settings = settings or AppSettings.load(settings_path)
+        self.settings.overlay_opacity = max(.30, self.settings.overlay_opacity)
+        self.repo = repo or DataRepository(offline=offline, band=self.settings.band)
+        self.offline = offline or self.repo.offline
+        self.repo.set_band(self.settings.band)
+        self.store_error = ""
+        try:
+            self.store = MatchStore(db_path)
+        except (DatabaseError, OSError) as exc:
+            self.store = None
+            self.store_error = (
+                "个人战绩库损坏或无法打开，本次已停用战绩读写和自动记录。其他功能仍可使用。\n"
+                f"原库已保留在 {db_path}。\n"
+                "请先退出助手，备份原库和同名附属文件，再恢复有效备份。"
+                "也可移走这些文件后重启，创建新库并导入战绩 JSON。\n"
+                f"详细原因：{exc}"
+            )
+        self.recommender = Recommender(self.repo)
+        self.simulator = DemoSimulator(self.repo, seed=seed)
+        self.orchestrator = MatchOrchestrator(
+            self.repo, self.store, LcuClient(), LiveClientMonitor(self.repo))
+        self.ocr = WinRtOcrEngine()
+        self.tasks = BackgroundTasks(self)
+        self.icons = IconCache(icon_dir, offline=self.offline, stopping=self.tasks.stopping)
+        self._icon_paths = {}
+        self._icon_retry = {}
+        self._icon_pending = set()
+        self._icon_generation = 0
+        self.sync_service = SyncService(self.repo.cache_dir, session=requests.Session(), timeout=8,
+                                        stopping=self.tasks.stopping)
+        self.sync_silent = False
+        self.updater = AppUpdater(timeout=8)
+        self.available_update: ReleaseInfo | None = None
+        self._pending_update: ReleaseInfo | None = None
+        self._notified_versions: set[str] = set()
+        self.phase_changed.connect(self._notify_pending_update)
+        self.update_busy = False
+        self.update_status = ""
+        self._startup_timer = QTimer(self, interval=3000, singleShot=True)
+        self._startup_timer.timeout.connect(self._startup_checks)
+        self._update_timer = QTimer(self)
+        self._update_timer.timeout.connect(self._auto_check_update)
+        self.hotkeys = GlobalHotkeys(self.request_ocr, self.toggle_overlay.emit, self.hide_all_requested.emit)
+        self.hotkey_error = ""
+        self.main_window_hidden = False
+        self._ocr_overlay_pending = False
+        self.in_game = False
+        self._auto_hidden = False
+        self._started = self.closed = self._poll_busy = self.sync_busy = self.ocr_busy = False
+        self._mode_generation = self._input_generation = self._pick_generation = 0
+        self._poll_timer = QTimer(self, interval=1700)
+        self._poll_timer.timeout.connect(self._poll)
+        self._auto_timer = QTimer(self, interval=5100)
+        self._auto_timer.timeout.connect(self._auto_ocr)
+        self.hero_id = self.repo.list_heroes()[0].hero_id
+        self.phase = "Disconnected"
+        self._game_generation = 0
+        self.game_mode = ""
+        self.is_other_mode = False
+        self.champ_select = self.live_match = self.last_record = None
+        self.champ_advice = self.build_advice = None
+        self.card_slots = (None, None, None)
+        self.candidate_ids = self.picked_ids = ()
+        self.recommendations = []
+        self._real_picks = ()
+        self._real_hero = self.hero_id
+        self.calibrating = False
+        self.demo = self.settings.demo_mode if demo is None else demo
+        if self.demo:
+            self.demo_select()
+        QCoreApplication.instance().aboutToQuit.connect(self.shutdown)
+
+    @property
+    def matcher(self):
+        return self.repo.snapshot.matcher
+
+    @property
+    def recording_disabled(self):
+        if self.store is None:
+            return "战绩库不可用，已停用个人战绩"
+        if self.is_other_mode:
+            return f"{self.game_mode} · 非大乱斗，不自动记录"
+        return ""
+
+    def start(self, *, register_hotkeys=True):
+        if self._started or self.closed:
+            return
+        self._started = True
+        self.hotkeys.enabled = register_hotkeys
+        if register_hotkeys:
+            s = self.settings
+            error = self._reload_hotkeys(s.ocr_hotkey, s.overlay_hotkey, s.hide_hotkey)
+            if error:
+                self.notice.emit(error)
+        if not self.demo:
+            self._start_monitoring()
+
+    def _start_monitoring(self):
+        self._start_polling()
+        if not self.offline:
+            self._startup_timer.start()
+            self._schedule_update_checks()
+
+    def _startup_checks(self):
+        if self.closed or self.offline or self.demo:
+            return
+        if self.settings.auto_sync_data and self._sync_due():
+            self._data_job("同步", silent=True)
+        self._auto_check_update()
+
+    def _auto_update_enabled(self):
+        return (not self.closed and not self.offline and not self.demo
+                and self.settings.auto_check_app_update and bool(self.settings.update_source))
+
+    def _schedule_update_checks(self):
+        if self._started and self._auto_update_enabled():
+            self._update_timer.start(self.settings.app_update_check_minutes * 60_000)
+        else:
+            self._update_timer.stop()
+
+    def _auto_check_update(self):
+        if self._auto_update_enabled():
+            self.check_app_update(silent=True)
+
+    def _sync_due(self):
+        if self.repo.using_fallback:
+            return True
+        try:
+            last = datetime.fromisoformat(self.settings.last_data_sync_at).astimezone(timezone.utc)
+        except (ValueError, TypeError, OverflowError, OSError):
+            return True
+        elapsed = datetime.now(timezone.utc) - last
+        return elapsed < timedelta(0) or elapsed >= timedelta(hours=self.settings.auto_sync_interval_hours)
+
+    def _start_polling(self):
+        self._poll_timer.start()
+        self._auto_timer.start()
+        self._poll()
+
+    def _poll(self):
+        if self.closed or self.demo or self._poll_busy:
+            return
+        self._poll_busy = True
+        mode, picks = self._mode_generation, self._pick_generation
+
+        def done(snapshot, error):
+            self._poll_busy = False
+            if mode != self._mode_generation:
+                if not self.demo:
+                    self._poll()
+                return
+            if error:
+                self.notice.emit(f"读取对局失败，稍后重试。{error}")
+                return
+            # 读接口期间发生的手动选择优先于旧快照。
+            if picks != self._pick_generation and snapshot.game_generation == self._game_generation:
+                snapshot = replace(snapshot, picked_augment_ids=self.picked_ids)
+            self._apply_snapshot(snapshot)
+
+        self.tasks.submit("poll", self.orchestrator.poll_once, done)
+
+    def _apply_snapshot(self, snapshot: MatchSnapshot):
+        phase, selection, live = snapshot.phase, snapshot.champ_select, snapshot.live_match
+        phase_changed = self.phase != phase
+        mode = snapshot.game_mode or (live.game_mode if live else "")
+        mode_changed = self.game_mode != mode
+        self.game_mode = mode
+        self.is_other_mode = snapshot.is_other_mode
+        new_game = not self.demo and snapshot.game_generation != self._game_generation
+        if live and self.live_match:
+            old = self.live_match
+            new_game = (new_game or live.player.hero_id != old.player.hero_id
+                        or live.elapsed_seconds + 2 < old.elapsed_seconds
+                        or (live.game_id and old.game_id and live.game_id != old.game_id))
+        if not self.demo:
+            self._game_generation = snapshot.game_generation
+        if new_game or (phase_changed and phase in ("Lobby", "ChampSelect", "EndOfGame")):
+            self.set_candidates(())
+        previous = self.last_record
+        self.phase, self.last_record = phase, snapshot.record
+        old_hero = (self.champ_select.hero_id if self.champ_select else
+                    self.live_match.player.hero_id if self.live_match else None)
+        select_changed = selection != self.champ_select
+        live_changed = live != self.live_match
+        self.champ_select, self.live_match = selection, live
+        hero_id = selection.hero_id if selection else live.player.hero_id if live else None
+        if hero_id and (self.demo or hero_id != old_hero or phase_changed):
+            self.set_hero(hero_id)
+        changed = self._set_picks(snapshot.picked_augment_ids)
+        if select_changed or phase_changed:
+            self._refresh_select()
+        if not changed and (live_changed or phase_changed or mode_changed or previous != self.last_record):
+            self._refresh_live()
+        if live and live.offered_augments and live.offered_augments != self.card_slots:
+            self.set_candidates(live.offered_augments)
+        if phase_changed or mode_changed:
+            self.phase_changed.emit()
+        if phase_changed and not self.demo:
+            self._update_game_visibility()
+        if not self.demo and self.last_record and previous != self.last_record:
+            self.history_changed.emit()
+            self.notice.emit("对局已结算，战绩已记录")
+
+    def _update_game_visibility(self):
+        # 开局与局内属于同一场游戏。短暂断线时保留状态，避免重连后再次隐藏。
+        if self.phase in ("GameStart", "InProgress"):
+            if self.in_game:
+                return
+            self.in_game = True
+            # 入局前已手动隐藏时仍需收起浮窗，结算时保留主窗原有的隐藏状态。
+            self._auto_hidden = self.settings.hide_main_on_game_start and not self.main_window_hidden
+            if self.settings.hide_main_on_game_start:
+                self.game_visibility_changed.emit(True)
+            if self.settings.show_overlay_on_game_start:
+                self.show_overlay_requested.emit()
+        elif self.phase in ("EndOfGame", "ChampSelect"):
+            self.in_game = False
+            restore = self._auto_hidden and self.settings.restore_main_on_game_end
+            self._auto_hidden = False
+            if restore:
+                self.game_visibility_changed.emit(False)
+        elif self.phase == "Lobby":
+            self.in_game = False
+
+    def _refresh_select(self):
+        self.champ_advice = (self.recommender.recommend_champ_select(self.champ_select)
+                             if self.champ_select else None)
+        self.select_changed.emit()
+
+    def _refresh_live(self):
+        if self.live_match and self.live_match.player.augment_ids != self.picked_ids:
+            player = replace(self.live_match.player, augment_ids=self.picked_ids)
+            self.live_match = replace(self.live_match, player=player)
+        self.build_advice = (self.recommender.recommend_live_build(self.live_match)
+                             if self.live_match else None)
+        self.live_changed.emit()
+
+    def _rank(self):
+        self.recommendations = self.recommender.recommend_augments(
+            self.hero_id, self.candidate_ids, self.picked_ids)
+        self.recommendations_changed.emit()
+
+    def _refresh_advice(self):
+        self._refresh_select()
+        self._refresh_live()
+        self._rank()
+
+    def set_band(self, band):
+        if band != self.repo.band:
+            self.repo.set_band(band)
+            self.settings.band = band
+            self._save()
+            self.band_changed.emit()
+            self._refresh_advice()
+
+    def set_hero(self, hero_id):
+        if hero_id and self.hero_id != hero_id:
+            self.hero_id = hero_id
+            self.set_candidates(())
+            self.hero_changed.emit()
+
+    def set_candidates(self, ids):
+        slots = tuple(ids)[:3]
+        self.card_slots = slots + (None,) * (3 - len(slots))
+        self.candidate_ids = tuple(dict.fromkeys(i for i in slots if i and self.repo.get_augment(i)))
+        self._input_generation += 1
+        self._rank()
+
+    def _set_picks(self, ids, *, manual=False):
+        if ids == self.picked_ids:
+            return False
+        self.picked_ids = tuple(ids)
+        self._pick_generation += 1
+        if manual and not self.demo:
+            # 与 poll_once 共用同一串行队列，避免跨线程同时修改编排器。
+            game = self._game_generation
+            match_id = self.last_record.match_id if self.last_record else None
+            self.tasks.submit("poll", lambda: self.orchestrator.replace_augments(
+                ids, game_generation=game, match_id=match_id), self._picks_saved, finish_on_stop=True)
+        self.picks_changed.emit()
+        self._rank()
+        self._refresh_live()
+        return True
+
+    def _picks_saved(self, record, error):
+        if error:
+            self.notice.emit(f"无法更新本局记录。{error}")
+        elif record:
+            if not self.demo and self.last_record and self.last_record.match_id == record.match_id:
+                self.last_record = record
+                self._refresh_live()
+            self.history_changed.emit()
+
+    def confirm_pick(self, aid):
+        if aid in self.candidate_ids and aid not in self.picked_ids:
+            self.set_candidates(())
+            self._set_picks((*self.picked_ids, aid), manual=True)
+            self.notice.emit(f"本局已选 · {self.repo.get_augment(aid).name}")
+
+    def remove_pick(self, aid):
+        self._set_picks(tuple(i for i in self.picked_ids if i != aid), manual=True)
+
+    def clear_picks(self):
+        self._set_picks((), manual=True)
+
+    def set_demo(self, enabled):
+        if enabled == self.demo:
+            return
+        self._mode_generation += 1
+        self.in_game = self._auto_hidden = False
+        self.demo = self.settings.demo_mode = enabled
+        self._save()
+        self._poll_timer.stop()
+        self._auto_timer.stop()
+        if enabled:
+            self._startup_timer.stop()
+            self._update_timer.stop()
+            self._real_picks, self._real_hero = self.picked_ids, self.hero_id
+            self.demo_select()
+        else:
+            self.set_candidates(())
+            self.set_hero(self._real_hero)
+            self._apply_snapshot(MatchSnapshot("Disconnected", picked_augment_ids=self._real_picks,
+                                               game_generation=self._game_generation))
+            if self._started:
+                self._start_monitoring()
+        self.mode_changed.emit()
+
+    def demo_select(self, scenario="mage"):
+        if not self.demo:
+            return
+        try:
+            state = self.simulator.champ_select(scenario)
+        except ValueError as exc:
+            self.notice.emit(str(exc))
+            return
+        self.set_candidates(())
+        self._apply_snapshot(MatchSnapshot("ChampSelect", champ_select=state))
+
+    def demo_draw(self, rarity=None):
+        if not self.demo:
+            return
+        try:
+            ids = self.simulator.augment_choices(self.hero_id, rarity, excluded=self.picked_ids)
+        except ValueError as exc:
+            self.notice.emit(str(exc))
+            return
+        self.phase, self.last_record = "Augment", None
+        self.phase_changed.emit()
+        self.set_candidates(ids)
+
+    def demo_live(self, scenario="mixed"):
+        if not self.demo:
+            return
+        try:
+            match = self.simulator.live_match(self.hero_id, scenario, self.picked_ids)
+        except ValueError as exc:
+            self.notice.emit(str(exc))
+            return
+        self.set_candidates(())
+        self._apply_snapshot(MatchSnapshot("InProgress", live_match=match,
+                                           picked_augment_ids=match.player.augment_ids))
+
+    def demo_end(self):
+        if not self.demo:
+            return
+        if not self.live_match:
+            self.demo_live()
+        if self.live_match:
+            record = self.simulator.end_of_game(self.live_match)
+            self._apply_snapshot(MatchSnapshot("EndOfGame", record=record,
+                                               picked_augment_ids=self.picked_ids))
+            self.notice.emit("模拟结算完成，前往个人战绩可手动写入")
+
+    def save_demo_record(self):
+        if not self.demo:
+            return
+        if self.store is None:
+            self.notice.emit(self.store_error)
+            return
+        record = self.last_record
+        if not record:
+            try:
+                match = self.live_match or self.simulator.live_match(self.hero_id, augment_ids=self.picked_ids)
+                record = self.simulator.end_of_game(match)
+            except ValueError as exc:
+                self.notice.emit(str(exc))
+                return
+        try:
+            if not self.store.insert_if_absent(record):
+                self.notice.emit("这场模拟对局已经写入")
+                return
+        except DatabaseError as exc:
+            self.notice.emit(f"写入模拟对局失败。{exc}")
+            return
+        self.history_changed.emit()
+        self.notice.emit("已写入模拟战绩")
+
+    def _auto_ocr(self):
+        if (not self.demo and not self.is_other_mode and not QGuiApplication.focusWindow()
+                and self.settings.auto_ocr and self.phase == "InProgress"
+                and not self.candidate_ids and not self.ocr_busy):
+            self.request_ocr(automatic=True)
+
+    def dismiss_ocr_overlay(self):
+        """用户主动隐藏时，保留本次识别结果，但不再弹出浮窗。"""
+        self._ocr_overlay_pending = False
+
+    def request_ocr(self, path=None, *, automatic=False):
+        if self.closed or self.calibrating:
+            return
+        if self.ocr_busy:
+            # 自动识别尚未完成时也响应 F8，复用同一帧，避免排队重复截图。
+            if not automatic and self.main_window_hidden:
+                self._ocr_overlay_pending = True
+            return
+        # 截图会临时隐藏窗口，只有用户在主窗已隐藏时主动识别才需要呼出浮窗。
+        self._ocr_overlay_pending = self.main_window_hidden and not automatic
+        self.ocr_busy = True
+        self.ocr_busy_changed.emit()
+        regions, matcher = tuple(self.settings.ocr_regions), self.matcher
+        generation = self._input_generation
+
+        def done(matches, error):
+            show_overlay = self._ocr_overlay_pending
+            self._ocr_overlay_pending = False
+            self.ocr_busy = False
+            self.ocr_busy_changed.emit()
+            if error:
+                self.notice.emit(f"识别失败，可手动搜索。{error}")
+                return
+            if generation != self._input_generation or matcher is not self.matcher:
+                return
+            count = sum(m.matched for m in matches)
+            if not count:
+                self.set_candidates(())
+            if automatic and not show_overlay and (
+                not self.settings.auto_ocr or self.phase != "InProgress" or self.is_other_mode
+                or any(m.low_confidence or m.augment_id in self.picked_ids for m in matches)
+            ):
+                return
+            if count:
+                self.set_candidates(m.augment_id for m in matches)
+            self.ocr_finished.emit(matches)
+            if show_overlay and self.main_window_hidden:
+                self.show_overlay_requested.emit()
+            tip = "，请手动核对" if count < 3 or any(m.low_confidence for m in matches) else ""
+            self.notice.emit(f"已识别 {count} / 3 张海克斯{tip}")
+
+        def submit():
+            self.tasks.submit("ocr", lambda: recognize_cards(
+                self.ocr, matcher, regions, Path(path) if path else None, self.tasks.stopping,
+                lambda: self.capturing.emit(False)), done)
+
+        if path:
+            submit()
+        else:
+            # 给桌面合成器留一帧以上的时间移除助手，抓到图就恢复，不等待识别。
+            self.capturing.emit(True)
+            QTimer.singleShot(120, self, submit)
+
+    @staticmethod
+    def _icon_stamp(path):
+        try:
+            stat = Path(path).stat()
+            return stat.st_mtime_ns, stat.st_size
+        except OSError:
+            return None
+
+    def request_icon(self, kind, ident):
+        key = (kind, ident)
+        if key in self._icon_pending or self.closed:
+            return
+        if key in self._icon_paths:
+            path, stamp = self._icon_paths[key]
+            if stamp and stamp == self._icon_stamp(path):
+                return path
+            del self._icon_paths[key]
+        bundle = self.repo.bundle
+        if kind == "hero":
+            hero = bundle.bands["all"].heroes.get(ident)
+            info = hero or bundle.champions.get(ident)
+        elif kind == "item":
+            info = bundle.items.get(ident)
+        elif kind == "augment":
+            info = bundle.augments.get(ident)
+        else:
+            return
+        if info is None:
+            return
+        if path := self.icons.cached_icon(kind, ident, info):
+            self._icon_paths[key] = str(path), self._icon_stamp(path)
+            return str(path)
+        if self.offline or monotonic() < self._icon_retry.get(key, 0):
+            return
+        self._icon_pending.add(key)
+        generation = self._icon_generation
+
+        def fetch():
+            if kind == "hero":
+                return self.icons.get_hero_icon(hero) if hero else self.icons.get_champion_icon(ident, info)
+            if kind == "item":
+                return self.icons.get_item_icon(info)
+            path = self.icons.get_augment_icon(info)
+            if (not path and info.small_icon_url and info.large_icon_url
+                    and info.large_icon_url != info.small_icon_url and not self.tasks.stopping.is_set()):
+                return self.icons.get_augment_icon(info, large=True)
+            return path
+
+        def done(path, error):
+            if generation == self._icon_generation:
+                self._icon_pending.discard(key)
+                if path:
+                    self._icon_paths[key] = str(path), self._icon_stamp(path)
+                    self._icon_retry.pop(key, None)
+                    self.icon_ready.emit(kind, ident, str(path))
+                else:
+                    self._icon_retry[key] = monotonic() + 30
+
+        self.tasks.submit("icons", fetch, done)
+
+    def _data_job(self, action, path=None, *, silent=False):
+        if self.sync_busy or self.closed:
+            return
+        self.sync_silent = silent
+        self.sync_busy = True
+        self.sync_busy_changed.emit()
+        self.sync_service.mirror = self.settings.data_mirror
+        self.sync_service.custom_data_base_url = self.settings.custom_data_base_url
+
+        def progress(step, total, message):
+            if self.tasks.stopping.is_set():
+                raise InterruptedError()
+            if not silent:
+                self.sync_progress.emit(step, total, message)
+
+        def run():
+            if action == "导出":
+                self.sync_service.export_bundle(Path(path))
+                return None, None
+            if action == "导入":
+                self.sync_service.import_bundle(Path(path))
+                return self.sync_service.last_snapshot, None
+            result = self.sync_service.sync(progress)
+            return self.sync_service.last_snapshot, result
+
+        def done(payload, error):
+            self.sync_busy = self.sync_silent = False
+            self.sync_busy_changed.emit()
+            if error:
+                if silent:
+                    self.notice.emit(f"自动同步暂未完成，继续使用当前数据。{error}")
+                else:
+                    self.notice.emit(f"{action}失败。{error}")
+                return
+            snapshot, result = payload
+            if result is not None:
+                self.settings.last_data_sync_at = result.synced_at
+                self._save()
+            if (silent and result.all_cached and snapshot is not None
+                    and snapshot.bundle.meta == self.repo.meta):
+                return
+            if snapshot is not None:
+                self._publish_snapshot(snapshot)
+            if not silent:
+                self.notice.emit(f"数据{action}完成")
+            elif not result.all_cached:
+                self.notice.emit(f"已自动同步最新数据（{result.patch}，来源：{result.source_used}）")
+
+        self.tasks.submit("data", run, done)
+
+    def _publish_snapshot(self, snapshot):
+        # 只切换已在后台校验过的快照。玩家在同步期间选中的卡片仍然有效时予以保留。
+        self.repo.snapshot = snapshot
+        self.repo.cache_error = None
+        self._icon_generation += 1
+        self._icon_pending.clear()
+        self._icon_paths.clear()
+        self._icon_retry.clear()
+        self.set_candidates(i if i and self.repo.get_augment(i) else None for i in self.card_slots)
+        self.data_changed.emit()
+        self._refresh_advice()
+
+    def sync_data(self):
+        if not self.offline:
+            self._data_job("同步")
+
+    def import_bundle(self, path):
+        self._data_job("导入", path)
+
+    def export_bundle(self, path):
+        self._data_job("导出", path)
+
+    def set_sync_preferences(self, enabled: bool, hours: int, mirror: DataMirror, url: str):
+        s = self.settings
+        s.auto_sync_data = enabled
+        s.auto_sync_interval_hours = hours
+        s.data_mirror = mirror
+        s.custom_data_base_url = normalize_data_url(url)
+        self._save()
+
+    def set_update_preferences(self, enabled: bool, source: str, minutes: int | None = None):
+        source = normalize_update_source(source)
+        if minutes is not None:
+            low, high = UPDATE_CHECK_MINUTES_RANGE
+            if type(minutes) is not int or not low <= minutes <= high:
+                raise ValueError(f"自动检查间隔应为 {low} 至 {high} 分钟")
+            self.settings.app_update_check_minutes = minutes
+        self.settings.auto_check_app_update = enabled
+        if not enabled and self._pending_update:
+            self._pending_update = None
+            self._update_state("", busy=self.update_busy)
+        if source != self.settings.update_source:
+            self.settings.update_source = source
+            self.settings.ignored_update_version = ""
+            self._set_release(None)
+            self._update_state("", busy=self.update_busy)
+        self._schedule_update_checks()
+        self._save()
+
+    def _update_state(self, status, *, busy=False):
+        self.update_status = status
+        if self.update_busy != busy:
+            self.update_busy = busy
+            self.update_busy_changed.emit()
+        self.update_status_changed.emit(status)
+
+    def _set_release(self, release):
+        if release is None:
+            self._pending_update = None
+        elif self.phase == "InProgress":
+            self._pending_update = release
+            return
+        if release == self.available_update:
+            return
+        self.available_update = release
+        if release:
+            self._notified_versions.add(release.version)
+        self.update_available.emit(release)
+
+    def _notify_pending_update(self):
+        if self.phase != "InProgress" and self._pending_update:
+            release, self._pending_update = self._pending_update, None
+            self._set_release(release)
+            if not self.update_busy:
+                self._update_state(f"发现新版本 v{release.version}，可在顶部查看说明")
+
+    def check_app_update(self, *, silent=False):
+        if self.closed or self.update_busy:
+            return
+        source = self.settings.update_source
+        if self.offline or not source:
+            if not silent:
+                self._update_state("离线模式下无法检查更新" if self.offline else "请先填写可信的更新发布源")
+            return
+        self._update_state("正在检查程序更新…", busy=True)
+
+        def done(release, error):
+            if source != self.settings.update_source or (silent and not self._auto_update_enabled()):
+                self._update_state("")
+            elif error:
+                self._update_state(f"暂时无法检查更新。{error}")
+            else:
+                self._show_update_result(release, silent)
+
+        self.tasks.submit("update", lambda: self.updater.check_for_update(source), done)
+
+    def _show_update_result(self, release: ReleaseInfo | None, silent: bool):
+        # 自动复查可能命中较旧的缓存，保留已经提示或等待提示的最新版本。
+        known = self._pending_update or self.available_update
+        if silent and known and (not release or not is_newer_version(release.version, known.version)):
+            release = known
+        elif release is None:
+            self._set_release(None)
+            self._update_state("当前已是最新版本")
+            return
+        elif silent and release.version == self.settings.ignored_update_version:
+            self._update_state(f"已跳过 v{release.version}")
+            return
+        elif silent and release.version in self._notified_versions:
+            self._update_state(f"已提醒过 v{release.version}，可手动重新检查")
+            return
+        else:
+            self._set_release(release)
+        tip = "对局结束后提示" if self._pending_update else "可在顶部查看说明"
+        self._update_state(f"发现新版本 v{release.version}，{tip}")
+
+    def ignore_update(self, release: ReleaseInfo):
+        if self.update_busy:
+            return
+        self.settings.ignored_update_version = release.version
+        self._save()
+        self.available_update = None
+        self.update_available.emit(None)
+        self._update_state(f"已跳过 v{release.version}，可手动重新检查")
+
+    def download_update(self, release: ReleaseInfo):
+        """用户点击并确认后调用，网络、校验、解压均由同一后台队列执行。"""
+        if self.closed or self.offline or self.update_busy:
+            return
+        self._update_state("正在下载更新包…", busy=True)
+        self.update_progress.emit(0, 0, "准备下载")
+
+        def download():
+            return self.updater.download_update(
+                release, progress_cb=self.update_progress.emit, stopping=self.tasks.stopping)
+
+        self._prepare_update(download, release.sha256)
+
+    def install_local_update(self, zip_path: Path):
+        if self.closed or self.update_busy:
+            return
+        if not FROZEN:
+            message = "本地包更新仅适用于绿色便携版，源码运行版请手动更新。"
+            self._update_state(message)
+            self.notice.emit(message)
+            return
+        self._update_state("正在校验本地更新包…", busy=True)
+        self._prepare_update(lambda: self.updater.verify_local_update_zip(zip_path))
+
+    def _prepare_update(self, get_archive, expected_sha256=""):
+        def run():
+            archive = get_archive()
+            if not FROZEN or self.tasks.stopping.is_set():
+                return archive
+            self.update_progress.emit(0, 0, "正在准备安装…")
+            return self.updater.stage_and_apply_portable_update(
+                archive, APP_DIR, os.getpid(), expected_sha256=expected_sha256,
+                stopping=self.tasks.stopping)
+
+        def done(path, error):
+            if not error and FROZEN:
+                try:
+                    launch_updater_script(path)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    error = exc
+                else:
+                    self._update_state("正在退出并安装更新…", busy=True)
+                    self.quit_requested.emit()
+                    if not self.closed:
+                        QCoreApplication.quit()
+                    return
+            if error:
+                message = f"更新未完成。{error}"
+                self._update_state(message)
+                self.notice.emit(message)
+                return
+            self._update_state(f"更新包已下载到 {path}")
+            self.update_downloaded.emit(path)
+
+        self.tasks.submit("update", run, done)
+
+    def _save(self):
+        try:
+            self.settings.save(self.settings_path)
+        except OSError as exc:
+            self.notice.emit(f"无法保存设置，本次运行仍然生效。{exc}")
+        self.settings_changed.emit()
+
+    def _reload_hotkeys(self, ocr, overlay, hide):
+        error = self.hotkeys.reload(ocr, overlay, hide)
+        if self.hotkey_error != error:
+            self.hotkey_error = error
+            self.hotkey_error_changed.emit(error)
+        return error
+
+    def set_hotkeys(self, ocr, overlay, hide=None):
+        hide = self.settings.hide_hotkey if hide is None else hide
+        error = self._reload_hotkeys(ocr, overlay, hide)
+        if not error:
+            self.settings.ocr_hotkey = ocr.strip()
+            self.settings.overlay_hotkey = overlay.strip()
+            self.settings.hide_hotkey = hide.strip()
+            self._save()
+        return error
+
+    def set_visibility_preference(self, name: str, enabled: bool):
+        if name not in VISIBILITY_SETTINGS:
+            raise ValueError(f"未知的窗口设置：{name}")
+        if getattr(self.settings, name) != bool(enabled):
+            setattr(self.settings, name, bool(enabled))
+            self._save()
+
+    def set_opacity(self, value):
+        self.settings.overlay_opacity = min(1., max(.3, value))
+        self._save()
+
+    def set_auto_ocr(self, value):
+        self.settings.auto_ocr = bool(value)
+        self._save()
+
+    def set_regions(self, regions):
+        self.settings.ocr_regions = list(regions)
+        self._save()
+
+    def shutdown(self):
+        if self.closed:
+            return
+        self.closed = True
+        self._startup_timer.stop()
+        self._update_timer.stop()
+        self._poll_timer.stop()
+        self._auto_timer.stop()
+        self.hotkeys.close()
+        self.tasks.stop(self.ocr.close)
+        self.icons.close()
+        for client in (self.orchestrator.lcu, self.orchestrator.live, self.sync_service):
+            client.session.close()
+        if self.store is not None:
+            self.store.close()

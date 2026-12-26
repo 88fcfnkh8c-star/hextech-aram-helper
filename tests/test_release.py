@@ -1,0 +1,214 @@
+"""验证构建流程和清单，存在本版本分发包时一并检查实际绿色版。"""
+
+import hashlib
+import json
+import os
+import runpy
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+from types import SimpleNamespace
+from zipfile import ZipFile
+
+import pytest
+from PIL import Image
+
+from hextech_aram.config import APP_VERSION, DEFAULT_UPDATE_REPO_URL, DEFAULT_UPDATE_SOURCE
+from hextech_aram.data.snapshot import ALL_FILES
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def release(monkeypatch):
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    return SimpleNamespace(**runpy.run_path(str(ROOT / "scripts/build_release.py")))
+
+
+def test_release_uses_versioned_portable_layout_and_sample_allowlist(tmp_path, monkeypatch, release):
+    assert tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"] == APP_VERSION
+    assert release.ARCHIVE == f"HextechAramHelper-v{APP_VERSION}-win64.zip"
+    icon = tmp_path / "icon.ico"
+    release.draw_icon(icon)
+    with Image.open(icon) as image:
+        assert {(16, 16), (32, 32), (48, 48), (256, 256)} <= image.ico.sizes()
+
+    def fake_build(cmd, **kwargs):
+        assert "--onedir" in cmd and "--windowed" in cmd and "pytest" in cmd and kwargs["check"]
+        data = {cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--add-data"}
+        assert data == {
+            f"{ROOT / 'data/fallback' / name}:data/fallback"
+            + (f"/{Path(name).parent.as_posix()}" if "/" in name else "")
+            for name in ALL_FILES
+        } | {f"{release.ICON}:assets", f"{release.EMBLEM}:assets"}
+        version = Path(cmd[cmd.index("--version-file") + 1]).read_text(encoding="utf-8")
+        assert f"StringStruct('ProductVersion', '{APP_VERSION}')" in version
+        folder = Path(cmd[cmd.index("--distpath") + 1]) / release.NAME
+        (folder / "_internal/assets").mkdir(parents=True)
+        for asset in (release.ICON, release.EMBLEM):
+            (folder / "_internal/assets" / asset.name).write_bytes(asset.read_bytes())
+        (folder / release.EXE).write_bytes(b"EXE")
+        (folder / "_internal/example.dll").write_bytes(b"DLL")
+
+    monkeypatch.setattr(subprocess, "run", fake_build)
+    app = release.freeze(tmp_path)
+    guide = (app / "使用说明.txt").read_text(encoding="utf-8")
+    assert all(term in guide for term in (APP_VERSION, "F8", "F9", "F10", "托盘", "进游戏",
+                                          DEFAULT_UPDATE_SOURCE, "本地包更新", "30 分钟"))
+    release.package(app, "", "测试说明")
+    dist = tmp_path / "dist"
+    # 以前运行过打包后的程序，重复构建时不能删除或分享本地的用户资料。
+    db = dist / release.NAME / "data/personal.db"
+    db.parent.mkdir(parents=True)
+    db.write_bytes(b"private")
+    release.publish(app.parent, dist)
+    release.verify_distribution(dist)
+    assert db.read_bytes() == b"private"
+    assert (dist / release.NAME / release.EXE).read_bytes() == b"EXE"
+    archive = dist / release.ARCHIVE
+    with ZipFile(archive) as bundle:
+        assert set(bundle.namelist()) == {
+            f"{release.NAME}/{name}" for name in (
+                release.EXE, "_internal/example.dll", "使用说明.txt",
+                "_internal/assets/hextech_emblem.png", "_internal/assets/hextech_icon.ico",
+            )
+        }
+        assert bundle.testzip() is None
+    root_manifest = tmp_path / "update-manifest.json"
+    assert root_manifest.read_bytes() == (dist / root_manifest.name).read_bytes()
+    manifest = json.loads(root_manifest.read_text(encoding="utf-8"))
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    assert manifest["sha256"] == digest
+    assert archive.with_suffix(".zip.sha256").read_text(encoding="utf-8").strip() == f"{digest}  {archive.name}"
+    assert manifest["size_bytes"] == archive.stat().st_size
+    assert manifest["version"] == APP_VERSION and manifest["notes"] == "测试说明"
+    assert manifest["download_url"] == f"{DEFAULT_UPDATE_REPO_URL}/releases/download/v{APP_VERSION}/{archive.name}"
+    assert manifest["html_url"] == f"{DEFAULT_UPDATE_REPO_URL}/releases/tag/v{APP_VERSION}"
+    assert "_说明" not in manifest
+    with pytest.raises(ValueError, match="个人数据"):
+        release.package(dist / release.NAME, "", "")
+    archive.with_suffix(".zip.sha256").write_text("不匹配", encoding="utf-8")
+    with pytest.raises(ValueError, match="校验文件"):
+        release.verify_distribution(dist)
+    root_manifest.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="根目录"):
+        release.verify_distribution(dist)
+
+
+def test_release_cli_uses_custom_repo_and_notes(tmp_path, release, monkeypatch):
+    def fake_freeze(work):
+        app = work / "out" / release.NAME
+        (app / "_internal/assets").mkdir(parents=True)
+        for asset in (release.ICON, release.EMBLEM):
+            (app / "_internal/assets" / asset.name).write_bytes(asset.read_bytes())
+        (app / release.EXE).write_bytes(b"EXE")
+        (app / "使用说明.txt").write_text(release.GUIDE, encoding="utf-8")
+        return app
+
+    (tmp_path / "pyproject.toml").write_bytes((ROOT / "pyproject.toml").read_bytes())
+    monkeypatch.setattr(sys, "argv", ["build_release.py", "--repo", "friend/app", "--notes", "优化提醒"])
+    env = release.main.__globals__
+    monkeypatch.setitem(env, "ROOT", tmp_path)
+    monkeypatch.setitem(env, "prepare_brand_assets", lambda: None)
+    monkeypatch.setitem(env, "freeze", fake_freeze)
+    monkeypatch.setitem(env, "verify_exe", lambda app: None)
+    monkeypatch.setattr(env["sysconfig"], "get_platform", lambda: "win-amd64")
+    release.main()
+    manifest = json.loads((tmp_path / "update-manifest.json").read_text(encoding="utf-8"))
+    assert manifest["notes"] == "优化提醒"
+    assert manifest["html_url"] == f"https://github.com/friend/app/releases/tag/v{APP_VERSION}"
+    assert manifest["download_url"] == (
+        f"https://github.com/friend/app/releases/download/v{APP_VERSION}/{release.ARCHIVE}"
+    )
+
+
+def test_release_cli_rejects_invalid_repo(release, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["build_release.py", "--repo", "friend/../app"])
+    with pytest.raises(SystemExit) as exc:
+        release.main()
+    assert exc.value.code == 2 and "owner/repo" in capsys.readouterr().err
+
+
+def test_remove_only_verified_previous_archive(tmp_path, release):
+    archive = tmp_path / "HextechAramHelper-v0.3.0-win64.zip"
+    sha = archive.with_suffix(".zip.sha256")
+    source = tmp_path / "hextech-aram-helper.zip"
+    source.write_bytes(b"source")
+    archive.write_bytes(b"old")
+    sha.write_text("不匹配", encoding="utf-8")
+    release.remove_previous_archive(tmp_path)
+    assert archive.exists() and sha.exists()
+    sha.write_text(f"{hashlib.sha256(b'old').hexdigest()}  {archive.name}\n", encoding="utf-8")
+    release.remove_previous_archive(tmp_path)
+    assert not archive.exists() and not sha.exists() and source.read_bytes() == b"source"
+
+
+def test_check_commands_and_published_manifest(release, tmp_path):
+    dist = ROOT / "dist"
+    archive = dist / release.ARCHIVE
+    if archive.exists() or archive.with_suffix(".zip.sha256").exists():
+        release.verify_distribution(dist)
+        manifest = json.loads((ROOT / "update-manifest.json").read_text(encoding="utf-8"))
+        assert manifest["version"] == APP_VERSION
+        with archive.open("rb") as stream:
+            assert manifest["sha256"] == hashlib.file_digest(stream, "sha256").hexdigest()
+        release.verify_exe(dist / release.NAME)
+    else:
+        # 源码检出不含 dist，仍实际运行两条命令，打包流程及清单由上面的测试独立验证。
+        for flags in (["--offline", "--check"], ["--check"]):
+            result = subprocess.run([sys.executable, ROOT / "run.py", *flags], cwd=tmp_path,
+                                    capture_output=True, encoding="utf-8", timeout=30, check=True,
+                                    env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+            assert all(name in result.stdout for name in ("英雄", "海克斯", "装备"))
+
+
+@pytest.mark.parametrize("with_image", [True, False])
+def test_prepare_brand_assets(tmp_path, release, with_image):
+    if with_image:
+        # 非方形原图四周为红色，中心为青色，校验居中裁切与圆角抗锯齿。
+        raw = Image.new("RGB", (1024, 512), "red")
+        raw.paste((0, 200, 190), (256, 0, 768, 512))
+        raw.save(tmp_path / "hextech_emblem_raw.jpg")
+    release.prepare_brand_assets(tmp_path)
+    with Image.open(tmp_path / "hextech_emblem.png") as image:
+        assert image.size == (256, 256) and image.mode == "RGBA"
+        assert image.getpixel((0, 0))[3] == 0 and image.getpixel((128, 128))[3] == 255
+        assert any(0 < x < 255 for x in image.getchannel("A").get_flattened_data())
+        if with_image:
+            assert image.getpixel((8, 128))[1] >= 190
+    with Image.open(tmp_path / "hextech_icon.ico") as image:
+        assert image.ico.sizes() == {(s, s) for s in (16, 24, 32, 48, 64, 128, 256)}
+
+
+def test_windowed_check_prints_utf8_to_pipe(tmp_path):
+    python = Path(sys.executable)
+    if os.name == "nt":
+        python = python.with_name("pythonw.exe")
+    result = subprocess.run([python, ROOT / "run.py", "--offline", "--check"], cwd=tmp_path,
+                            capture_output=True, encoding="utf-8", timeout=30, check=True)
+    assert all(name in result.stdout for name in ("离线样本", "英雄", "海克斯", "装备"))
+    assert not result.stderr
+
+
+def test_sync_command_uses_settings_and_records_time(monkeypatch):
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(sys, "argv", ["run.py", "--sync-only"])
+    main = runpy.run_path(str(ROOT / "run.py"))["main"]
+    settings = SimpleNamespace(data_mirror="custom", custom_data_base_url="https://example.com",
+                               band="all", last_data_sync_at="")
+    saved = []
+    settings.save = lambda: saved.append(settings.last_data_sync_at)
+    stamp = "2026-12-12T08:00:00+00:00"
+
+    def service(**kwargs):
+        assert kwargs == {"mirror": "custom", "custom_data_base_url": "https://example.com"}
+        return SimpleNamespace(sync=lambda cb: SimpleNamespace(synced_at=stamp))
+
+    repo = SimpleNamespace(using_fallback=False, meta=SimpleNamespace(patch="16.24"),
+                           list_heroes=list, get_all_augments=list, bundle=SimpleNamespace(items=[]))
+    monkeypatch.setitem(main.__globals__, "load_settings", lambda: settings)
+    monkeypatch.setitem(main.__globals__, "SyncService", service)
+    monkeypatch.setitem(main.__globals__, "DataRepository", lambda **_: repo)
+    assert main() == 0
+    assert saved == [stamp]

@@ -1,0 +1,383 @@
+"""用 Qt 真实鼠标键盘事件校验选区，只模拟系统热键注册，不占用桌面快捷键。"""
+
+import ctypes
+import os
+from ctypes import wintypes
+from unittest.mock import Mock, call
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import QByteArray, QPoint, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QDialog, QPushButton
+
+from hextech_aram.config import AppSettings, DEFAULT_OCR_REGIONS
+from hextech_aram.data.repository import DataRepository
+from hextech_aram.monitor import MatchSnapshot
+from hextech_aram.ui import theme
+from hextech_aram.ui.app_controller import AppController
+from hextech_aram.ui.hotkeys import GlobalHotkeys, parse_hotkey
+from hextech_aram.ui.region_calibrator import RegionCalibrator
+from hextech_aram.ui.views.settings_view import SettingsView
+
+
+@pytest.fixture(scope="module")
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+def test_windows_dark_titlebar_parameters_and_fallback(app, monkeypatch):
+    widget = Mock()
+    widget.winId.return_value = 123
+    theme.apply_windows_dark_titlebar(widget)
+    widget.winId.assert_not_called()
+    platform = Mock()
+    platform.platformName.return_value = "windows"
+    monkeypatch.setattr(theme, "QApplication", platform)
+    monkeypatch.setattr(theme, "sys", Mock(platform="win32"))
+    dwm = Mock()
+    monkeypatch.setattr(ctypes, "windll", Mock(dwmapi=dwm), raising=False)
+    theme.apply_windows_dark_titlebar(widget)
+    attrs = [(hwnd.value, attr, ctypes.cast(ptr, ctypes.POINTER(ctypes.c_uint32))[0], size)
+             for hwnd, attr, ptr, size in (c.args for c in dwm.DwmSetWindowAttribute.call_args_list)]
+    assert attrs == [(123, 20, 1, 4), (123, 35, 0x211107, 4), (123, 34, 0x21333D, 4)]
+    dwm.DwmSetWindowAttribute.side_effect = OSError("旧系统不支持")
+    theme.apply_windows_dark_titlebar(widget)
+
+
+def test_hotkey_syntax():
+    assert parse_hotkey("F8") == (0, 0x77)
+    assert parse_hotkey("f9") == (0, 0x78)
+    assert parse_hotkey("Alt+Q") == (1, ord("Q"))
+    assert parse_hotkey(" Ctrl + SHIFT + x ") == (6, ord("X"))
+    assert parse_hotkey("Win+2") == (8, ord("2"))
+    assert parse_hotkey("Control+PageDown") == (2, 0x22)
+    for text in ("", "F25", "Ctrl+", "Ctrl+Control+A", "Alt++Q", "Shift+汉", "Meta+X"):
+        with pytest.raises(ValueError, match="快捷键"):
+            parse_hotkey(text)
+
+
+@pytest.fixture
+def hotkeys(app, monkeypatch):
+    manager = GlobalHotkeys(Mock(), Mock())
+    manager._api = Mock()
+    manager._api.RegisterHotKey.return_value = True
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 1409, raising=False)
+    try:
+        yield manager
+    finally:
+        manager.close()
+
+
+def _dispatch(manager, ident, kind=b"windows_generic_MSG", message=0x0312):
+    msg = wintypes.MSG(message=message, wParam=ident)
+    return manager.nativeEventFilter(QByteArray(kind), ctypes.addressof(msg))
+
+
+def test_native_hotkey_dispatch_swap_and_close(hotkeys):
+    api = hotkeys._api
+    ocr, overlay = hotkeys.actions
+    assert hotkeys.reload("F8", "Alt+Q") == ""
+    first, second = (c.args[1] for c in api.RegisterHotKey.call_args_list)
+    assert first != second
+    assert api.RegisterHotKey.call_args_list == [
+        call(None, first, 0x4000, 0x77), call(None, second, 0x4001, ord("Q")),
+    ]
+    assert _dispatch(hotkeys, first, message=0x0100) == (False, 0)
+    assert _dispatch(hotkeys, first, b"other") == (False, 0)
+    assert _dispatch(hotkeys, 0) == (False, 0)
+    assert _dispatch(hotkeys, first) == (True, 0)
+    assert _dispatch(hotkeys, second, b"windows_dispatcher_MSG") == (True, 0)
+    ocr.assert_called_once_with()
+    overlay.assert_called_once_with()
+
+    assert hotkeys.reload("Alt+Q", "F8") == ""
+    assert api.RegisterHotKey.call_count == 2
+    assert _dispatch(hotkeys, first) == (True, 0)
+    assert overlay.call_count == 2
+    hotkeys.close()
+    hotkeys.close()
+    assert api.UnregisterHotKey.call_count == 2
+    api.UnregisterHotKey.assert_has_calls([call(None, first), call(None, second)], any_order=True)
+    assert _dispatch(hotkeys, first) == (False, 0)
+
+
+def test_hotkey_reload_failure_rolls_back_only_new_keys(hotkeys):
+    api = hotkeys._api
+    assert "相同" in hotkeys.reload("Alt+q", "ALT + Q")
+    assert "无效" in hotkeys.reload("F8", "F30")
+    api.RegisterHotKey.assert_not_called()
+    assert hotkeys.reload("F8", "F9") == ""
+    first, second = (c.args[1] for c in api.RegisterHotKey.call_args_list)
+    api.RegisterHotKey.side_effect = (True, False)
+    error = hotkeys.reload("Ctrl+Shift+X", "F10")
+    assert "F10" in error and "1409" in error
+    pending = api.RegisterHotKey.call_args_list[-2].args[1]
+    assert pending not in (first, second)
+    api.UnregisterHotKey.assert_called_once_with(None, pending)
+    assert _dispatch(hotkeys, pending) == (False, 0)
+    assert _dispatch(hotkeys, first) == (True, 0)
+    assert _dispatch(hotkeys, second) == (True, 0)
+    for callback in hotkeys.actions:
+        callback.assert_called_once_with()
+
+
+def test_initial_registration_can_retry_then_replace_one_key(hotkeys):
+    api = hotkeys._api
+    api.RegisterHotKey.side_effect = (True, False)
+    assert "F9" in hotkeys.reload("F8", "F9")
+    first = api.RegisterHotKey.call_args_list[0].args[1]
+    api.UnregisterHotKey.assert_called_once_with(None, first)
+    assert _dispatch(hotkeys, first) == (False, 0)
+
+    api.RegisterHotKey.side_effect = None
+    api.reset_mock()
+    assert hotkeys.reload("F8", "F9") == ""
+    old, retained = (c.args[1] for c in api.RegisterHotKey.call_args_list)
+    assert hotkeys.reload("Ctrl+Shift+X", "F9") == ""
+    new = api.RegisterHotKey.call_args.args[1]
+    assert api.RegisterHotKey.call_count == 3
+    api.UnregisterHotKey.assert_called_once_with(None, old)
+    assert _dispatch(hotkeys, old) == (False, 0)
+    assert _dispatch(hotkeys, new) == (True, 0)
+    assert _dispatch(hotkeys, retained) == (True, 0)
+
+
+@pytest.fixture
+def controller(app, tmp_path):
+    c = AppController(DataRepository(tmp_path / "cache", offline=True),
+                      settings_path=tmp_path / "settings.json", db_path=tmp_path / "个人战绩.db",
+                      icon_dir=tmp_path / "图标")
+    try:
+        yield c
+    finally:
+        c.shutdown()
+
+
+def test_three_hotkeys_dispatch_persist_swap_and_rollback(controller, monkeypatch):
+    c = controller
+    c.set_demo(True)
+    manager = c.hotkeys
+    api = manager._api = Mock()
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 1409, raising=False)
+    hide = Mock()
+    c.hide_all_requested.connect(hide)
+    c.start()
+    first, second, third = (entry.args[1] for entry in api.RegisterHotKey.call_args_list)
+    assert api.RegisterHotKey.call_args == call(None, third, 0x4000, 0x79)
+    assert _dispatch(manager, third) == (True, 0)
+    hide.assert_called_once_with()
+    assert c.set_hotkeys("F10", "F8", "F9") == ""
+    assert api.RegisterHotKey.call_count == 3 and not api.UnregisterHotKey.called
+    assert _dispatch(manager, second) == (True, 0) and hide.call_count == 2
+
+    api.RegisterHotKey.side_effect = (True, True, False)
+    error = c.set_hotkeys("Alt+Q", "Ctrl+Shift+A", "Ctrl+H")
+    assert "Ctrl+H" in error and "1409" in error
+    new = [entry.args[1] for entry in api.RegisterHotKey.call_args_list[-3:]]
+    assert len(set(new) | {first, second, third}) == 6
+    api.UnregisterHotKey.assert_has_calls([call(None, new[0]), call(None, new[1])], any_order=True)
+    assert _dispatch(manager, second) == (True, 0) and hide.call_count == 3
+    assert AppSettings.load(c.settings_path) == c.settings == AppSettings(
+        demo_mode=True, ocr_hotkey="F10", overlay_hotkey="F8", hide_hotkey="F9")
+
+    api.RegisterHotKey.side_effect = None
+    assert c.set_hotkeys("Alt+Q", "Ctrl+Shift+A", "Ctrl+H") == ""
+    assert AppSettings.load(c.settings_path) == c.settings
+    assert _dispatch(manager, second) == (False, 0)
+    c.shutdown()
+    assert api.UnregisterHotKey.call_count == 8
+    assert _dispatch(manager, new[2]) == (False, 0)
+
+
+def test_visibility_settings_and_three_way_conflict_validation(controller):
+    c = controller
+    c.set_demo(True)
+    c.start(register_hotkeys=False)
+    assert c.set_hotkeys("F8", "F9", "Alt+H") == ""
+    for ocr, overlay, hide in [
+        ("Ctrl+Shift+X", "shift + control + x", "F10"),
+        ("Ctrl+X", "F9", "control+x"),
+        ("F8", "Alt+Q", "ALT + q"),
+    ]:
+        assert "相同" in c.set_hotkeys(ocr, overlay, hide)
+    assert "无效" in c.set_hotkeys("F8", "F9", "F30")
+    assert c.settings.hide_hotkey == "Alt+H"
+    c.set_visibility_preference("hide_main_on_game_start", False)
+    c.set_visibility_preference("show_overlay_on_game_start", True)
+    c.set_visibility_preference("restore_main_on_game_end", False)
+    c.set_visibility_preference("close_to_tray", False)
+    assert AppSettings.load(c.settings_path) == AppSettings(
+        demo_mode=True, hide_hotkey="Alt+H", hide_main_on_game_start=False,
+        show_overlay_on_game_start=True, restore_main_on_game_end=False, close_to_tray=False)
+
+
+def test_retry_unchanged_hotkeys_after_startup_conflict(controller, monkeypatch):
+    c = controller
+    c.set_demo(True)
+    api = c.hotkeys._api = Mock()
+    api.RegisterHotKey.side_effect = (True, True, False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 1409, raising=False)
+    view = SettingsView(c)
+    try:
+        c.start()
+        assert "F10" in view.hotkey_hint.text() and "回车重试" in view.hotkey_hint.text()
+        assert api.UnregisterHotKey.call_count == 2
+        c.set_opacity(.8)
+        assert "1409" in view.hotkey_hint.text()
+        api.RegisterHotKey.side_effect = None
+        api.RegisterHotKey.return_value = True
+        QTest.keyClick(view.hide_hotkey, Qt.Key_Return)
+        assert api.RegisterHotKey.call_count == 6
+        assert not c.hotkey_error and "1409" not in view.hotkey_hint.text()
+        hide = Mock()
+        c.hide_all_requested.connect(hide)
+        assert _dispatch(c.hotkeys, api.RegisterHotKey.call_args.args[1]) == (True, 0)
+        hide.assert_called_once_with()
+    finally:
+        view.close()
+
+
+@pytest.mark.parametrize("finish", ["EndOfGame", "ChampSelect"])
+def test_game_visibility_once_per_real_match(controller, finish):
+    c = controller
+    visibility, overlays = [], []
+    c.game_visibility_changed.connect(visibility.append)
+    c.show_overlay_requested.connect(lambda: overlays.append(c.phase))
+    c.settings.show_overlay_on_game_start = True
+    for phase in ("ChampSelect", "GameStart", "InProgress", "InProgress", "Disconnected", "InProgress"):
+        c._apply_snapshot(MatchSnapshot(phase))
+    assert c.in_game and visibility == [True] and overlays == ["GameStart"]
+    for phase in (finish, "ChampSelect"):
+        c._apply_snapshot(MatchSnapshot(phase))
+    assert not c.in_game and visibility == [True, False]
+    c.settings.restore_main_on_game_end = False
+    c._apply_snapshot(MatchSnapshot("InProgress"))
+    c._apply_snapshot(MatchSnapshot(finish))
+    assert visibility == [True, False, True]
+    c.settings.hide_main_on_game_start = False
+    c.settings.restore_main_on_game_end = True
+    c._apply_snapshot(MatchSnapshot("InProgress"))
+    c._apply_snapshot(MatchSnapshot(finish))
+    assert visibility == [True, False, True] and len(overlays) == 3
+    c.set_demo(True)
+    c.demo_live()
+    c.demo_end()
+    c.set_demo(False)
+    c._apply_snapshot(MatchSnapshot("ChampSelect"))
+    assert not c.in_game and visibility == [True, False, True] and len(overlays) == 3
+
+
+@pytest.mark.parametrize("finish", ["EndOfGame", "ChampSelect"])
+def test_game_end_keeps_previously_hidden_main_window_hidden(controller, finish):
+    c = controller
+    changes = []
+    c.game_visibility_changed.connect(changes.append)
+    c.main_window_hidden = True
+    for phase in ("ChampSelect", "GameStart", "InProgress", finish):
+        c._apply_snapshot(MatchSnapshot(phase))
+    assert changes == [True] and not c.in_game
+    c.main_window_hidden = False
+    for phase in ("InProgress", finish):
+        c._apply_snapshot(MatchSnapshot(phase))
+    assert changes == [True, True, False]
+
+
+def test_hidden_ocr_respects_manual_show_and_hide_while_busy(controller, monkeypatch):
+    c = controller
+    c._apply_snapshot(MatchSnapshot("InProgress"))
+    c.settings.auto_ocr = True
+    c.main_window_hidden = True
+    show = Mock()
+    c.show_overlay_requested.connect(show)
+    pending = []
+    monkeypatch.setattr(c.tasks, "submit", lambda group, work, done: pending.append(done))
+    matches = c.matcher.match_card_texts(["尖端发明家", "泰坦的坚决", "珠光护手"])
+
+    c.request_ocr("自动.png", automatic=True)
+    pending.pop()(matches, None)
+    assert len(c.recommendations) == 3
+    show.assert_not_called()
+
+    c.request_ocr("手动.png")
+    c.dismiss_ocr_overlay()
+    pending.pop()(matches, None)
+    show.assert_not_called()
+
+    c.request_ocr("自动.png", automatic=True)
+    c.request_ocr()
+    assert len(pending) == 1
+    pending.pop()(matches, None)
+    show.assert_called_once_with()
+
+    c.request_ocr("手动.png")
+    pending.pop()(c.matcher.match_card_texts(["", "", ""]), None)
+    assert show.call_count == 2 and not c.recommendations
+
+
+@pytest.fixture
+def calibrator(app):
+    controller = Mock(settings=AppSettings())
+    dialog = RegionCalibrator(controller)
+    dialog.show()
+    app.processEvents()
+    try:
+        assert dialog.geometry() == app.primaryScreen().geometry()
+        yield dialog
+    finally:
+        dialog.close()
+
+
+def _drag(dialog, start, end):
+    QTest.mousePress(dialog, Qt.LeftButton, pos=start)
+    QTest.mouseMove(dialog, end)
+    QTest.mouseRelease(dialog, Qt.LeftButton, pos=end)
+
+
+def _click_toolbar(dialog, name):
+    button = next(b for b in dialog.findChildren(QPushButton) if b.text().startswith(name))
+    QTest.mouseClick(button, Qt.LeftButton)
+
+
+def test_calibrator_drag_edge_corner_reset_and_cancel(calibrator):
+    dialog = calibrator
+    w, h = dialog.width(), dialog.height()
+    first = dialog.card_rect(0).center().toPoint()
+    _drag(dialog, first, first + QPoint(10, -12))
+    assert dialog.regions[0] == pytest.approx((0.19 + 10 / w, 0.25 - 12 / h, 0.19, 0.5))
+    rect = dialog.card_rect(1)
+    left = QPoint(round(rect.left()), round(rect.center().y()))
+    _drag(dialog, left, left + QPoint(-8, 15))
+    assert dialog.regions[1] == pytest.approx((0.405 - 8 / w, 0.25, 0.19 + 8 / w, 0.5))
+    corner = dialog.card_rect(2).bottomRight().toPoint()
+    _drag(dialog, corner, corner + QPoint(17, 25))
+    assert dialog.regions[2] == pytest.approx((0.62, 0.25, 0.19 + 17 / w, 0.5 + 25 / h))
+    assert dialog.controller.settings.ocr_regions == list(DEFAULT_OCR_REGIONS)
+    _click_toolbar(dialog, "恢复默认")
+    assert dialog.regions == list(DEFAULT_OCR_REGIONS)
+    _drag(dialog, first, QPoint(3, 3))
+    assert dialog.regions[0] == pytest.approx((0, 0, 0.19, 0.5))
+    QTest.keyClick(dialog, Qt.Key_Escape)
+    assert not dialog.isVisible() and dialog.result() == QDialog.Rejected
+    dialog.controller.set_regions.assert_not_called()
+    dialog.controller.notice.emit.assert_not_called()
+
+
+@pytest.mark.parametrize("enter", [True, False], ids=["enter", "button"])
+def test_calibrator_minimum_size_and_save(calibrator, enter):
+    dialog = calibrator
+    corner = dialog.card_rect(2).topLeft().toPoint()
+    _drag(dialog, corner, dialog.card_rect(2).bottomRight().toPoint())
+    x, y, width, height = dialog.regions[2]
+    assert (width * dialog.width(), height * dialog.height()) == pytest.approx((40, 40))
+    assert (x + width, y + height) == pytest.approx((0.81, 0.75))
+    expected = dialog.regions.copy()
+    if enter:
+        QTest.keyClick(dialog, Qt.Key_Return)
+    else:
+        _click_toolbar(dialog, "保存")
+    assert not dialog.isVisible() and dialog.result() == QDialog.Accepted
+    dialog.controller.set_regions.assert_called_once_with(expected)
+    dialog.controller.notice.emit.assert_called_once()
