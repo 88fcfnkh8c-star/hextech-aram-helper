@@ -3,6 +3,7 @@
 import ctypes
 import sys
 from ctypes import wintypes
+from functools import cache
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt
 from PySide6.QtGui import (
@@ -65,17 +66,58 @@ def _title_rect(game: QRect, region: OcrRegion) -> QRect:
                  round(w * game.width()), round(h * game.height()))
 
 
-def _native_passthrough(hwnd):
-    """只改助手自己的 HWND，保留 Qt 管理的其余扩展样式。GWL_EXSTYLE 是 32 位值。"""
+def _windows_backend():
+    return sys.platform == "win32" and QGuiApplication.platformName() == "windows"
+
+
+@cache
+def _user32():
+    # HWND 是指针大小，GWL_EXSTYLE 在 x64 下仍是 32 位 LONG。
     user32 = ctypes.WinDLL("user32")
     user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = wintypes.LONG
     user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
+    user32.SetWindowLongW.restype = wintypes.LONG
+    user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                    ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    return user32
+
+
+def _set_topmost(hwnd, frame_changed):
+    HWND_TOPMOST = -1
+    SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE, SWP_FRAMECHANGED = 0x01, 0x02, 0x10, 0x20
+    flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+    if frame_changed:
+        flags |= SWP_FRAMECHANGED
+    return bool(_user32().SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags))
+
+
+def ensure_topmost(widget, frame_changed=False):
+    """即便仍有 TOPMOST 样式，也重排助手窗口，不隐藏窗口或激活它。"""
+    if not _windows_backend():
+        return True
+    try:
+        return _set_topmost(int(widget.winId()), frame_changed)
+    except OSError:
+        return False
+
+
+def _native_passthrough(hwnd):
+    """只改助手贴片自己的 HWND，保留 Qt 管理的其余扩展样式。"""
+    if not _windows_backend():
+        return True
     GWL_EXSTYLE = -20
-    WS_EX_TRANSPARENT, WS_EX_LAYERED, WS_EX_NOACTIVATE = 0x20, 0x80000, 0x08000000
-    style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-    flags = WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE
-    user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | flags)
-    return user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & flags == flags
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_LAYERED, WS_EX_NOACTIVATE = 0x08, 0x20, 0x80000, 0x08000000
+    flags = WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOPMOST
+    try:
+        user32 = _user32()
+        style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | flags)
+        return (_set_topmost(hwnd, frame_changed=True)
+                and user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & flags == flags)
+    except OSError:
+        return False
 
 
 def _tint(color, alpha):
@@ -109,11 +151,11 @@ class _Panel(QWidget):
         self.setAccessibleName("  ".join(text for text, _ in self.rows))
         self.update()
         if not self.isVisible():
-            if sys.platform == "win32" and QGuiApplication.platformName() == "windows":
-                # 先创建并检查原生窗口。样式设置失败时不显示，避免拦截游戏输入。
-                if not _native_passthrough(int(self.winId())):
-                    return
+            # 先创建并检查原生窗口。样式设置失败时不显示，避免拦截游戏输入。
+            if _windows_backend() and not _native_passthrough(int(self.winId())):
+                return False
             self.show()
+        return ensure_topmost(self)
 
     def _text(self, p, rect, text, size, color, *, bold=True, align=Qt.AlignLeft, outline=True):
         font = p.font()
@@ -432,7 +474,7 @@ class GameHud:
         self._label_boxes = []
 
     def update_cards(self, rect: WindowRect, cards: tuple[DetectedHudCard, ...],
-                     recommendations: list[AugmentRecommendation], *, preview=False):
+                     recommendations: list[AugmentRecommendation], *, preview=False) -> bool:
         settings = self.controller.settings
         # 用同一套物理坐标判断边界和遮挡，选定位置后才转换为各小窗的 Qt 坐标。
         game = QRect(rect.left, rect.top, rect.width, rect.height)
@@ -440,6 +482,7 @@ class GameHud:
         slots = {card.slot_index: card for card in cards} if preview or settings.hud_overlay_enabled else {}
         titles = {i: _title_rect(game, card.rect_ratio) for i, card in slots.items()}
         by_id = {rec.augment_id: rec for rec in recommendations}
+        presented = True
         for i, label in enumerate(self.labels):
             if i not in slots:
                 label.hide()
@@ -474,9 +517,11 @@ class GameHud:
             rec = by_id.get(slots[i].augment_id)
             meta = self.controller.repo.get_augment(rec.augment_id) if rec else None
             label.set_card(rec, meta.name if meta else slots[i].raw_text)
-            label.present(_logical_box(box, origin, dpr), settings.hud_background_mode)
+            if not label.present(_logical_box(box, origin, dpr), settings.hud_background_mode):
+                presented = False
             if label.isVisible():
                 self._label_boxes.append(box)
+        return presented
 
     def peek(self, rect: WindowRect, visible: bool, *, preview_match=None):
         panel = self.drawer
@@ -563,6 +608,11 @@ class GameHud:
 
     def isVisible(self):
         return self.drawer.isVisible() or any(label.isVisible() for label in self.labels)
+
+    def ensure_topmost(self):
+        for panel in (*self.labels, self.drawer):
+            if panel.isVisible():
+                ensure_topmost(panel)
 
     def hide(self):
         self._label_boxes.clear()

@@ -537,9 +537,23 @@ class MainWindow(QMainWindow):
         self.connection.setStyleSheet(f"background:{color}; border:2px solid #193048; border-radius:5px;")
         self.connection.setToolTip(f"{state} · {phase}\n海克斯助手 v{APP_VERSION} · 数据 {c.repo.meta.patch}")
         self.connection.setAccessibleName(state)
-        if self.tray:
-            self.tray.setToolTip(f"{self.windowTitle()}\n{state}")
+        self._update_tray_tooltip()
         self._sync_state()
+
+    def _pause_hint(self):
+        return f"局内提示已暂停，按 {self.controller.settings.hide_hotkey} 恢复"
+
+    def _update_tray_tooltip(self):
+        if self.tray:
+            hint = f"\n{self._pause_hint()}" if self.hud_monitor.paused else ""
+            self.tray.setToolTip(f"{self.windowTitle()}{hint}\n{self.controller.connection_text}")
+
+    def _set_hud_paused(self, paused):
+        changed = self.hud_monitor.paused != paused
+        self.hud_monitor.pause(paused)
+        if changed:
+            self._update_tray_tooltip()
+            self.controller.notice.emit(self._pause_hint() if paused else "局内提示已恢复")
 
     def _settings(self):
         s = self.controller.settings
@@ -552,7 +566,8 @@ class MainWindow(QMainWindow):
                           else "悬停查看全局热键")
         self.tray_overlay.setText(f"显示 / 隐藏迷你浮窗（{s.overlay_hotkey}）")
         self.tray_ocr.setText(f"截屏识别海克斯（{s.ocr_hotkey}）")
-        self.tray_hide.setText(f"一键隐藏全部（{s.hide_hotkey}）")
+        self.tray_hide.setText(f"隐藏 / 恢复全部窗口（{s.hide_hotkey}）")
+        self._update_tray_tooltip()
         with QSignalBlocker(self.tray_auto_hide):
             self.tray_auto_hide.setChecked(s.hide_main_on_game_start)
         self.band_button.setText(BAND_NAMES[s.band] + " ▾")
@@ -665,7 +680,7 @@ class MainWindow(QMainWindow):
     def _game_visibility(self, entering):
         self._before_hide = None
         self.hud_monitor.stop_preview()
-        self.hud_monitor.pause(False)
+        self._set_hud_paused(False)
         if entering:
             if self.calibrator:
                 self.calibrator.reject()
@@ -681,13 +696,13 @@ class MainWindow(QMainWindow):
         overlay = self.overlay.isVisible() or self.overlay in self._hidden_for_capture
         if main or overlay or self.hud_monitor.hud.isVisible():
             self._before_hide = (main, overlay, self.settings_dialog.isVisible())
-            self.hud_monitor.pause(True)
+            self._set_hud_paused(True)
             self._hide_main()
             self.overlay.hide()
             return
         restore_main, restore_overlay, settings = self._before_hide or (True, False, False)
         self._before_hide = None
-        self.hud_monitor.pause(False)
+        self._set_hud_paused(False)
         if self.controller.in_game:
             self.show_overlay()
             return
@@ -718,7 +733,9 @@ class MainWindow(QMainWindow):
             for window in self._hidden_for_capture:
                 window.setAttribute(Qt.WA_ShowWithoutActivating)
                 window.show()
-                if window is not self.overlay:
+                if window is self.overlay:
+                    self.overlay.ensure_topmost()
+                else:
                     window.setAttribute(Qt.WA_ShowWithoutActivating, False)
             self._hidden_for_capture.clear()
 
@@ -729,13 +746,16 @@ class MainWindow(QMainWindow):
         if not self.calibrator and not self._hidden_for_capture:
             if self.overlay.isVisible():
                 self.controller.dismiss_ocr_overlay()
+            elif self.controller.in_game and self.hud_monitor.paused:
+                self._before_hide = None
+                self._set_hud_paused(False)
             self.overlay.setVisible(not self.overlay.isVisible())
 
     def open_main(self):
         if self._quitting or self.controller.closed:
             return
         self._before_hide = None
-        self.hud_monitor.pause(False)
+        self._set_hud_paused(False)
         if self.isMinimized():
             self.showNormal()
         elif self.isVisible():

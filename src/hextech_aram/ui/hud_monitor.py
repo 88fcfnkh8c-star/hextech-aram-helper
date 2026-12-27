@@ -33,7 +33,7 @@ class HudMonitor(QObject):
         super().__init__(main_window)
         self.controller = c = controller
         self.hud = GameHud(c, main_window)
-        self.paused = self.busy = False
+        self._closed = self._foreground = self.busy = False
         self._auto_scan = c.settings.hud_auto_scan
         self._scanner = self._context = None
         self._last_cards = ()
@@ -47,6 +47,8 @@ class HudMonitor(QObject):
         # 按键松开时不等下一帧 OCR。只有游戏在前台时才启用快速轮询。
         self.peek_timer = QTimer(self, interval=40)
         self.peek_timer.timeout.connect(self._peek_tick)
+        self.topmost_timer = QTimer(self, singleShot=True, interval=300)
+        self.topmost_timer.timeout.connect(self._recheck_topmost)
         self.preview_timer = QTimer(self, singleShot=True, interval=5000)
         self.preview_timer.timeout.connect(self.stop_preview)
         self._preview_rect = None
@@ -63,7 +65,7 @@ class HudMonitor(QObject):
             self.stop_preview()
             return
         c = self.controller
-        if c.closed or c.calibrating or c.ocr_busy:
+        if self._closed or c.closed or c.calibrating or c.ocr_busy:
             return
         if rect is None:
             screen = self.hud.main_window.screen()
@@ -71,8 +73,7 @@ class HudMonitor(QObject):
             size = area.size() * screen.devicePixelRatio()
             rect = tracker.WindowRect(area.x(), area.y(), size.width(), size.height())
         self.timer.stop()
-        self.peek_timer.stop()
-        self._scanner = self._rendered = None
+        self._suspend()
         self._preview_rect = rect
         self._draw_preview()
         self.preview_timer.start()
@@ -106,6 +107,8 @@ class HudMonitor(QObject):
             self._schedule()
 
     def _settings_changed(self):
+        if self._closed:
+            return
         enabled = self.controller.settings.hud_auto_scan
         if self._auto_scan and not enabled:
             # 即使处于暂停或预览，关闭功能也要撤销旧帧及其拥有的候选。
@@ -117,6 +120,8 @@ class HudMonitor(QObject):
             self._schedule()
 
     def _schedule(self):
+        if self._closed:
+            return
         c = self.controller
         if c.demo or not c.settings.dock_to_client or c.phase not in ("Lobby", "ChampSelect"):
             self.hud.undock()
@@ -136,14 +141,11 @@ class HudMonitor(QObject):
         elif self.paused or c.phase != "InProgress":
             self._suspend()
         else:
-            if not c.settings.hud_auto_scan:
-                self._suspend()
-                if not c.settings.peek_hotkey and not c.settings.corner_trigger_enabled:
-                    return
+            # 即使只用迷你浮窗，也要在它显示期间检测游戏切回前台。
             self.timer.start(200)
 
     def _capture(self, active):
-        if active:
+        if active and not self._closed:
             self.stop_preview()
             self._suspend()
 
@@ -157,6 +159,8 @@ class HudMonitor(QObject):
 
     def _suspend(self):
         # 失焦或数据重载会使排队中的帧失效，但不代表标题消失。保留候选及其所有权。
+        self._foreground = False
+        self.topmost_timer.stop()
         self.peek_timer.stop()
         self._corner_until = 0
         self._scanner = self._rendered = None
@@ -169,6 +173,8 @@ class HudMonitor(QObject):
         self._clear_candidates()
 
     def _ocr_failed(self):
+        if self._closed:
+            return
         # 独立的预览不使用实机帧，故无需收起预览。
         if self._preview_rect is None:
             self._reset()
@@ -211,21 +217,50 @@ class HudMonitor(QObject):
             self._manual_position = None
         self.hud.dock(rect)
 
+    @property
+    def paused(self):
+        return self.controller.hud_paused
+
     def pause(self, value):
-        self.paused = value
+        self.controller.hud_paused = value
         self._schedule()
 
     def _scan_context(self, window):
         c = self.controller
         return ((c._game_generation, c.hero_id), window, c.matcher, tuple(c.settings.card_title_regions))
 
-    def _peek_tick(self):
+    def _visible_overlay(self):
+        overlay = getattr(self.hud.main_window, "overlay", None)
+        return overlay if overlay is not None and overlay.isVisible() else None
+
+    def _ensure_topmost(self):
+        overlay = self._visible_overlay()
+        if overlay is not None:
+            overlay.ensure_topmost()
+        self.hud.ensure_topmost()
+
+    def _foreground_rect(self):
+        # 两次主轮询之间，快速轮询或延时复查也可能先发现失焦。
+        if not self._foreground:
+            return None
         c = self.controller
-        window = tracker.find_lol_game_window()
-        if c.closed or c.calibrating or not window or not window[2] or self._scan_context(window) != self._context:
+        if c.closed or c.calibrating or self.paused:
             self._suspend()
-        elif not c.ocr_busy:
-            self._peek(window[1])
+            return None
+        window = tracker.find_lol_game_window()
+        if not tracker.is_game_foreground(window) or self._scan_context(window) != self._context:
+            self._suspend()
+            return None
+        return window[1]
+
+    def _recheck_topmost(self):
+        if self._foreground_rect() is not None:
+            self._ensure_topmost()
+
+    def _peek_tick(self):
+        rect = self._foreground_rect()
+        if rect is not None and not self.controller.ocr_busy:
+            self._peek(rect)
 
     def _peek(self, rect):
         s = self.controller.settings
@@ -241,7 +276,7 @@ class HudMonitor(QObject):
     def tick(self):
         c = self.controller
         s = c.settings
-        if self._preview_rect is not None:
+        if self._closed or self._preview_rect is not None:
             return
         if c.identity_unconfirmed or c.is_loading:
             self._reset()
@@ -257,8 +292,12 @@ class HudMonitor(QObject):
         if c.phase != "InProgress" or c.is_other_mode:
             self._suspend()
             return
+        if not (s.hud_auto_scan or s.peek_hotkey or s.corner_trigger_enabled or self._visible_overlay()):
+            if self._foreground:
+                self._suspend()
+            return
         window = tracker.find_lol_game_window()
-        if not window or not window[2]:
+        if not tracker.is_game_foreground(window):
             self._suspend()
             return
         rect = window[1]
@@ -269,21 +308,26 @@ class HudMonitor(QObject):
             else:
                 self._suspend()
             self._context = context
-        if c.ocr_busy:
-            return
+        if not c.ocr_busy:
+            if self._last_cards and self._rendered is None and s.hud_auto_scan:
+                # 切回前台时马上恢复画面。只重画贴片，不能覆盖失焦期间玩家的输入。
+                regions = title_regions_for(rect.width, rect.height, s.card_title_regions)
+                cards = tuple(replace(card, rect_ratio=regions[card.slot_index]) for card in self._last_cards)
+                self._render(rect, cards)
+            self._peek(rect)
+            if not s.peek_hotkey and not s.corner_trigger_enabled:
+                self.peek_timer.stop()
+            elif not self.peek_timer.isActive():
+                self.peek_timer.start()
+        if not self._foreground:
+            self._foreground = True
+            self._ensure_topmost()
+            # 无边框全屏切回时，桌面合成器可能稍后才把游戏提到前面。
+            self.topmost_timer.start()
 
-        if self._last_cards and self._rendered is None and s.hud_auto_scan:
-            # 切回前台时马上恢复画面。只重画贴片，不能覆盖失焦期间玩家的输入。
-            regions = title_regions_for(rect.width, rect.height, s.card_title_regions)
-            cards = tuple(replace(card, rect_ratio=regions[card.slot_index]) for card in self._last_cards)
-            self._render(rect, cards)
-        self._peek(rect)
-        if s.peek_hotkey or s.corner_trigger_enabled:
-            self.peek_timer.start()
-        else:
-            self.peek_timer.stop()
-        if not s.hud_auto_scan or self.busy or monotonic() < self._retry_at:
+        if c.ocr_busy or not s.hud_auto_scan or self.busy or monotonic() < self._retry_at:
             return
+        self._retry_at = 0
         if self._scanner is None:
             self._scanner = GameAugmentScanner(c.ocr, c.matcher, s.card_title_regions)
         scanner = self._scanner
@@ -292,12 +336,21 @@ class HudMonitor(QObject):
 
         def scan():
             # 排队期间若已切出游戏，不截取别的程序。
-            if self._scanner is scanner and tracker.find_lol_game_window() == window:
+            if self._scanner is not scanner or tracker.find_lol_game_window() != window:
+                return None
+            try:
                 return scanner.scan_frame(rect)
+            except Exception:
+                # 只在异常发生当下确认窗口已变时取消。交付时才失焦的真实错误仍须上报。
+                if tracker.find_lol_game_window() != window:
+                    return None
+                raise
 
         def done(result, error):
             self.busy = False
-            if error and self._context and context[0] == (c._game_generation, c.hero_id) and not c.closed:
+            if self._closed or c.closed:
+                return
+            if error and self._context and context[0] == (c._game_generation, c.hero_id):
                 # 失焦或窗口移动后才返回的异常同样使本局旧卡失效。
                 self._ocr_failed()
                 self._retry_at = monotonic() + 15
@@ -308,11 +361,8 @@ class HudMonitor(QObject):
             if not s.hud_auto_scan or c.identity_unconfirmed or c.is_loading:
                 self._reset()
                 return
-            if (c.closed or c.calibrating
+            if (result is None or c.calibrating
                     or self._scan_context(tracker.find_lol_game_window()) != context):
-                self._suspend()
-                return
-            if result is None:
                 self._suspend()
                 return
             if not c.ocr_busy and c._candidate_generation == generation:
@@ -348,13 +398,13 @@ class HudMonitor(QObject):
         # 保持手工候选不变，贴片始终按画面槽位和当前分段、策略显示。
         ranked = c.recommendations if ids == c.card_slots else c.recommender.recommend_augments(
             c.hero_id, [aid for aid in ids if aid], c.picked_ids, strategy=s.strategy)
-        self.hud.update_cards(rect, cards, ranked)
-        self._rendered = state
+        # 切屏时原生样式可能暂时设置失败。未显示的贴片需要在相同帧上重试。
+        self._rendered = state if self.hud.update_cards(rect, cards, ranked) else None
 
     def close(self):
+        self._closed = True
         self.timer.stop()
-        self.peek_timer.stop()
+        self._suspend()
         self.preview_timer.stop()
         self._preview_rect = None
-        self._scanner = None
         self.hud.close()

@@ -1,8 +1,19 @@
 """构建、下载和原地安装测试共用的绿色版目录布局。"""
 
+from pathlib import Path
+
 import pytest
 
 from hextech_aram.data.snapshot import ALL_FILES
+
+
+@pytest.fixture
+def release(monkeypatch):
+    """仅导入发布工具供隔离测试调用，不以脚本方式启动构建。"""
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    from scripts import build_release
+
+    return build_release
 
 
 @pytest.fixture

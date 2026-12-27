@@ -1,15 +1,19 @@
 """离屏验证局内贴片、出装预览和客户端吸附，避免访问真实桌面。"""
 
+import ctypes
 import os
+from ctypes import wintypes
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
+import mss
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QMargins, QPoint, QRect, Qt
 from PySide6.QtGui import QColor, QPixmap
+from PySide6.QtTest import QSignalSpy
 from PySide6.QtWidgets import QApplication, QWidget
 
 from hextech_aram.config import AppSettings
@@ -21,6 +25,7 @@ from hextech_aram.ocr import HudScanResult
 from hextech_aram.ui import game_hud
 from hextech_aram.ui.app_controller import AppController
 from hextech_aram.ui.hud_monitor import HudMonitor, _in_corner
+from hextech_aram.ui.overlay_window import OverlayWindow
 from hextech_aram.ui.theme import apply_theme
 
 GAME = WindowRect(0, 0, 800, 600)
@@ -247,16 +252,80 @@ def test_vertical_monitor_split_uses_the_chosen_label_edge(hud, monkeypatch):
     assert hud.drawer.geometry() == QRect(12, 2, 308, 58)
 
 
-def test_native_passthrough_preserves_qt_flags(monkeypatch):
+@pytest.fixture
+def native_api(monkeypatch):
     api = Mock()
+    api.SetWindowPos.return_value = 1
+    monkeypatch.setattr(game_hud, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(game_hud.QGuiApplication, "platformName", lambda: "windows")
     monkeypatch.setattr(game_hud.ctypes, "WinDLL", lambda name: api, raising=False)
+    game_hud._user32.cache_clear()
+    try:
+        yield api
+    finally:
+        game_hud._user32.cache_clear()
+
+
+def test_native_passthrough_preserves_qt_flags(native_api):
+    api = native_api
     hwnd = 0x100000123
-    initial = 0x00000088
-    expected = initial | 0x08080020
+    initial = 0x00000080
+    expected = initial | 0x08080028
     api.GetWindowLongW.side_effect = [initial, expected, initial, initial]
     assert game_hud._native_passthrough(hwnd)
-    api.SetWindowLongW.assert_called_once_with(hwnd, -20, expected)
+    assert api.GetWindowLongW.argtypes == [wintypes.HWND, ctypes.c_int]
+    assert api.SetWindowLongW.argtypes == [wintypes.HWND, ctypes.c_int, wintypes.LONG]
+    assert api.GetWindowLongW.restype == api.SetWindowLongW.restype == wintypes.LONG
+    assert api.SetWindowPos.argtypes == [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                         ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    assert api.SetWindowPos.restype == wintypes.BOOL
+    assert api.mock_calls == [
+        call.GetWindowLongW(hwnd, -20), call.SetWindowLongW(hwnd, -20, expected),
+        call.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x33), call.GetWindowLongW(hwnd, -20),
+    ]
     assert not game_hud._native_passthrough(hwnd)
+
+
+def test_topmost_reasserts_without_activation_or_style_change(native_api):
+    hwnd = 0x123456789
+    widget = Mock(winId=Mock(return_value=hwnd))
+    for changed in (False, False, True):
+        assert game_hud.ensure_topmost(widget, frame_changed=changed)
+    assert native_api.mock_calls == [call.SetWindowPos(hwnd, -1, 0, 0, 0, 0, flags)
+                                     for flags in (0x13, 0x13, 0x33)]
+    assert widget.mock_calls == [call.winId()] * 3
+
+
+@pytest.mark.parametrize(("system", "backend"), [("win32", "offscreen"), ("linux", "windows")])
+def test_native_calls_only_for_windows_plugin(monkeypatch, system, backend):
+    api, widget = Mock(), Mock()
+    monkeypatch.setattr(game_hud, "sys", SimpleNamespace(platform=system))
+    monkeypatch.setattr(game_hud.QGuiApplication, "platformName", lambda: backend)
+    monkeypatch.setattr(game_hud, "_user32", api)
+    game_hud._native_passthrough(1)
+    game_hud.ensure_topmost(widget)
+    api.assert_not_called()
+    widget.winId.assert_not_called()
+
+
+def test_show_and_reassert_only_visible_panels(hud, monkeypatch):
+    visible = []
+
+    def record(panel):
+        visible.append((panel, panel.isVisible()))
+        return True
+
+    monkeypatch.setattr(game_hud, "ensure_topmost", record)
+    card = DetectedHudCard(1, None, "", 0, hud.controller.settings.card_title_regions[1])
+    hud.update_cards(GAME, (card,), [])
+    hud.peek(GAME, True)
+    assert visible == [(hud.labels[1], True), (hud.drawer, True)]
+    visible.clear()
+    hud.ensure_topmost()
+    assert visible == [(hud.labels[1], True), (hud.drawer, True)]
+    visible.clear()
+    hud.update_cards(GAME, (card,), [])
+    assert visible == [(hud.labels[1], True)]
 
 
 @pytest.fixture
@@ -279,6 +348,203 @@ def monitor(app, tmp_path, monkeypatch):
         monitor.close()
         controller.shutdown()
         window.close()
+
+
+def _show_scanned_cards(watcher, pending):
+    ids = (1002, 1001, 1048)
+    cards = tuple(DetectedHudCard(i, aid, "", 1, watcher.controller.settings.card_title_regions[i])
+                  for i, aid in enumerate(ids))
+    watcher.tick()
+    group, _, done = pending.pop()
+    assert group == "ocr"
+    done(HudScanResult(True, cards), None)
+    return ids
+
+
+def test_retry_identical_cards_after_native_style_failure(monitor, monkeypatch):
+    watcher, _, pending = monitor
+    monkeypatch.setattr(game_hud, "_windows_backend", lambda: True)
+    monkeypatch.setattr(game_hud, "ensure_topmost", Mock(return_value=True))
+    check = Mock(side_effect=[False, True, True, True])
+    monkeypatch.setattr(game_hud, "_native_passthrough", check)
+    ids = _show_scanned_cards(watcher, pending)
+    assert not watcher.hud.labels[0].isVisible() and watcher.controller.card_slots == ids
+    watcher.tick()
+    assert all(panel.isVisible() for panel in watcher.hud.labels) and check.call_count == 4
+
+
+def test_legacy_timer_cannot_interrupt_foreground_scan_and_drawer(monitor, monkeypatch):
+    watcher, game, pending = monitor
+    c = watcher.controller
+    c.settings.auto_ocr = True
+    monkeypatch.setattr("hextech_aram.ui.app_controller.QGuiApplication", Mock(focusWindow=lambda: None))
+    monkeypatch.setattr("hextech_aram.ui.app_controller.find_lol_game_window", game)
+    monkeypatch.setattr(window_tracker, "is_virtual_key_pressed", lambda key: True)
+    captures = []
+    c.capturing.connect(captures.append)
+    watcher.tick()
+    scanner = watcher._scanner
+    assert scanner is not None and not c.candidate_ids
+    for _ in range(3):
+        c._auto_timer.timeout.emit()
+        assert watcher._scanner is scanner and watcher.hud.drawer.isVisible()
+    assert not captures and not c.ocr_busy and len(pending) == 1
+
+
+def test_alt_tab_reasserts_visible_panels_and_overlay_twice(monitor, monkeypatch):
+    watcher, game, pending = monitor
+    c, hud = watcher.controller, watcher.hud
+    c.settings.hud_background_mode = "transparent"
+    c.settings.auto_ocr = True
+    rect = WindowRect(0, 0, 2560, 1440)
+    game.return_value = (1, rect, True)
+    screen = Mock(geometry=lambda: QRect(0, 0, 2048, 1152), devicePixelRatio=lambda: 1.25)
+    monkeypatch.setattr(game_hud, "QGuiApplication",
+                        SimpleNamespace(screens=lambda: [screen], platformName=lambda: "offscreen"))
+    monkeypatch.setattr(window_tracker, "is_virtual_key_pressed", lambda key: True)
+    overlay = hud.main_window.overlay = OverlayWindow(c)
+    overlay.show()
+    try:
+        ids = _show_scanned_cards(watcher, pending)
+        assert all(panel.isVisible() for panel in (*hud.labels, hud.drawer))
+        # 只有 40 ms 的抽屉轮询看到失焦，下一次主轮询时已切回。
+        game.return_value = (1, rect, False)
+        watcher._peek_tick()
+        assert not hud.isVisible() and not watcher.topmost_timer.isActive()
+        assert overlay.isVisible() and c.card_slots == ids
+        panels, mini = Mock(return_value=True), Mock()
+        monkeypatch.setattr(game_hud, "ensure_topmost", panels)
+        monkeypatch.setattr("hextech_aram.ui.overlay_window.ensure_topmost", mini)
+        game.return_value = (1, rect, True)
+        watcher.tick()
+        visible = [call(panel) for panel in (*hud.labels, hud.drawer)]
+        # show 后各自置顶，随后对全部可见窗口重申。
+        assert panels.call_args_list == visible * 2
+        mini.assert_called_once_with(overlay)
+        timer = watcher.topmost_timer
+        assert timer.isSingleShot() and timer.isActive() and 250 <= timer.interval() <= 350
+        watcher.tick()
+        assert mini.call_count == 1 and watcher.peek_timer.isActive()
+        assert QSignalSpy(timer.timeout).wait(1200)
+        assert not timer.isActive() and panels.call_args_list == visible * 3
+        assert mini.call_args_list == [call(overlay)] * 2
+        assert len(pending) == 1 and watcher.busy
+    finally:
+        overlay.close()
+
+
+@pytest.mark.parametrize("action", ["lost", "new_hwnd", "pause", "preview", "close"])
+def test_delayed_topmost_does_not_cross_suspension(monitor, monkeypatch, action):
+    watcher, game, pending = monitor
+    overlay = watcher.hud.main_window.overlay = Mock(isVisible=lambda: True)
+    raise_hud = Mock()
+    monkeypatch.setattr(watcher.hud, "ensure_topmost", raise_hud)
+    watcher.tick()
+    assert watcher.topmost_timer.isActive()
+    if action == "lost":
+        game.return_value = None
+    elif action == "new_hwnd":
+        game.return_value = (2, GAME, True)
+    elif action == "pause":
+        watcher.pause(True)
+    elif action == "preview":
+        watcher.preview_hud(GAME)
+    else:
+        watcher.close()
+        watcher.controller.phase_changed.emit()
+        watcher.tick()
+        assert not watcher.timer.isActive()
+    watcher.topmost_timer.timeout.emit()
+    assert not watcher.topmost_timer.isActive() and not watcher.peek_timer.isActive()
+    raise_hud.assert_called_once_with()
+    overlay.ensure_topmost.assert_called_once_with()
+
+
+def test_overlay_alone_tracks_switches_without_scanning(monitor):
+    watcher, game, pending = monitor
+    c = watcher.controller
+    c.settings.peek_hotkey = ""
+    c.settings.corner_trigger_enabled = False
+    c.set_hud_preference("hud_auto_scan", False)
+    overlay = watcher.hud.main_window.overlay = Mock()
+    overlay.isVisible.return_value = False
+    watcher.tick()
+    game.assert_not_called()
+    overlay.isVisible.return_value = True
+    watcher.tick()
+    game.return_value = None
+    watcher.tick()
+    game.return_value = (1, GAME, True)
+    watcher.tick()
+    assert watcher.timer.isActive() and not watcher.peek_timer.isActive() and not pending
+    assert overlay.ensure_topmost.call_count == 2
+    overlay.isVisible.return_value = False
+    watcher.topmost_timer.timeout.emit()
+    assert overlay.ensure_topmost.call_count == 2
+
+
+@pytest.mark.parametrize("size", [(160, 28), (1, 1), (319, 720), (1280, 179)])
+def test_tiny_client_suspends_until_restored(monitor, size):
+    watcher, game, pending = monitor
+    ids = _show_scanned_cards(watcher, pending)
+    game.return_value = (1, WindowRect(0, 0, *size), True)
+    watcher.tick()
+    assert not watcher.hud.isVisible() and not watcher.peek_timer.isActive()
+    assert not pending and watcher._retry_at == 0 and watcher.controller.card_slots == ids
+    game.return_value = (1, GAME, True)
+    watcher.tick()
+    assert watcher.hud.isVisible() and watcher.peek_timer.isActive() and len(pending) == 1
+
+
+@pytest.mark.parametrize("changed", [None, (1, GAME, False), (1, WindowRect(0, 0, 160, 28), True)])
+def test_capture_failure_during_switch_preserves_cards_without_backoff(monitor, monkeypatch, changed):
+    watcher, game, pending = monitor
+    ids = _show_scanned_cards(watcher, pending)
+    notices = []
+    watcher.controller.notice.connect(notices.append)
+
+    def fail_capture(strip):
+        game.return_value = changed
+        if changed is None:
+            raise mss.ScreenShotError("正在最小化")
+        raise OSError("切屏中")
+
+    monkeypatch.setattr("hextech_aram.ocr.game_scanner.capture_screen", fail_capture)
+    watcher.tick()
+    _, work, done = pending.pop()
+    result = work()
+    assert result is None
+    game.return_value = (1, GAME, True)  # 错误交付前已经切回。
+    done(result, None)
+    assert not watcher.hud.isVisible() and not watcher.busy and not notices
+    assert watcher._retry_at == 0 and watcher.controller.card_slots == ids
+    watcher.tick()
+    assert watcher.hud.isVisible() and watcher.peek_timer.isActive() and len(pending) == 1
+
+
+def test_real_ocr_error_keeps_backoff_and_resumes_after_preview(monitor, monkeypatch):
+    watcher, game, pending = monitor
+    clock = Mock(return_value=100.)
+    monkeypatch.setattr("hextech_aram.ui.hud_monitor.monotonic", clock)
+    _show_scanned_cards(watcher, pending)
+    monkeypatch.setattr(watcher._scanner, "scan_frame", Mock(side_effect=RuntimeError("引擎异常")))
+    watcher.tick()
+    _, work, done = pending.pop()
+    with pytest.raises(RuntimeError, match="引擎异常") as caught:
+        work()
+    game.return_value = None
+    watcher.tick()
+    done(None, caught.value)
+    assert watcher._retry_at == 115 and not watcher._last_cards and not watcher.controller.candidate_ids
+    game.return_value = (1, GAME, True)
+    watcher.tick()
+    assert not pending and watcher.peek_timer.isActive()
+    watcher.preview_hud(GAME)
+    clock.return_value = 116.
+    watcher.stop_preview()
+    watcher.tick()
+    assert watcher.timer.isActive() and watcher.peek_timer.isActive()
+    assert watcher._retry_at == 0 and len(pending) == 1
 
 
 def test_hold_corner_dock_and_foreground_only(monitor, monkeypatch):

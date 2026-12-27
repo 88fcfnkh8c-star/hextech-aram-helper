@@ -20,12 +20,6 @@ from hextech_aram.data.snapshot import ALL_FILES
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.fixture
-def release(monkeypatch):
-    monkeypatch.setattr(sys, "path", sys.path.copy())
-    return SimpleNamespace(**runpy.run_path(str(ROOT / "scripts/build_release.py")))
-
-
 def write_bundle(folder, portable_files, release):
     for name, content in portable_files.items():
         target = folder / name
@@ -40,6 +34,8 @@ def test_release_uses_versioned_portable_layout_and_sample_allowlist(tmp_path, m
                                                                    portable_files):
     assert tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"] == APP_VERSION
     assert release.ARCHIVE == f"HextechAramHelper-v{APP_VERSION}-win64.zip"
+    assert all(term in release.DEFAULT_NOTES for term in
+               (f"v{APP_VERSION}", "切屏", "贴片", "浮窗", "抽屉", "置顶", "旧版定时识别", "自动扫卡"))
     icon = tmp_path / "icon.ico"
     release.draw_icon(icon)
     with Image.open(icon) as image:

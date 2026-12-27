@@ -150,10 +150,14 @@ def recognize_cards(engine, matcher, regions, path: Path | None, stop, captured,
             else:
                 # 隐藏助手及等待工作队列期间，游戏可能已经移屏、失焦或重启。
                 window = window_tracker.find_lol_game_window()
-                if (not window or window[0] != game_hwnd or not window[2] or not window[1]
-                        or window[1].width <= 0 or window[1].height <= 0):
+                if not window_tracker.is_game_foreground(window) or window[0] != game_hwnd:
                     return None
-                cards = capture_screen_regions(regions, rect=window[1])
+                try:
+                    cards = capture_screen_regions(regions, rect=window[1])
+                except Exception:
+                    if window_tracker.find_lol_game_window() != window:
+                        return None
+                    raise
         finally:
             captured()
     else:

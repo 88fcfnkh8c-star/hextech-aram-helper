@@ -2,10 +2,7 @@
 
 import json
 import os
-import runpy
-import sys
 from dataclasses import replace
-from pathlib import Path
 from threading import Event, current_thread, main_thread
 from time import monotonic
 from unittest.mock import Mock
@@ -47,9 +44,7 @@ def test_emblem_cutout_and_all_icon_frames():
             assert icon.ico.getimage(image.size).tobytes() == image.tobytes()
 
 
-def test_flood_fill_keeps_enclosed_black_and_removes_exterior_on_all_sides(tmp_path, monkeypatch):
-    monkeypatch.setattr(sys, "path", sys.path.copy())
-    build = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/build_release.py"))
+def test_flood_fill_keeps_enclosed_black_and_removes_exterior_on_all_sides(tmp_path, release):
     # 四条金边贯穿图像，分割出四个从角落和四个只能从边缘进入的外部黑区。
     with Image.new("RGB", (384, 384), "black") as source:
         for start in (96, 256):
@@ -57,7 +52,7 @@ def test_flood_fill_keeps_enclosed_black_and_removes_exterior_on_all_sides(tmp_p
             source.paste("gold", (0, start, 384, start + 32))
         source.paste((1, 5, 15), (144, 144, 240, 240))
         source.save(tmp_path / "hextech_emblem_raw.jpg", quality=100, subsampling=0)
-    build["prepare_brand_assets"](tmp_path)
+    release.prepare_brand_assets(tmp_path)
     with Image.open(tmp_path / "hextech_emblem.png") as image:
         assert image.getpixel((128, 128))[3] == 255
         assert max(image.getpixel((128, 128))[:3]) < 18

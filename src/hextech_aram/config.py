@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile
 from typing import Literal, Self, get_args
 from urllib.parse import urlsplit
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 DEFAULT_UPDATE_SOURCE = "88fcfnkh8c-star/hextech-aram-helper"
 DEFAULT_UPDATE_REPO_URL = f"https://github.com/{DEFAULT_UPDATE_SOURCE}"
 UPDATE_CHECK_MINUTES_RANGE = (5, 1440)

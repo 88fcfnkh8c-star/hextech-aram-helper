@@ -671,6 +671,59 @@ def test_game_and_client_window_detection(monkeypatch):
     assert window_tracker.find_lol_game_window(api) == (7, rect, False)
 
 
+@pytest.mark.parametrize("link", ["same_pid", "root_owner", "same_caption", "unrelated"])
+def test_game_foreground_from_child_or_ime(link):
+    api = FakeUser32()
+    game, child = 0x123456789, 0x23456789A
+    # 前面还有一个合法但处于后台的游戏实例。
+    api.windows = {5: api.windows[5], game: api.windows[5], child: ("IME", "候选词")}
+    if link == "same_caption":
+        api.windows[child] = ("Child", "League of Legends (TM) Client")
+    api.foreground = child
+    pid = api.GetWindowThreadProcessId
+
+    def process(hwnd, out):
+        if hwnd == game or (hwnd == child and link in ("same_pid", "same_caption")):
+            return pid(7, out)
+        return pid(8 if hwnd == child else hwnd, out)
+
+    def ancestor(hwnd, flag):
+        assert hwnd == child and flag == 3
+        return game if link in ("root_owner", "same_caption") else child
+
+    api.GetWindowThreadProcessId = process
+    api.GetAncestor = ancestor
+    rect = window_tracker.WindowRect(-1824, 76, 1600, 900)
+    expected = (5, rect, False) if link == "unrelated" else (game, rect, True)
+    assert window_tracker.find_lol_game_window(api, api) == expected
+
+
+@pytest.mark.parametrize("failure", ["hidden", "minimized", "wrong_process", "denied"])
+def test_ime_cannot_bypass_game_window_checks(failure):
+    api = FakeUser32()
+    api.windows = {5: api.windows[5], 9: ("IME", "候选词")}
+    api.foreground = 9
+    api.GetAncestor = lambda hwnd, flag: 5
+    if failure == "hidden":
+        api.IsWindowVisible = lambda hwnd: hwnd != 5
+    elif failure == "minimized":
+        api.IsIconic = lambda hwnd: hwnd == 5
+    elif failure == "wrong_process":
+        pid = api.GetWindowThreadProcessId
+        api.GetWindowThreadProcessId = lambda hwnd, out: pid(8, out)
+    else:
+        api.OpenProcess = lambda *args: None
+    assert window_tracker.find_lol_game_window(api, api) is None
+
+
+def test_foreground_requires_a_usable_game_client_area():
+    rect = window_tracker.WindowRect(-1920, 0, 320, 180)
+    assert window_tracker.is_game_foreground((1, rect, True))
+    for window in (None, (0, rect, True), (-1, rect, True), (1, None, True), (1, rect, False),
+                   (1, replace(rect, width=319), True), (1, replace(rect, height=179), True)):
+        assert not window_tracker.is_game_foreground(window)
+
+
 @pytest.mark.parametrize("game,window", [(True, 5), (True, 7), (False, 6), (False, 8)])
 @pytest.mark.parametrize("failure", ["browser", "wrong_process", "denied", "query_error", "query_false"])
 def test_window_titles_and_classes_require_correct_executable(monkeypatch, game, window, failure):

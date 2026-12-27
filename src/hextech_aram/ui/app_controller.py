@@ -22,7 +22,7 @@ from ..data.repository import DataRepository
 from ..data.sync_service import SyncService
 from ..engine import DemoSimulator, Recommender
 from ..monitor import LcuClient, LiveClientMonitor, MatchOrchestrator, MatchSnapshot
-from ..monitor.window_tracker import find_lol_game_window
+from ..monitor.window_tracker import find_lol_game_window, is_game_foreground
 from ..ocr import WinRtOcrEngine
 from ..storage import MatchStore
 from ..updater import (
@@ -125,6 +125,7 @@ class AppController(QObject):
         self.hotkeys = GlobalHotkeys(self.request_ocr, self.toggle_overlay.emit, self.hide_all_requested.emit)
         self.hotkey_error = ""
         self.main_window_hidden = False
+        self.hud_paused = False
         self._ocr_overlay_pending = self._ocr_manual = False
         self.in_game = False
         self._disconnected_polls = 0
@@ -564,11 +565,14 @@ class AppController(QObject):
         self.history_changed.emit()
         self.notice.emit("已写入模拟战绩")
 
+    def _legacy_ocr_enabled(self):
+        # 标题扫描无需隐藏助手。两种自动模式不能轮流占用同一个 OCR 队列。
+        return self.settings.auto_ocr and not self.settings.hud_auto_scan and not self.hud_paused
+
     def _auto_ocr(self):
-        if (not self.demo and not self.is_other_mode and not self.identity_unconfirmed
-                and not QGuiApplication.focusWindow()
-                and self.settings.auto_ocr and self.phase == "InProgress" and not self.is_loading
-                and not self.candidate_ids and not self.ocr_busy):
+        if (self._legacy_ocr_enabled() and not self.demo and not self.is_other_mode
+                and not self.identity_unconfirmed and self.phase == "InProgress" and not self.is_loading
+                and not self.candidate_ids and not self.ocr_busy and not QGuiApplication.focusWindow()):
             self.request_ocr(automatic=True)
 
     def dismiss_ocr_overlay(self):
@@ -587,8 +591,10 @@ class AppController(QObject):
             return
         game_hwnd = None
         if automatic and not path:
+            if not self._legacy_ocr_enabled() or self.identity_unconfirmed:
+                return
             window = find_lol_game_window()
-            if not window or not window[2] or not window[0] or self.identity_unconfirmed:
+            if not is_game_foreground(window):
                 return
             game_hwnd = window[0]
         # 截图会临时隐藏窗口，只有用户在主窗已隐藏时主动识别才需要呼出浮窗。
@@ -609,6 +615,8 @@ class AppController(QObject):
             self._ocr_overlay_pending = False
             self.ocr_busy = False
             self.ocr_busy_changed.emit()
+            if game_hwnd is not None and not manual and not self._legacy_ocr_enabled():
+                return
             if error:
                 # 手工候选可能已更改，但本局旧贴片仍需撤销。其它对局的失败不能影响当前结果。
                 if not self.closed and generation[1:] == context()[1:] and matcher is self.matcher:
@@ -636,8 +644,8 @@ class AppController(QObject):
         def submit():
             def work():
                 if game_hwnd is not None and (generation != context() or self.identity_unconfirmed
-                                              or not self.settings.auto_ocr or self.is_loading
-                                              or self.is_other_mode or self.calibrating):
+                                              or self.is_loading or self.is_other_mode or self.calibrating
+                                              or (not self._ocr_manual and not self._legacy_ocr_enabled())):
                     self.capturing.emit(False)
                     return None
                 return recognize_cards(self.ocr, matcher, regions, Path(path) if path else None,

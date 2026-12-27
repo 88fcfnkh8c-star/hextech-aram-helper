@@ -5,7 +5,7 @@ from PySide6.QtGui import QColor, QGuiApplication, QLinearGradient, QPainter, QP
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLayout, QSlider, QVBoxLayout, QWidget
 
 from ..engine import hero_tier
-from .game_hud import threat_tags
+from .game_hud import ensure_topmost, threat_tags
 from .theme import (
     AMBER, BAND_NAMES, CYAN, GOLD, MUTED, RED, TEXT, TIER_COLORS, IconLabel, TitleBar, badge, button, card,
     clear_layout, display_hero, emblem, label, swap_badge,
@@ -145,7 +145,12 @@ class OverlayWindow(QFrame):
     def showEvent(self, event):
         self.refresh()
         super().showEvent(event)
+        self.ensure_topmost()
         self.visibility_changed.emit(True)
+
+    def ensure_topmost(self):
+        if self.isVisible():
+            ensure_topmost(self)
 
     def hideEvent(self, event):
         super().hideEvent(event)

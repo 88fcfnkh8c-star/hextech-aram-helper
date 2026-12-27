@@ -11,7 +11,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QPoint, QRect, QSize, Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFrame, QGraphicsDropShadowEffect, QLabel, QScrollArea
+from PySide6.QtWidgets import QApplication, QFrame, QGraphicsDropShadowEffect, QLabel, QScrollArea, QSystemTrayIcon
 
 from hextech_aram.config import (
     APP_VERSION, DEFAULT_CARD_TITLE_REGIONS, DEFAULT_OCR_REGIONS, DEFAULT_UPDATE_SOURCE,
@@ -419,3 +419,67 @@ def test_game_auto_hide_f10_f8_and_real_settlement(window, monkeypatch):
     assert c.card_slots == tuple(m.augment_id for m in matches)
     c._apply_snapshot(MatchSnapshot("EndOfGame"))
     assert w.isVisible() and not c.main_window_hidden and not w.hud_monitor.paused
+
+
+@pytest.mark.parametrize("via_tray", [False, True])
+def test_show_overlay_resumes_paused_in_game_hud(window, monkeypatch, via_tray):
+    w, c, monitor = window, window.controller, window.hud_monitor
+    w.tray = QSystemTrayIcon(w)  # 离屏保留真实 tooltip，无需显示系统图标。
+    c.settings.show_overlay_on_game_start = True
+    c._apply_snapshot(MatchSnapshot("InProgress"))
+    _, toggle, hide = c.hotkeys.actions
+    assert not w.isVisible() and w.overlay.isVisible()
+    hide()
+    assert monitor.paused and not monitor.timer.isActive() and not w.overlay.isVisible()
+    assert "已暂停" in w.message.toolTip() and "F10" in w.message.toolTip()
+    assert w.message.toolTip() in w.tray.toolTip()
+    assert c.set_hotkeys("F8", "F9", "Alt+H") == ""
+    c.connection_changed.emit()
+    assert "已暂停" in w.tray.toolTip() and "Alt+H" in w.tray.toolTip() and "F10" not in w.tray.toolTip()
+
+    if via_tray:
+        w.tray_preview.trigger()
+        assert monitor.preview_timer.isActive()
+        toggle = w.tray_overlay.trigger
+    toggle()
+    assert w.overlay.isVisible() and not w.isVisible() and not monitor.paused
+    assert not monitor.preview_timer.isActive() and monitor.timer.isActive()
+    assert "已暂停" not in w.tray.toolTip() and c.connection_text in w.tray.toolTip()
+    game = (11, WindowRect(0, 0, 2560, 1440), True)
+    monkeypatch.setattr(window_tracker, "find_lol_game_window", lambda: game)
+    monkeypatch.setattr(window_tracker, "is_virtual_key_pressed", lambda key: True)
+    monkeypatch.setattr(window_tracker, "get_cursor_pos", lambda: None)
+    monkeypatch.setattr(c.tasks, "submit", Mock())
+    monitor.tick()
+    assert monitor.peek_timer.isActive() and monitor.hud.drawer.isVisible()
+    toggle()
+    assert not w.overlay.isVisible() and not monitor.paused
+
+
+def test_overlay_topmost_on_show_and_after_capture_respects_f10(window, monkeypatch):
+    w, c, overlay = window, window.controller, window.overlay
+    w.tray = QSystemTrayIcon(w)
+    ensure = Mock()
+    monkeypatch.setattr("hextech_aram.ui.overlay_window.ensure_topmost", ensure)
+    c._apply_snapshot(MatchSnapshot("InProgress"))
+    assert not w.isVisible() and not overlay.isVisible()
+    overlay.ensure_topmost()
+    ensure.assert_not_called()
+    w.tray_hide.trigger()
+    assert overlay.isVisible() and not w.isVisible()
+    ensure.assert_called_once_with(overlay)
+    ensure.reset_mock()
+    c.capturing.emit(True)
+    assert not overlay.isVisible()
+    c.capturing.emit(False)
+    assert overlay.isVisible() and overlay.testAttribute(Qt.WA_ShowWithoutActivating)
+    assert ensure.call_count == 2  # showEvent 和 show() 返回后各重申一次。
+    ensure.reset_mock()
+    c.capturing.emit(True)
+    w.tray_hide.trigger()
+    c.capturing.emit(False)
+    assert not overlay.isVisible() and w.hud_monitor.paused
+    ensure.assert_not_called()
+    w.tray_hide.trigger()
+    assert overlay.isVisible() and not w.isVisible() and not w.hud_monitor.paused
+    assert "已暂停" not in w.tray.toolTip()

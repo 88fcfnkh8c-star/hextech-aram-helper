@@ -20,6 +20,7 @@ class WindowRect:
     height: int
 
 
+_GA_ROOTOWNER = 3
 _EnumProc = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)(
     wintypes.BOOL, wintypes.HWND, wintypes.LPARAM,
 )
@@ -33,19 +34,27 @@ def _user32():
         api = ctypes.WinDLL("user32")
         # 显式声明 HWND 与回调签名，避免在 64 位系统上按 int 截断句柄。
         api.EnumWindows.argtypes = [_EnumProc, wintypes.LPARAM]
+        api.EnumWindows.restype = wintypes.BOOL
         api.GetForegroundWindow.argtypes = []
         api.GetForegroundWindow.restype = wintypes.HWND
+        api.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        api.GetAncestor.restype = wintypes.HWND
         api.GetWindowThreadProcessId.argtypes = [wintypes.HWND, wintypes.LPDWORD]
         api.GetWindowThreadProcessId.restype = wintypes.DWORD
         for function in (api.IsWindowVisible, api.IsIconic):
             function.argtypes = [wintypes.HWND]
+            function.restype = wintypes.BOOL
         for function in (api.GetClassNameW, api.GetWindowTextW):
             function.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+            function.restype = ctypes.c_int
         api.GetClientRect.argtypes = [wintypes.HWND, wintypes.LPRECT]
+        api.GetClientRect.restype = wintypes.BOOL
         api.ClientToScreen.argtypes = [wintypes.HWND, wintypes.LPPOINT]
+        api.ClientToScreen.restype = wintypes.BOOL
         api.GetAsyncKeyState.argtypes = [ctypes.c_int]
         api.GetAsyncKeyState.restype = wintypes.SHORT
         api.GetCursorPos.argtypes = [wintypes.LPPOINT]
+        api.GetCursorPos.restype = wintypes.BOOL
         return api
     except (AttributeError, OSError):
         return None
@@ -70,6 +79,10 @@ def _find_window(api, *, game: bool, kernel32=None) -> tuple[int, WindowRect, bo
     name = ctypes.create_unicode_buffer(256)
     title = ctypes.create_unicode_buffer(512)
 
+    def process_id(hwnd):
+        pid = wintypes.DWORD()
+        return pid.value if api.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)) else 0
+
     def match(hwnd):
         if not api.IsWindowVisible(hwnd) or api.IsIconic(hwnd):
             return None
@@ -86,29 +99,45 @@ def _find_window(api, *, game: bool, kernel32=None) -> tuple[int, WindowRect, bo
             if not game and window_class != "rclient" and caption not in ("league of legends", "英雄联盟", "英雄联盟客户端"):
                 return None
         # 标题和类名都只是预筛选。读不到进程映像时也不能允许自动截屏或吸附。
-        pid = wintypes.DWORD()
-        if not api.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)) or not pid.value:
+        pid = process_id(hwnd)
+        if not pid:
             return None
-        image = _process_image(kernel, pid.value)
+        image = _process_image(kernel, pid)
         names = {"league of legends.exe"} if game else _CLIENT_NAMES
         if not image or image.name.casefold() not in names:
             return None
-        return _client_rect(api, hwnd)
+        rect = _client_rect(api, hwnd)
+        if not rect:
+            return None
+        return rect, pid, window_class == "riotwindowclass"
 
     try:
         # 前台轮询最常见，命中后无需枚举其余应用。标题允许含版本号等附加信息。
         foreground = api.GetForegroundWindow()
-        if foreground and (rect := match(foreground)):
-            return foreground, rect, True
+        get_ancestor = getattr(api, "GetAncestor", None)
+        if game and foreground and get_ancestor:
+            # 附属窗也可能沿用游戏标题。优先取实际游戏主窗的客户区。
+            root = get_ancestor(foreground, _GA_ROOTOWNER)
+            if isinstance(root, int) and root and root != foreground:
+                owner = match(root)
+                if owner and owner[2]:
+                    return root, owner[0], True
+        if foreground and (direct := match(foreground)):
+            return foreground, direct[0], True
+        foreground_pid = process_id(foreground) if game and foreground else 0
         result = None
 
         @_EnumProc
         def visit(hwnd, _):
             nonlocal result
             try:
-                if hwnd != foreground and (rect := match(hwnd)):
-                    result = hwnd, rect, False
-                    return False
+                if hwnd != foreground and (candidate := match(hwnd)):
+                    rect, pid, riot = candidate
+                    # 无属主的同进程输入窗也可能持有前台。不同实例不能互相借用前台状态。
+                    active = riot and pid == foreground_pid
+                    if result is None or active:
+                        result = hwnd, rect, active
+                    return bool(foreground_pid and not active)
             except OSError:
                 pass  # 枚举过程中该窗口可能已销毁。
             return True
@@ -122,6 +151,14 @@ def _find_window(api, *, game: bool, kernel32=None) -> tuple[int, WindowRect, bo
 def find_lol_game_window(user32=None, kernel32=None) -> tuple[int, WindowRect, bool] | None:
     """返回局内游戏的窗口句柄、客户区屏幕矩形及是否位于前台。"""
     return _find_window(_user32() if user32 is None else user32, game=True, kernel32=kernel32)
+
+
+def is_game_foreground(window: tuple[int, WindowRect, bool] | None) -> bool:
+    """切屏恢复时客户区可能短暂缩成标题栏大小，此时不扫描或显示提示。"""
+    if not window:
+        return False
+    hwnd, rect, active = window
+    return bool(type(hwnd) is int and hwnd > 0 and active and rect and rect.width >= 320 and rect.height >= 180)
 
 
 def find_lol_client_window(user32=None, kernel32=None) -> tuple[int, WindowRect, bool] | None:

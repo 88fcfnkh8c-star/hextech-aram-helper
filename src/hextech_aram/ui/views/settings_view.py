@@ -391,7 +391,7 @@ class SettingsView(QWidget):
         row.addWidget(label("整卡识别与校准", 15, GOLD, True))
         row.addStretch()
         self.auto_ocr = QCheckBox("旧版定时识别")
-        self.auto_ocr.setToolTip("截图热键和旧版定时识别使用下方选区。三卡标题扫描使用独立区域。")
+        self.auto_ocr.setToolTip("仅在关闭「后台自动扫卡」时生效。旧版定时识别与截图热键共用下方整卡选区。")
         self.auto_ocr.toggled.connect(self.controller.set_auto_ocr)
         row.addWidget(self.auto_ocr)
         layout.addLayout(row)

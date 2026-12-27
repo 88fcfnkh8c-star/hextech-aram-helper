@@ -35,9 +35,8 @@ EXE = f"{NAME}.exe"
 ARCHIVE = f"{NAME}-v{APP_VERSION}-win64.zip"
 MANIFEST = "update-manifest.json"
 DEFAULT_NOTES = (
-    f"海克斯大乱斗助手 v{APP_VERSION} 启用透明双翼图标，支持四级游戏发现、连接诊断和单实例唤醒。"
-    "改善白雪背景下的贴片可读性和跨屏定位，修复战绩更正、自动识别与断连恢复问题。"
-    "绿色版更新增加启动健康检查，失败时自动回滚。"
+    f"海克斯大乱斗助手 v{APP_VERSION} 修复游戏切屏后贴片、迷你浮窗和出装抽屉不再提示的问题。"
+    "切回游戏时自动恢复置顶，解决旧版定时识别与后台自动扫卡的冲突。"
 )
 EXCLUDED_MODULES = (
     "pytest", "_pytest", "tkinter", "IPython", "jupyter", "matplotlib", "pandas",

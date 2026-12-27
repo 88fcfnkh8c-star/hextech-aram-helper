@@ -286,6 +286,7 @@ def test_hud_controls_and_independent_legacy_ocr(controller):
     try:
         assert view.strategy.currentText() == "稳健上分"
         assert view.hud_auto_scan.isChecked() and not view.auto_ocr.isChecked()
+        assert "关闭「后台自动扫卡」时生效" in view.auto_ocr.toolTip()
         for combo, value in ((view.strategy, "highroll"), (view.hud_label_position, "inside_top"),
                              (view.hud_background_mode, "solid"), (view.corner_position, "top_left")):
             combo.setCurrentIndex(combo.findData(value))
@@ -557,7 +558,25 @@ def test_hidden_ocr_respects_manual_show_and_hide_while_busy(controller, monkeyp
     assert show.call_count == 2 and not c.recommendations
 
 
-@pytest.mark.parametrize("change", ["lost", "switched", "closed", "moved", "disabled", "invalid"])
+def test_hud_scan_takes_priority_over_legacy_timer(controller, monkeypatch):
+    c = controller
+    c._apply_snapshot(MatchSnapshot("InProgress"))
+    c.settings.auto_ocr = c.settings.hud_auto_scan = True
+    monkeypatch.setattr("hextech_aram.ui.app_controller.QGuiApplication", Mock(focusWindow=lambda: None))
+    request = Mock()
+    monkeypatch.setattr(c, "request_ocr", request)
+    c._auto_timer.timeout.emit()
+    request.assert_not_called()
+    c.set_hud_preference("hud_auto_scan", False)
+    c._auto_timer.timeout.emit()
+    request.assert_called_once_with(automatic=True)
+    c.hud_paused = True
+    c._auto_timer.timeout.emit()
+    request.assert_called_once()
+
+
+@pytest.mark.parametrize("change", ["lost", "switched", "closed", "moved", "disabled", "invalid",
+                                    "tiny", "hud_enabled", "paused", "capture_lost"])
 def test_auto_ocr_rechecks_foreground_and_uses_current_client_rect(controller, monkeypatch, change):
     from PIL import Image
     from hextech_aram.ui import app_controller, tasks
@@ -565,16 +584,21 @@ def test_auto_ocr_rechecks_foreground_and_uses_current_client_rect(controller, m
     c = controller
     c._apply_snapshot(MatchSnapshot("InProgress"))
     c.settings.auto_ocr = True
+    c.settings.hud_auto_scan = False
     monkeypatch.setattr(app_controller, "QGuiApplication", Mock(focusWindow=lambda: None))
     first = (22, WindowRect(10, 40, 1280, 720), True)
     moved = WindowRect(-1920, 10, 1600, 900)
     second = {"lost": (22, moved, False), "switched": (33, moved, True), "closed": None,
-              "moved": (22, moved, True), "disabled": first, "invalid": (22, None, True)}[change]
+              "moved": (22, moved, True), "disabled": first, "invalid": (22, None, True),
+              "tiny": (22, WindowRect(0, 0, 160, 28), True), "hud_enabled": first, "paused": first,
+              "capture_lost": first}[change]
     monkeypatch.setattr(app_controller, "find_lol_game_window", lambda: first)
     probes = []
 
     def recheck():
         probes.append(current_thread())
+        if change == "capture_lost" and len(probes) == 2:
+            return None
         return second
 
     monkeypatch.setattr(tasks.window_tracker, "find_lol_game_window", recheck)
@@ -583,20 +607,34 @@ def test_auto_ocr_rechecks_foreground_and_uses_current_client_rect(controller, m
     monkeypatch.setattr(c.ocr, "recognize_image", Mock(side_effect=["尖端发明家", "泰坦的坚决", "珠光护手"]))
     states = []
     c.capturing.connect(states.append)
+    failed = Mock()
+    c.ocr_failed.connect(failed)
+    if change == "capture_lost":
+        capture.side_effect = OSError("切走时桌面不可用")
     c._auto_ocr()
     assert states == [True] and c.ocr_busy
     if change == "disabled":
         c.settings.auto_ocr = False
+    elif change == "hud_enabled":
+        c.set_hud_preference("hud_auto_scan", True)
+    elif change == "paused":
+        c.hud_paused = True
     deadline = monotonic() + 2.5
     while c.ocr_busy or len(states) < 2:
         assert monotonic() < deadline
         QTest.qWait(10)
     assert states == [True, False]
-    if change != "disabled":
-        assert len(probes) == 1 and probes[0] != main_thread()
+    failed.assert_not_called()
+    if change in ("disabled", "hud_enabled", "paused"):
+        assert not probes
+    else:
+        assert len(probes) == (2 if change == "capture_lost" else 1) and probes[0] != main_thread()
     if change == "moved":
         capture.assert_called_once_with(tuple(c.settings.ocr_regions), rect=moved)
         assert len(c.candidate_ids) == 3
+    elif change == "capture_lost":
+        capture.assert_called_once()
+        assert not c.candidate_ids
     else:
         capture.assert_not_called()
         assert not c.candidate_ids
