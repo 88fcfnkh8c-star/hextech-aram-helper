@@ -6,7 +6,7 @@ from PySide6.QtWidgets import QDialog, QHBoxLayout, QVBoxLayout
 
 from ..config import DEFAULT_CARD_TITLE_REGIONS, DEFAULT_OCR_REGIONS
 from ..monitor import window_tracker
-from ..ocr.game_scanner import title_regions_for
+from ..ocr.game_scanner import card_regions_for, title_regions_for
 from .game_hud import _desktop_area
 from .theme import CYAN, GOLD, PURPLE, button, card, label
 
@@ -35,8 +35,8 @@ class RegionCalibrator(QDialog):
             self.defaults = title_regions_for(width, height, DEFAULT_CARD_TITLE_REGIONS)
             self.regions = list(title_regions_for(width, height, controller.settings.card_title_regions))
         else:
-            self.defaults = DEFAULT_OCR_REGIONS
-            self.regions = list(controller.settings.ocr_regions)
+            self.defaults = card_regions_for(area.width(), area.height(), DEFAULT_OCR_REGIONS)
+            self.regions = list(card_regions_for(area.width(), area.height(), controller.settings.ocr_regions))
         self.setGeometry(area)
         self.toolbar = card()
         self.toolbar.setParent(self)
@@ -64,13 +64,13 @@ class RegionCalibrator(QDialog):
         self.update()
 
     def accept(self):
+        # 保存未调整的默认值时保留自适应能力，避免把当前超宽屏比例写死。
+        use_defaults = tuple(self.regions) == self.defaults
         if self.titles:
-            # 保存未调整的默认值时保留自适应能力，避免把当前超宽屏比例写死。
-            regions = DEFAULT_CARD_TITLE_REGIONS if tuple(self.regions) == self.defaults else self.regions
-            self.controller.set_title_regions(regions)
+            self.controller.set_title_regions(DEFAULT_CARD_TITLE_REGIONS if use_defaults else self.regions)
             self.controller.notice.emit("已保存自动扫卡的标题区域")
         else:
-            self.controller.set_regions(self.regions)
+            self.controller.set_regions(DEFAULT_OCR_REGIONS if use_defaults else self.regions)
             self.controller.notice.emit("已保存三张卡片的识别区域")
         super().accept()
 

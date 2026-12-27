@@ -1,5 +1,6 @@
 """阻塞操作只在工作线程中运行。Qt 只向控制器所在的线程交付结果。"""
 
+from itertools import product
 from pathlib import Path
 from queue import SimpleQueue
 from threading import Event, Thread
@@ -8,8 +9,11 @@ from time import monotonic
 from PIL import Image
 from PySide6.QtCore import QCoreApplication, QEventLoop, QObject, QTimer, Qt, Signal, Slot
 
+from ..config import DEFAULT_OCR_REGIONS
 from ..monitor import LcuClient, LiveClientMonitor, window_tracker
-from ..ocr import capture_screen_regions
+from ..ocr import capture_screen
+from ..ocr.augment_matcher import deduplicate_matches
+from ..ocr.game_scanner import card_regions_for, recognize_title_matches
 from ..ocr.winrt_ocr import crop_regions
 
 
@@ -146,14 +150,14 @@ def recognize_cards(engine, matcher, regions, path: Path | None, stop, captured,
             if stop.is_set():
                 return None
             if game_hwnd is None:
-                cards = capture_screen_regions(regions)  # F8 使用独立的主屏整卡校准。
+                frame = capture_screen()  # F8 使用独立的主屏整卡校准。
             else:
                 # 隐藏助手及等待工作队列期间，游戏可能已经移屏、失焦或重启。
                 window = window_tracker.find_lol_game_window()
                 if not window_tracker.is_game_foreground(window) or window[0] != game_hwnd:
                     return None
                 try:
-                    cards = capture_screen_regions(regions, rect=window[1])
+                    frame = capture_screen(window[1])
                 except Exception:
                     if window_tracker.find_lol_game_window() != window:
                         return None
@@ -161,8 +165,7 @@ def recognize_cards(engine, matcher, regions, path: Path | None, stop, captured,
         finally:
             captured()
     else:
-        with Image.open(path) as image:
-            cards = crop_regions(image, regions)
+        frame = Image.open(path)
 
     def recognize(image):
         if stop.is_set():
@@ -170,13 +173,25 @@ def recognize_cards(engine, matcher, regions, path: Path | None, stop, captured,
         image.thumbnail((3800, 3800))
         return engine.recognize_image(image)
 
-    matches = matcher.match_card_texts([recognize(card) for card in cards])
-    if path is not None and any(m.low_confidence for m in matches):
-        with Image.open(path) as image:
-            lines = recognize(image).splitlines()
+    def rank(row):
+        return sum(not m.low_confidence for m in row), sum(m.score for m in row)
+
+    with frame:
+        cards = crop_regions(frame, card_regions_for(*frame.size, regions))
+        matches = matcher.match_card_texts([recognize(card) for card in cards])
+        if (tuple(regions) == DEFAULT_OCR_REGIONS and callable(getattr(engine, "recognize_lines", None))
+                and any(m.low_confidence for m in matches)):
+            if stop.is_set():
+                raise InterruptedError()
+            titles = recognize_title_matches(frame, engine, matcher)
+            # 三个槽位各有两种来源。去重后优先保留最多的可靠名称，再比较总分。
+            choices = (deduplicate_matches(list(row)) for row in product(*zip(matches, titles, strict=True)))
+            matches = max(choices, key=rank)
+        if path is not None and any(m.low_confidence for m in matches):
+            lines = recognize(frame).splitlines()
             candidates = [matcher.match_card_texts(lines[:3])]
             if len(lines) < 3:
-                thirds = crop_regions(image, [(i / 3, 0, 1 / 3, 1) for i in range(3)])
+                thirds = crop_regions(frame, [(i / 3, 0, 1 / 3, 1) for i in range(3)])
                 candidates.append(matcher.match_card_texts([recognize(card) for card in thirds]))
-        matches = max([matches, *candidates], key=lambda group: sum(m.score for m in group))
+            matches = max([matches, *candidates], key=rank)
     return matches

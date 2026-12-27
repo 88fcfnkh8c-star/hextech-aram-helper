@@ -90,6 +90,65 @@ def test_hud_passthrough_slot_order_and_label_settings(hud, app):
     assert not hud.isVisible()
 
 
+@pytest.mark.parametrize(("width", "height", "dy"), [
+    (2560, 1440, 0.), (1920, 1080, -.04), (2560, 1080, .04),
+])
+def test_hud_follows_actual_title_lines_and_avoids_reroll(hud, width, height, dy):
+    rect = WindowRect(-width, 70, width, height)
+    centers = [width / 2 + (x - .5) * height * 16 / 9 for x in (.315, .500, .685)]
+    cards = tuple(DetectedHudCard(i, None, "", 0, (cx / width - .025, .392 + dy, .05, .016))
+                  for i, cx in enumerate(centers))
+    top = rect.top + round((.167 + dy) * height)
+    bottom = rect.top + round((.638 + dy) * height)
+    reroll_bottom = rect.top + round((.713 + dy) * height)
+    for mode in ("above", "inside_top", "below"):
+        hud.controller.settings.hud_label_position = mode
+        hud.update_cards(rect, cards, [])
+        for label, cx in zip(hud.labels, centers):
+            box = label.geometry()
+            assert label.isVisible() and abs(box.center().x() - (rect.left + cx)) <= 1.5
+            if mode == "above":
+                assert box.bottom() == top - 7
+            elif mode == "inside_top":
+                assert box.top() == top + 6 and box.bottom() < rect.top + (.392 + dy) * height
+            else:
+                assert box.top() == reroll_bottom + 6 and box.top() > bottom
+
+
+def test_known_untracked_displays_official_name_only_on_confident_hits(hud, monkeypatch):
+    rendered = []
+    monkeypatch.setattr(game_hud._CardTagPanel, "_text",
+                        lambda self, p, rect, text, *args, **kwargs: rendered.append(text))
+    cards = tuple(DetectedHudCard(i, None, name, conf, hud.controller.settings.card_title_regions[i])
+                  for i, (name, conf) in enumerate((("心灵净化", 1), ("误识别", .65), ("", 0))))
+    hud.update_cards(GAME, cards, [])
+    hud.labels[0].grab()
+    assert "？神秘卡" in rendered and "心灵净化" in rendered
+    assert "心灵净化" in hud.labels[0].accessibleName()
+    for panel in hud.labels[1:]:
+        assert "待识别" in panel.accessibleName() and "误识别" not in panel.accessibleName()
+
+
+def test_visible_rects_exclude_only_visible_panels_with_physical_dpi(hud, monkeypatch):
+    panel = hud.main_window.overlay = QWidget(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+    screen = Mock(geometry=lambda: QRect(-1920, 0, 1280, 720), devicePixelRatio=lambda: 1.5)
+    monkeypatch.setattr(panel, "screen", lambda: screen)
+    panel.setGeometry(-1720, 100, 140, 210)
+    hud.main_window.show()  # 游戏后方的普通主窗不能导致整局误排除。
+    panel.show()
+    try:
+        assert hud.visible_rects() == (WindowRect(-1620, 150, 210, 315),)
+        hud.update_cards(GAME, (DetectedHudCard(1, None, "", 0, (.47, .39, .06, .02)),), [])
+        hud.peek(GAME, True)
+        panel.hide()
+        assert hud.visible_rects() == tuple(WindowRect(*p.frameGeometry().getRect()) for p in
+                                            (hud.labels[1], hud.drawer))
+        hud.hide()
+        assert not hud.visible_rects()
+    finally:
+        panel.close()
+
+
 def test_card_names_and_badges_fit_at_default_and_reduced_width(hud, monkeypatch):
     names = {1: "战争交响乐", 2: "弹跳蜜蜂", 3: "战争交响乐"}
     hud.controller.repo.get_augment.side_effect = lambda ident: SimpleNamespace(name=names[ident])
@@ -108,10 +167,10 @@ def test_card_names_and_badges_fit_at_default_and_reduced_width(hud, monkeypatch
         rendered[text] = painter.fontMetrics().elidedText(text, Qt.ElideRight, rect.width())
 
     monkeypatch.setattr(game_hud._CardTagPanel, "_text", record)
-    for width, expected in ((1920, 240), (1080, 208), (800, 166)):
+    for width, expected in ((1920, (240, 240, 240)), (1080, (193, 193, 194)), (800, (142, 142, 142))):
         hud.update_cards(WindowRect(0, 0, width, 600), cards, recs)
         for i, panel in enumerate(hud.labels):
-            assert panel.isVisible() and panel.width() == expected and panel.height() == 66
+            assert panel.isVisible() and panel.width() == expected[i] and panel.height() == 66
             if i:
                 assert panel.x() > hud.labels[i - 1].geometry().right()
             rendered.clear()
@@ -218,10 +277,11 @@ def test_labels_and_drawer_use_their_own_monitor_origins_and_dpr(hud, monkeypatc
         anchor = game_hud._title_rect(QRect(-760, 60, 1760, 960), cards[i].rect_ratio).center().x()
         expected = -2400 + (anchor + 2400) / 1.5 if i == 0 else anchor
         assert label.isVisible() and abs(label.geometry().center().x() - expected) <= 1
-        assert label.y() == (128 if i == 0 else 228)
+        assert label.y() == (75 if i == 0 else 148)
     settings.corner_position = "top_left"
     hud.peek(rect, True)
-    assert hud.drawer.geometry() == QRect(-1295, 52, 308, 58)
+    # 新卡框上沿更高，左上角会遮挡第一张贴片，因此抽屉落在左下角。
+    assert hud.drawer.geometry() == QRect(-1295, 610, 308, 58)
     settings.corner_position = "top_right"
     hud.peek(rect, True)
     assert hud.drawer.geometry() == QRect(680, 72, 308, 58)
@@ -239,13 +299,13 @@ def test_vertical_monitor_split_uses_the_chosen_label_edge(hud, monkeypatch):
     card = DetectedHudCard(1, None, "", 0, settings.card_title_regions[1])
     settings.hud_label_position = "above"
     hud.update_cards(rect, (card,), [])
-    assert hud.labels[1].isVisible() and hud.labels[1].y() == -712
+    assert hud.labels[1].isVisible() and hud.labels[1].y() == -789
     settings.hud_label_position = "below"
     hud.update_cards(rect, (card,), [])
-    assert hud.labels[1].isVisible() and hud.labels[1].y() == 556
+    assert hud.labels[1].isVisible() and hud.labels[1].y() == 504
     # 卡片上边缘在下屏 y=10，而贴片本身在上屏，应采用上屏缩放。
     settings.hud_label_position = "above"
-    hud.update_cards(WindowRect(0, -340, 1920, 1400), (card,), [])
+    hud.update_cards(WindowRect(0, -224, 1920, 1400), (card,), [])
     assert hud.labels[1].isVisible() and hud.labels[1].y() == -605
     # 左上角在上屏，但抽屉中心仍在下屏。
     settings.corner_position = "top_left"
@@ -360,6 +420,35 @@ def _show_scanned_cards(watcher, pending):
     assert group == "ocr"
     done(HudScanResult(True, cards), None)
     return ids
+
+
+def test_monitor_passes_visible_rects_and_restores_actual_row_on_refocus(monitor, monkeypatch):
+    watcher, game, pending = monitor
+    rect = WindowRect(0, 0, 1920, 1080)
+    game.return_value = (1, rect, True)
+    cards = tuple(DetectedHudCard(i, ident, name, 1, (x, .43, .166, .02))
+                  for i, (x, ident, name) in enumerate(((.232, None, "心灵净化"),
+                                                        (.417, 1328, "暴击律动"), (.602, 1029, "虚幻武器"))))
+    scan = Mock(return_value=HudScanResult(True, cards))
+    monkeypatch.setattr("hextech_aram.ui.hud_monitor.GameAugmentScanner.scan_frame", scan)
+    watcher.tick()
+    _, work, done = pending.pop()
+    done(work(), None)
+    assert watcher.controller.card_slots == (None, 1328, 1029)
+    assert watcher.hud.labels[0].name == "心灵净化"
+    assert [p.rec.augment_id for p in watcher.hud.labels[1:]] == [1328, 1029]
+    exclusions = watcher.hud.visible_rects()
+    assert len(exclusions) == 3
+    watcher.tick()
+    _, work, done = pending.pop()
+    done(work(), None)
+    scan.assert_called_with(rect, exclude_rects=exclusions)
+    game.return_value = None
+    watcher.tick()
+    assert not watcher.hud.isVisible()
+    game.return_value = (1, rect, True)
+    watcher.tick()
+    assert watcher.hud.visible_rects() == exclusions
 
 
 def test_retry_identical_cards_after_native_style_failure(monitor, monkeypatch):

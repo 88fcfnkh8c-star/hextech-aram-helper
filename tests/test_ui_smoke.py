@@ -610,8 +610,7 @@ def test_real_game_hidden_manual_ocr_and_settlement(desktop, monkeypatch):
     c.hide_all_requested.emit()
     seen = []
     c.show_overlay_requested.connect(lambda: seen.append(w.isVisible()))
-    monkeypatch.setattr("hextech_aram.ui.tasks.capture_screen_regions",
-                        lambda regions: [Image.new("L", (50, 50)) for _ in regions])
+    monkeypatch.setattr("hextech_aram.ui.tasks.capture_screen", lambda: Image.new("L", (400, 225)))
     names = iter(["尖端发明家", "泰坦的坚决", "珠光护手"])
     monkeypatch.setattr(c.ocr, "recognize_image", lambda _: next(names))
     c.hotkeys.actions[0]()
@@ -984,22 +983,23 @@ def test_screenshot_restores_overlay_and_discards_late_ocr(desktop, monkeypatch)
     started, release = Event(), Event()
     captures = []
 
-    def capture(regions):
-        captures.append((current_thread(), regions))
-        return [Image.new("L", (64, 64)) for _ in range(3)]
+    def capture():
+        captures.append(current_thread())
+        return Image.new("L", (400, 225))
 
     def delayed(image):
         started.set()
         release.wait(3)
         return "尖端发明家"
 
-    monkeypatch.setattr("hextech_aram.ui.tasks.capture_screen_regions", capture)
+    monkeypatch.setattr("hextech_aram.ui.tasks.capture_screen", capture)
     monkeypatch.setattr(c.ocr, "recognize_image", delayed)
+    monkeypatch.setattr(c.ocr, "recognize_lines", lambda _: [])
     try:
         click(overlay.ocr_button)
         assert not overlay.isVisible()
         wait_for(lambda: started.is_set() and overlay.isVisible())
-        assert captures[0][0] != main_thread() and captures[0][1] == tuple(c.settings.ocr_regions)
+        assert len(captures) == 1 and captures[0] != main_thread()
         c.set_candidates([c.matcher.match("珠光护手").augment_id])
     finally:
         release.set()

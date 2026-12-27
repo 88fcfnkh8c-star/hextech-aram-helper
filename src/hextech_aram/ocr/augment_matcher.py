@@ -1,6 +1,7 @@
 """从带空格、换行与说明文字的 OCR 结果中定位海克斯名称。"""
 
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from unicodedata import normalize
@@ -23,6 +24,8 @@ def _display_form(text: str) -> str:
 class AugmentMatch:
     augment: AugmentMeta | None = None
     score: float = 0.0
+    known_untracked: bool = False
+    matched_name: str = ""
 
     @property
     def augment_id(self) -> int | None:
@@ -30,15 +33,36 @@ class AugmentMatch:
 
     @property
     def name(self) -> str:
-        return self.augment.name if self.augment else ""
+        if self.augment is not None:
+            return self.augment.name
+        return self.matched_name if self.known_untracked else ""
 
     @property
     def matched(self) -> bool:
         return self.augment is not None
 
     @property
+    def recognized(self) -> bool:
+        return self.matched or self.known_untracked
+
+    @property
     def low_confidence(self) -> bool:
         return self.score < HIGH_CONFIDENCE
+
+
+def deduplicate_matches(matches: list[AugmentMatch]) -> list[AugmentMatch]:
+    """保留原卡位，同一统计 ID 或同一补充名仅保留最高置信度结果。"""
+    unique = matches.copy()
+    seen = set()
+    for index in sorted(range(len(matches)), key=lambda i: matches[i].score, reverse=True):
+        match = matches[index]
+        if not match.recognized:
+            continue
+        key = match.augment_id if match.matched else match.name
+        if key in seen:
+            unique[index] = AugmentMatch()
+        seen.add(key)
+    return unique
 
 
 def _score(name: str, text: str, lines: set[str]) -> float:
@@ -64,11 +88,18 @@ def _score(name: str, text: str, lines: set[str]) -> float:
 
 
 class AugmentMatcher:
-    def __init__(self, augments: list[AugmentMeta]):
+    def __init__(self, augments: list[AugmentMeta], extra_names: Iterable[str] = ()):
         self._entries = [
             (name, _display_form(aug.name), aug)
             for aug in augments if (name := normalize_text(aug.name))
         ]
+        # 补充名只用于 OCR，不进入需要统计 ID 的手动搜索和推荐。
+        tracked = {name for name, _, _ in self._entries}
+        self._extra_names: dict[str, str] = {}
+        for label in extra_names:
+            name = normalize_text(label)
+            if name and name not in tracked:
+                self._extra_names.setdefault(name, label.strip())
 
     def match(self, text: str) -> AugmentMatch:
         clean = normalize_text(text)
@@ -76,27 +107,33 @@ class AugmentMatcher:
             return AugmentMatch()
         lines = {normalize_text(line) for line in text.splitlines()}
         display = _display_form(text)
+        chars = set(clean)
         best_rank = (0.0, 0, 0)
         best = AugmentMatch()
         for name, label, meta in self._entries:
+            if chars.isdisjoint(name):
+                continue
             score = _score(name, clean, lines)
             # 同分时优先长名称，例如“无限循环往复”中也包含“循环往复”。
             rank = (score, len(name), len(label) if label in display else 0)
             if score >= 0.60 and rank > best_rank:
                 best_rank = rank
-                best = AugmentMatch(meta, score)
+                best = AugmentMatch(meta, score, matched_name=meta.name)
+        if not best.low_confidence:
+            return best
+
+        # 词库包含其他模式的名称。只接受完整出现的补充名，避免模糊猜测触发 HUD。
+        score, _, label = max(
+            ((_score(name, clean, lines), len(name), label)
+             for name, label in self._extra_names.items() if name in clean),
+            default=(0.0, 0, ""),
+        )
+        if score > best.score:
+            return AugmentMatch(score=score, known_untracked=True, matched_name=label)
         return best
 
     def match_card_texts(self, card_texts: list[str]) -> list[AugmentMatch]:
-        """保持卡位，重复命中只保留置信度最高的一张，避免猜测并不存在的卡。"""
-        matches = [self.match(text) for text in card_texts]
-        seen = set()
-        for index in sorted(range(len(matches)), key=lambda i: matches[i].score, reverse=True):
-            aug_id = matches[index].augment_id
-            if aug_id in seen:
-                matches[index] = AugmentMatch()
-            seen.add(aug_id)
-        return matches
+        return deduplicate_matches([self.match(text) for text in card_texts])
 
     def search(self, query: str, limit: int = 12) -> list[AugmentMeta]:
         """手动检索允许只输入一两个字，完整名和连续子串优先。"""

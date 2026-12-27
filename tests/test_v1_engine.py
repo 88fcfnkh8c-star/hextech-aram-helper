@@ -14,7 +14,7 @@ import cv2
 import mss
 import numpy as np
 import pytest
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageGrab
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageGrab
 
 from hextech_aram.config import (
     APP_VERSION, DEFAULT_CARD_TITLE_REGIONS, DEFAULT_OCR_REGIONS, AppSettings,
@@ -36,7 +36,7 @@ def matcher():
 
 
 def test_visual_packages_and_settings(tmp_path):
-    assert mss.MSS and cv2.__version__ and APP_VERSION == "1.1.2"
+    assert mss.MSS and cv2.__version__ and APP_VERSION == "1.1.3"
     settings = AppSettings()
     assert settings.strategy == "balanced" and settings.hud_auto_scan and settings.hud_overlay_enabled
     assert settings.hud_label_position == "above" and settings.hud_background_mode == "translucent"
@@ -66,6 +66,24 @@ def test_visual_packages_and_settings(tmp_path):
     for name, expected in ((" f2 ", "F2"), ("", ""), ("F8", ""), ("F9", ""), ("f10", "")):
         path.write_text(json.dumps({"peek_hotkey": name}), "utf-8")
         assert AppSettings.load(path).peek_hotkey == expected
+
+
+@pytest.mark.parametrize("calibrate_cards", [False, True])
+@pytest.mark.parametrize("calibrate_titles", [False, True])
+def test_migrate_only_exact_legacy_defaults_independently(tmp_path, calibrate_cards, calibrate_titles):
+    cards = [(x, .25, .19, .50) for x in (.19, .405, .62)]
+    titles = [(x, .40, .19, .085) for x in (.19, .405, .62)]
+    if calibrate_cards:
+        cards[2] = (.620001, .25, .19, .50)
+    if calibrate_titles:
+        titles[1] = (.405, .400001, .19, .085)
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"ocr_regions": cards, "card_title_regions": titles}), "utf-8")
+    settings = AppSettings.load(path)
+    assert settings.ocr_regions == (cards if calibrate_cards else list(DEFAULT_OCR_REGIONS))
+    assert settings.card_title_regions == (titles if calibrate_titles else list(DEFAULT_CARD_TITLE_REGIONS))
+    settings.save(path)
+    assert AppSettings.load(path) == settings
 
 
 def test_mss_primary_and_client_screen_fallback(monkeypatch):
@@ -158,20 +176,27 @@ def test_real_winrt_glowing_titles_refresh_and_clear(matcher, width, monkeypatch
             return real(img)
 
         monkeypatch.setattr(engine, "recognize_image", recognize)
+        wide = Mock(wraps=engine.recognize_lines)
+        monkeypatch.setattr(engine, "recognize_lines", wide)
         scanner = GameAugmentScanner(engine, matcher)
         first = scanner.scan_frame(image)
         assert first.active and [card.augment_id for card in first.cards] == [1002, 1001, 1048], first
         assert all(card.confidence >= .85 for card in first.cards)
         assert [card.slot_index for card in first.cards] == [0, 1, 2]
-        assert tuple(card.rect_ratio for card in first.cards) == DEFAULT_CARD_TITLE_REGIONS
+        for card, (x, y, w, h) in zip(first.cards, DEFAULT_CARD_TITLE_REGIONS):
+            left, top, width_ratio, line_h = card.rect_ratio
+            assert left + width_ratio / 2 == pytest.approx(x + w / 2, abs=.005)
+            assert top + line_h / 2 == pytest.approx(y + h / 2, abs=.005)
+            assert 0 < line_h <= h
         count = len(calls)
-        assert 3 <= count <= 6
+        assert wide.call_count == 1 and count <= 6
         still = scanner.scan_frame(image.copy())
         assert still.active and still.reused and still.cards == first.cards and len(calls) == count
+        assert wide.call_count == 1
         names[1] = "魔法飞弹"
         refreshed = scanner.scan_frame(_popup(names, width))
         assert refreshed.active and [c.augment_id for c in refreshed.cards] == [1002, 1133, 1048], refreshed
-        assert 1 <= len(calls) - count <= 2
+        assert wide.call_count == 2 and len(calls) - count <= 6
         count = len(calls)
         blank = Image.new("RGB", image.size)
         noise = Image.fromarray(np.random.default_rng(1).integers(0, 256, (image.height, width, 3), np.uint8))
@@ -179,6 +204,7 @@ def test_real_winrt_glowing_titles_refresh_and_clear(matcher, width, monkeypatch
         result = scanner.scan_frame(_battle(width))
         assert not result.active and result.cleared and not result.cards and len(calls) == count
         assert not scanner.scan_frame(noise).cleared and len(calls) == count
+        assert wide.call_count == 2
         assert scanner.scan_frame(image).active
         assert scanner.scan_frame(blank).active
         assert scanner.scan_frame(blank).cleared
@@ -194,6 +220,25 @@ def test_binary_retry_selects_best_match_only(matcher, monkeypatch):
     with WinRtOcrEngine() as engine:
         monkeypatch.setattr(engine, "recognize_image", lambda image: next(results))
         assert engine.recognize_cards_fast([img] * 3, matcher) == ["尖端发明家", "珠光护手", "泰坦坚决"]
+
+
+def test_dim_short_titles_and_moving_battle_probe_budget(matcher, monkeypatch):
+    font = ImageFont.truetype(str(Path(os.environ["WINDIR"]) / "Fonts" / "msyh.ttc"), 20)
+    short = Image.new("L", (318, 92), 12)
+    ImageDraw.Draw(short).text((159, 46), "力量", font=font, fill=112, anchor="mm")
+    assert is_likely_augment_strip(short)
+    engine = Mock()
+    engine.recognize_lines.return_value = []
+    engine.recognize_cards_fast.return_value = ["", "", ""]
+    clock = Mock()
+    monkeypatch.setattr("hextech_aram.ocr.game_scanner.monotonic", clock)
+    frame = _battle(1920)
+    scanner = GameAugmentScanner(engine, matcher)
+    for i in range(30):
+        clock.return_value = i * .2
+        assert not scanner.scan_frame(ImageChops.offset(frame, 17 * i, 5 * i)).active
+    assert 1 <= engine.recognize_lines.call_count <= 6
+    engine.recognize_cards_fast.assert_not_called()
 
 
 def test_foreground_window_to_rankings(monkeypatch):
@@ -240,7 +285,7 @@ def test_foreground_window_to_rankings(monkeypatch):
     def grab(bbox):
         left, top, right, bottom = bbox
         crop = frame.crop((left - rect.left, top - rect.top, right - rect.left, bottom - rect.top))
-        assert crop.width < rect.width and crop.height < rect.height // 10
+        assert crop.size == (1306, 205)
         return SimpleNamespace(size=crop.size, bgra=crop.tobytes("raw", "BGRX"))
 
     screen = MagicMock()
@@ -248,6 +293,7 @@ def test_foreground_window_to_rankings(monkeypatch):
     monkeypatch.setattr(mss, "MSS", screen)
     with WinRtOcrEngine() as engine:
         hit = GameAugmentScanner(engine, repo.snapshot.matcher).scan_frame(rect)
+    screen.return_value.__enter__.return_value.grab.assert_called_once()
     assert hit.active
     ids = [card.augment_id for card in hit.cards]
     assert ids == [1002, 1001, 1048]
@@ -285,7 +331,7 @@ def test_forced_scan_deduplication_reset_and_strip_capture(matcher, monkeypatch)
     scanner = GameAugmentScanner(ocr, matcher)
     rect = WindowRect(-1000, 70, 1000, 1000)
     assert not scanner.scan_frame(rect).active
-    assert captured == [WindowRect(-810, 470, 620, 85)]
+    assert captured == [WindowRect(-768, 425, 536, 85)]
     hit = scanner.scan_frame(rect, force=True)
     assert hit.active and [c.augment_id for c in hit.cards] == [1002, 1048, None]
     words[1] = "尖端发明家"

@@ -28,7 +28,7 @@ from ..storage import MatchStore
 from ..updater import (
     AppUpdater, ReleaseInfo, UpdateError, is_newer_version, launch_updater_script, local_update_checksum,
 )
-from .augment_copy import ocr_notice
+from .augment_copy import recognition_feedback
 from .hotkeys import GlobalHotkeys
 from .tasks import BackgroundTasks, diagnostic_checks, recognize_cards
 
@@ -626,12 +626,12 @@ class AppController(QObject):
                 return
             if matches is None or generation != context() or matcher is not self.matcher:
                 return
-            count = sum(m.matched for m in matches)
             if manual:
                 self.set_candidates(m.augment_id for m in matches)
             else:
                 if (not self.settings.auto_ocr or self.phase != "InProgress" or self.is_other_mode
-                        or self.is_loading or self.identity_unconfirmed or self.candidate_ids or not count
+                        or self.is_loading or self.identity_unconfirmed or self.candidate_ids
+                        or not any(m.matched for m in matches)
                         or any(m.low_confidence or m.augment_id in self.picked_ids for m in matches)):
                     return
                 # 旧版定时识别先命中时，也允许标题扫描器接管刷新和消失确认。
@@ -639,7 +639,7 @@ class AppController(QObject):
             self.ocr_finished.emit(matches)
             if show_overlay and self.main_window_hidden:
                 self.show_overlay_requested.emit()
-            self.notice.emit(ocr_notice(count, count < 3 or any(m.low_confidence for m in matches)))
+            self.notice.emit(recognition_feedback(matches))
 
         def submit():
             def work():

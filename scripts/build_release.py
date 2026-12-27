@@ -35,9 +35,9 @@ EXE = f"{NAME}.exe"
 ARCHIVE = f"{NAME}-v{APP_VERSION}-win64.zip"
 MANIFEST = "update-manifest.json"
 DEFAULT_NOTES = (
-    f"海克斯大乱斗助手 v{APP_VERSION} 给三卡直贴 HUD、迷你浮窗和主窗口换上了趣味徽章。"
-    "三选一新增一句话点评和全弱重随提示，窄贴片也能看清动作、梯队和胜率。"
-    "推荐算法和胜率口径不变。"
+    f"海克斯大乱斗助手 v{APP_VERSION} 修正国服三选一识别与直贴 HUD 定位。"
+    "WinRT 宽带识别会跟随标题移动，适配超宽屏，漏卡时自动补识。"
+    "升级自动迁移旧默认区域，保留手动校准。补充词库里的新海克斯会在贴片显示原名，胜率榜单不变。"
 )
 EXCLUDED_MODULES = (
     "pytest", "_pytest", "tkinter", "IPython", "jupyter", "matplotlib", "pandas",

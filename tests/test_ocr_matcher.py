@@ -13,6 +13,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageGrab
 
 from hextech_aram.data.repository import DataRepository
 from hextech_aram.ocr import AugmentMatcher, WinRtOcrEngine, capture_screen_regions
+from hextech_aram.ocr.augment_matcher import deduplicate_matches
 
 
 @pytest.fixture(scope="module")
@@ -57,6 +58,23 @@ def test_deduplicate_preserving_card_slots(matcher):
     assert not cards[0].matched and cards[0].low_confidence
     assert [m.name for m in cards[1:]] == ["珠光护手", "尖端发明家"]
     assert sum(m.matched for m in matcher.match_card_texts(["珠光护手"] * 3)) == 1
+
+
+def test_untracked_titles_keep_official_names_and_distinct_slots():
+    matcher = AugmentMatcher(DataRepository(offline=True).get_all_augments(),
+                             extra_names=["心灵净化", "雪球扭蛋机", "暴击律动！"])
+    first, second, third = matcher.match_card_texts(["心 灵·净 化", "雪球扭蛋机", "暴击律动！"])
+    assert [first.name, second.name, third.name] == ["心灵净化", "雪球扭蛋机", "暴击律动"]
+    for card in (first, second):
+        assert card.recognized and card.known_untracked and not card.matched
+        assert card.augment_id is None and card.augment is None and not card.low_confidence
+        assert card.name == card.matched_name
+    assert third.recognized and third.matched and not third.known_untracked and third.augment_id == 1328
+    assert matcher.match("心灵净化\n暴击律动").augment_id == 1328
+    original = [matcher.match(text) for text in ("强化：心灵净化", "心 灵 净 化", "")]
+    unique = deduplicate_matches(original)
+    assert [card.recognized for card in unique] == [False, True, False]
+    assert unique[0].name == "" and unique[0].low_confidence and original[0].known_untracked
 
 
 def test_manual_search(matcher):

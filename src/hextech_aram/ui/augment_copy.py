@@ -93,3 +93,12 @@ def ocr_notice(count: int, check_names: bool, *, overlay: bool = False) -> str:
     if check_names:
         return f"认出 {count} / 3 张海克斯，记得核对卡名哟~"
     return f"叮咚~ 认出 {count} / 3 张海克斯啦！"
+
+
+def recognition_feedback(matches, *, overlay=False) -> str:
+    count = sum(m.recognized for m in matches)
+    check = count < 3 or any(m.low_confidence for m in matches)
+    names = "、".join(m.name for m in matches if m.known_untracked and not m.low_confidence)
+    if names:
+        return f"认出 {count} / 3 张，{names} 暂无统计" + ("，请核对卡名" if check else "")
+    return "" if overlay and not check else ocr_notice(count, check, overlay=overlay)

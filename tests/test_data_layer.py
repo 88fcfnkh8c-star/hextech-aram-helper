@@ -17,7 +17,7 @@ from hextech_aram import APP_VERSION, config
 from hextech_aram.config import (
     ARAMHEX_BASE_URL, BANDS, FALLBACK_DIR, AppSettings, load_settings, save_settings,
 )
-from hextech_aram.data.loader import load_bundle
+from hextech_aram.data.loader import load_bundle, prepare_snapshot
 from hextech_aram.data.metadata import clean_description, parse_augments
 from hextech_aram.data.repository import DataRepository
 from hextech_aram.data.snapshot import ARAMHEX_FILES, ALL_FILES, MANIFEST, SnapshotError, decode_files
@@ -386,6 +386,24 @@ def test_ignore_unrelated_static_placeholder_but_validate_active_name():
         load_bundle(docs)
 
 
+def test_extra_static_augment_names_only_extend_ocr():
+    docs = decode_files({name: (FALLBACK_DIR / name).read_bytes() for name in ALL_FILES})
+    cherry = docs["static/cherry-augments.json"]
+    extras = ("心灵净化", "卡皮巴拉空投", "雪球扭蛋机", "魄罗爆破手")
+    invalid = ("", "  ", "？？？", "TFT_测试用", "Test_Augment", "占位符", "123", None, 42)
+    cherry.extend({"id": i, "nameTRA": name} for i, name in enumerate((*extras, *invalid), 10000))
+    cherry.append({"id": 11000, "augmentNameId": "TFT_Foo", "nameTRA": "不应出现"})
+    snapshot = prepare_snapshot(docs)
+    assert len(snapshot.bundle.augments) == 238
+    assert set(snapshot.bundle.augments) == set(map(int, docs["augments.json"]))
+    for name in extras:
+        match = snapshot.matcher.match(name)
+        assert match.known_untracked and match.name == name and not match.low_confidence
+        assert all(aug.name != name for aug in snapshot.matcher.search(name))
+    for name in (*invalid, "不应出现"):
+        assert not snapshot.matcher.match(str(name)).known_untracked
+
+
 def test_null_augment_rejected_before_sync_import_and_cache_publish(synced, tmp_path):
     service, server, root = synced
     package_path = service.export_bundle(tmp_path / "package.json")
@@ -418,10 +436,10 @@ def test_derived_index_failure_preserves_disk_and_uses_fallback(synced, monkeypa
     service, server, root = synced
     original = loader.AugmentMatcher
 
-    def reject_index(augments):
+    def reject_index(augments, *, extra_names):
         if any(aug.name == "无法建索引" for aug in augments):
             raise ValueError("无法建索引")
-        return original(augments)
+        return original(augments, extra_names=extra_names)
 
     monkeypatch.setattr(loader, "AugmentMatcher", reject_index)
     path = root / "augments.json"

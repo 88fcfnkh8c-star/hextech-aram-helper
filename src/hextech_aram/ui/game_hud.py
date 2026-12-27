@@ -14,6 +14,7 @@ from PySide6.QtWidgets import QWidget
 from ..config import DEFAULT_CARD_TITLE_REGIONS, DEFAULT_OCR_REGIONS, OcrRegion
 from ..models import AugmentRecommendation, DetectedHudCard
 from ..monitor.window_tracker import WindowRect
+from ..ocr.augment_matcher import HIGH_CONFIDENCE
 from ..ocr.game_scanner import title_regions_for
 from .augment_copy import action_key, action_text, hud_mood, hud_placeholder, tier_text
 from .theme import BAND_NAMES, CYAN, GOLD, MUTED, PURPLE, RED, TEXT, TIER_COLORS, display_hero
@@ -21,6 +22,8 @@ from .theme import BAND_NAMES, CYAN, GOLD, MUTED, PURPLE, RED, TEXT, TIER_COLORS
 _DOCK_GAP = 2
 _TAG_HEIGHT, _TAG_GAP = 66, 6
 _DRAWER_WIDTH, _DRAWER_INSET = 308, 12
+_TITLE_CENTER_Y = .400  # 1440p 标题实际中心 576px，略低于默认裁框中心。
+_REROLL_TOP, _REROLL_BOTTOM = .675, .713
 
 
 def _screen_for(rect: WindowRect):
@@ -226,9 +229,10 @@ _ACTION_COLORS = {"首选": "#FFD581", "可选": CYAN, "建议重随": "#FF789B"
 class _CardTagPanel(_Panel):
     frosted = True
 
-    def set_card(self, rec, name):
+    def set_card(self, rec, name, *, known_untracked=False):
         self.name = name
         self.rec = rec
+        self.known_untracked = known_untracked
         action = action_key(rec)
         self.action = action_text(rec)
         self.accent = _ACTION_COLORS.get(action, MUTED)
@@ -240,6 +244,9 @@ class _CardTagPanel(_Panel):
             self.rate = f"{rec.smoothed_win_rate:.1%}"
             self.delta = "0.0%" if abs(rec.delta_win_rate) < .0005 else f"{rec.delta_win_rate:+.1%}"
             self.rows = ((f"{action} {self.tier} {self.rate} {self.delta} {name}", self.accent),)
+        elif known_untracked:
+            self.action = "？神秘卡"
+            self.rows = ((self.action, MUTED), (name, TEXT))
         else:
             self.rows = ((action, MUTED),)
         if self.link:
@@ -272,9 +279,10 @@ class _CardTagPanel(_Panel):
     def _paint_content(self, p):
         w, rec = self.width(), self.rec
         if not rec or not rec.games:
-            if self.link:
+            if self.link or self.known_untracked:
                 self._text(p, QRect(6, 8, w - 12, 23), self.action, 14, MUTED, align=Qt.AlignHCenter)
-                self._caption(p, QRect(6, 32, w - 12, 30), self.link, 11, GOLD)
+                self._caption(p, QRect(6, 32, w - 12, 30), self.link or self.name, 11 if self.link else 13,
+                              GOLD if self.link else TEXT)
             else:
                 self._text(p, self.rect(), hud_placeholder(rec), 14, MUTED, align=Qt.AlignHCenter)
             return
@@ -521,16 +529,35 @@ class GameHud:
         self.labels = tuple(_CardTagPanel() for _ in range(3))
         self.drawer = _BuildPeekPanel(controller)
         self._client_edge = None
-        self._label_boxes = []
+        self._reserved_boxes = []
+
+    def visible_rects(self) -> tuple[WindowRect, ...]:
+        """在 GUI 线程获取可盖住游戏的助手窗口，传给扫描线程的只有物理像素坐标。"""
+        rects = []
+        overlay = getattr(self.main_window, "overlay", None)
+        for panel in (*self.labels, self.drawer, overlay, self.main_window):
+            if not isinstance(panel, QWidget) or not panel.isVisible() or panel.isMinimized():
+                continue
+            # 游戏在前台时，普通主窗即便被游戏完全覆盖，Qt 也仍认为它可见。
+            if panel is self.main_window and not panel.windowFlags() & Qt.WindowStaysOnTopHint:
+                continue
+            screen = panel.screen()
+            origin = screen.geometry().topLeft()
+            dpr = screen.devicePixelRatio()
+            box = panel.frameGeometry()
+            pos = origin + (box.topLeft() - origin) * dpr
+            size = box.size() * dpr
+            rects.append(WindowRect(pos.x(), pos.y(), size.width(), size.height()))
+        return tuple(rects)
 
     def update_cards(self, rect: WindowRect, cards: tuple[DetectedHudCard, ...],
                      recommendations: list[AugmentRecommendation], *, preview=False) -> bool:
         settings = self.controller.settings
         # 用同一套物理坐标判断边界和遮挡，选定位置后才转换为各小窗的 Qt 坐标。
         game = QRect(rect.left, rect.top, rect.width, rect.height)
-        self._label_boxes.clear()
         slots = {card.slot_index: card for card in cards} if preview or settings.hud_overlay_enabled else {}
         titles = {i: _title_rect(game, card.rect_ratio) for i, card in slots.items()}
+        self._reserved_boxes = list(titles.values())
         by_id = {rec.augment_id: rec for rec in recommendations}
         presented = True
         for i, label in enumerate(self.labels):
@@ -538,15 +565,24 @@ class GameHud:
                 label.hide()
                 continue
             title = titles[i]
-            # 沿用默认整卡和标题带的相对距离。手动 OCR 的屏幕校准值与客户区无关。
+            # OCR 字框比固定标题带窄得多，按行中心的偏移量同步移动整卡上下沿。
             _, top, _, height = DEFAULT_OCR_REGIONS[i]
-            y = title.y() - round((DEFAULT_CARD_TITLE_REGIONS[i][1] - top) * game.height())
+            _, band_y, _, band_h = DEFAULT_CARD_TITLE_REGIONS[i]
+            _, line_y, _, line_h = slots[i].rect_ratio
+            reference = band_y + band_h / 2 if line_h == band_h else _TITLE_CENTER_Y
+            shift = line_y + line_h / 2 - reference
+            y = game.top() + round((top + shift) * game.height())
+            bottom = game.top() + round((top + height + shift) * game.height())
             # 标题可能只框了两三个字。用相邻卡片中心限制宽度，不按 OCR 字框压缩胜率。
             center = title.center().x()
             gap = min((abs(t.center().x() - center) for j, t in titles.items() if i != j), default=game.width())
             limit = 2 * min(center - game.left() + 1, game.right() - center)
-            positions = {"above": (y, True), "inside_top": (y, False),
-                         "below": (y + round(height * game.height()), False)}
+            positions = {"above": (y, True), "inside_top": (y, False), "below": (bottom, False)}
+            if settings.hud_label_position == "below":
+                # 常见分辨率下，卡底与重随骰子之间放不下整张贴片。
+                _, dpr = _anchor_screen(rect, center, bottom, 0, _TAG_GAP + _TAG_HEIGHT / 2)
+                if (_REROLL_TOP - top - height) * game.height() < (_TAG_HEIGHT + _TAG_GAP) * dpr:
+                    positions["below"] = (game.top() + round((_REROLL_BOTTOM + shift) * game.height()), False)
             # 自定义标题带可能紧靠窗口边缘，回退位置仍需避开所有 OCR 区域。
             dy = _TAG_GAP + _TAG_HEIGHT / 2
             for edge, above in (positions[settings.hud_label_position], (title.top(), True),
@@ -564,13 +600,15 @@ class GameHud:
             else:
                 label.hide()
                 continue
-            rec = by_id.get(slots[i].augment_id)
+            card = slots[i]
+            rec = by_id.get(card.augment_id)
             meta = self.controller.repo.get_augment(rec.augment_id) if rec else None
-            label.set_card(rec, meta.name if meta else slots[i].raw_text)
+            known_untracked = card.augment_id is None and card.confidence >= HIGH_CONFIDENCE and bool(card.raw_text)
+            label.set_card(rec, meta.name if meta else card.raw_text, known_untracked=known_untracked)
             if not label.present(_logical_box(box, origin, dpr), settings.hud_background_mode):
                 presented = False
             if label.isVisible():
-                self._label_boxes.append(box)
+                self._reserved_boxes.append(box)
         return presented
 
     def peek(self, rect: WindowRect, visible: bool, *, preview_match=None):
@@ -587,7 +625,7 @@ class GameHud:
             changed = panel.set_build(advice, preview_match.player.augment_ids, True)
         regions = title_regions_for(rect.width, rect.height, c.settings.card_title_regions)
         blocked = [_title_rect(game, region) for region in regions]
-        blocked.extend(self._label_boxes)
+        blocked.extend(self._reserved_boxes)
         right = c.settings.corner_position == "top_right"
         x = game.right() if right else game.left()
         # 小屏或高缩放下，先换上下角，再等比收窄，避免盖住 OCR 标题或直贴推荐。
@@ -665,7 +703,7 @@ class GameHud:
                 ensure_topmost(panel)
 
     def hide(self):
-        self._label_boxes.clear()
+        self._reserved_boxes.clear()
         for panel in (*self.labels, self.drawer):
             panel.hide()
 

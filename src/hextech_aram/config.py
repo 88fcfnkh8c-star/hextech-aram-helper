@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile
 from typing import Literal, Self, get_args
 from urllib.parse import urlsplit
 
-APP_VERSION = "1.1.2"
+APP_VERSION = "1.1.3"
 DEFAULT_UPDATE_SOURCE = "88fcfnkh8c-star/hextech-aram-helper"
 DEFAULT_UPDATE_REPO_URL = f"https://github.com/{DEFAULT_UPDATE_SOURCE}"
 UPDATE_CHECK_MINUTES_RANGE = (5, 1440)
@@ -85,17 +85,27 @@ VISIBILITY_SETTINGS = (
     "restore_main_on_game_end", "close_to_tray",
 )
 OcrRegion = tuple[float, float, float, float]
-# 从左到右三张卡片的 (左边距, 上边距, 宽, 高)，均为屏幕宽高的比例。
-DEFAULT_OCR_REGIONS: tuple[OcrRegion, ...] = (
+# 旧版写入 settings.json 的默认值。只迁移整组三框完全相同的配置。
+LEGACY_OCR_REGIONS: tuple[OcrRegion, ...] = (
     (0.19, 0.25, 0.19, 0.50),
     (0.405, 0.25, 0.19, 0.50),
     (0.62, 0.25, 0.19, 0.50),
 )
-# 游戏客户区内的标题带。旧版手动识别仍使用独立的整卡校准区域。
-DEFAULT_CARD_TITLE_REGIONS: tuple[OcrRegion, ...] = (
+LEGACY_CARD_TITLE_REGIONS: tuple[OcrRegion, ...] = (
     (0.19, 0.40, 0.19, 0.085),
     (0.405, 0.40, 0.19, 0.085),
     (0.62, 0.40, 0.19, 0.085),
+)
+# 国服 16:9 三选一实测比例，依次为左边距、上边距、宽、高。整卡和标题带独立校准。
+DEFAULT_OCR_REGIONS: tuple[OcrRegion, ...] = (
+    (0.232, 0.167, 0.166, 0.471),
+    (0.417, 0.167, 0.166, 0.471),
+    (0.602, 0.167, 0.166, 0.471),
+)
+DEFAULT_CARD_TITLE_REGIONS: tuple[OcrRegion, ...] = (
+    (0.232, 0.355, 0.166, 0.085),
+    (0.417, 0.355, 0.166, 0.085),
+    (0.602, 0.355, 0.166, 0.085),
 )
 
 
@@ -299,6 +309,10 @@ class AppSettings:
                 pass
         settings.ocr_regions = _parse_regions(raw.get("ocr_regions"))
         settings.card_title_regions = _parse_regions(raw.get("card_title_regions"), DEFAULT_CARD_TITLE_REGIONS)
+        if tuple(settings.ocr_regions) == LEGACY_OCR_REGIONS:
+            settings.ocr_regions = list(DEFAULT_OCR_REGIONS)
+        if tuple(settings.card_title_regions) == LEGACY_CARD_TITLE_REGIONS:
+            settings.card_title_regions = list(DEFAULT_CARD_TITLE_REGIONS)
         return settings
 
     def save(self, path: Path | str = SETTINGS_PATH) -> None:

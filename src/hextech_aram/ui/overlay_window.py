@@ -6,7 +6,7 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLayout, QSlider, QVBoxLayout
 
 from ..engine import hero_tier
 from ..engine.recommender import all_reroll
-from .augment_copy import NO_SAMPLE, action_key, confirm_text, ocr_notice, tier_text
+from .augment_copy import NO_SAMPLE, action_key, confirm_text, recognition_feedback, tier_text
 from .game_hud import ensure_topmost, threat_tags
 from .theme import (
     AMBER, BAND_NAMES, CYAN, GOLD, MUTED, RED, TEXT, TIER_COLORS, IconLabel, TitleBar, badge, button, card,
@@ -122,10 +122,9 @@ class OverlayWindow(QFrame):
         self.ocr_button.setEnabled(not c.ocr_busy)
 
     def _ocr_result(self, matches):
-        count = sum(m.matched for m in matches)
-        check_names = count < 3 or any(m.low_confidence for m in matches)
-        self.ocr_feedback.setText(ocr_notice(count, check_names, overlay=True))
-        self.ocr_feedback.setVisible(check_names)
+        feedback = recognition_feedback(matches, overlay=True)
+        self.ocr_feedback.setText(feedback)
+        self.ocr_feedback.setVisible(bool(feedback))
 
     def paintEvent(self, event):
         # 透明顶层窗口由绘制器负责圆角、底色和细边，避免透出下层游戏画面。

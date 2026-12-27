@@ -2,7 +2,7 @@
 
 from .augment_matcher import AugmentMatch, AugmentMatcher
 from .game_scanner import GameAugmentScanner, HudScanResult
-from .winrt_ocr import WinRtOcrEngine, capture_screen, capture_screen_regions
+from .winrt_ocr import OcrLine, WinRtOcrEngine, capture_screen, capture_screen_regions
 
 __all__ = ["AugmentMatch", "AugmentMatcher", "GameAugmentScanner", "HudScanResult",
-           "WinRtOcrEngine", "capture_screen", "capture_screen_regions"]
+           "OcrLine", "WinRtOcrEngine", "capture_screen", "capture_screen_regions"]

@@ -602,8 +602,8 @@ def test_auto_ocr_rechecks_foreground_and_uses_current_client_rect(controller, m
         return second
 
     monkeypatch.setattr(tasks.window_tracker, "find_lol_game_window", recheck)
-    capture = Mock(return_value=[Image.new("L", (80, 40)) for _ in range(3)])
-    monkeypatch.setattr(tasks, "capture_screen_regions", capture)
+    capture = Mock(return_value=Image.new("L", (1600, 900)))
+    monkeypatch.setattr(tasks, "capture_screen", capture)
     monkeypatch.setattr(c.ocr, "recognize_image", Mock(side_effect=["尖端发明家", "泰坦的坚决", "珠光护手"]))
     states = []
     c.capturing.connect(states.append)
@@ -630,7 +630,7 @@ def test_auto_ocr_rechecks_foreground_and_uses_current_client_rect(controller, m
     else:
         assert len(probes) == (2 if change == "capture_lost" else 1) and probes[0] != main_thread()
     if change == "moved":
-        capture.assert_called_once_with(tuple(c.settings.ocr_regions), rect=moved)
+        capture.assert_called_once_with(moved)
         assert len(c.candidate_ids) == 3
     elif change == "capture_lost":
         capture.assert_called_once()
@@ -669,23 +669,42 @@ def test_calibrator_drag_edge_corner_reset_and_cancel(calibrator):
     w, h = dialog.width(), dialog.height()
     first = dialog.card_rect(0).center().toPoint()
     _drag(dialog, first, first + QPoint(10, -12))
-    assert dialog.regions[0] == pytest.approx((0.19 + 10 / w, 0.25 - 12 / h, 0.19, 0.5))
+    assert dialog.regions[0] == pytest.approx((.232 + 10 / w, .167 - 12 / h, .166, .471))
     rect = dialog.card_rect(1)
     left = QPoint(round(rect.left()), round(rect.center().y()))
     _drag(dialog, left, left + QPoint(-8, 15))
-    assert dialog.regions[1] == pytest.approx((0.405 - 8 / w, 0.25, 0.19 + 8 / w, 0.5))
+    assert dialog.regions[1] == pytest.approx((.417 - 8 / w, .167, .166 + 8 / w, .471))
     corner = dialog.card_rect(2).bottomRight().toPoint()
     _drag(dialog, corner, corner + QPoint(17, 25))
-    assert dialog.regions[2] == pytest.approx((0.62, 0.25, 0.19 + 17 / w, 0.5 + 25 / h))
+    assert dialog.regions[2] == pytest.approx((.602, .167, .166 + 17 / w, .471 + 25 / h))
     assert dialog.controller.settings.ocr_regions == list(DEFAULT_OCR_REGIONS)
     _click_toolbar(dialog, "恢复默认")
     assert dialog.regions == list(DEFAULT_OCR_REGIONS)
     _drag(dialog, first, QPoint(3, 3))
-    assert dialog.regions[0] == pytest.approx((0, 0, 0.19, 0.5))
+    assert dialog.regions[0] == pytest.approx((0, 0, .166, .471))
     QTest.keyClick(dialog, Qt.Key_Escape)
     assert not dialog.isVisible() and dialog.result() == QDialog.Rejected
     dialog.controller.set_regions.assert_not_called()
     dialog.controller.notice.emit.assert_not_called()
+
+
+def test_full_card_calibrator_centers_ultrawide_without_overwriting_defaults(app, monkeypatch):
+    from PySide6.QtCore import QRect
+
+    screen = Mock(geometry=lambda: QRect(0, 0, 2560, 1080))
+    monkeypatch.setattr("hextech_aram.ui.region_calibrator.QGuiApplication.primaryScreen", lambda: screen)
+    controller = Mock(settings=AppSettings())
+    dialog = RegionCalibrator(controller)
+    assert dialog.card_rect(0).left() == pytest.approx(320 + .232 * 1920)
+    assert dialog.card_rect(2).right() == pytest.approx(320 + .768 * 1920)
+    dialog.accept()
+    controller.set_regions.assert_called_once_with(DEFAULT_OCR_REGIONS)
+    custom = controller.settings.ocr_regions
+    custom[0] = (.1, .2, .2, .4)
+    dialog = RegionCalibrator(controller)
+    assert dialog.regions == custom
+    dialog.accept()
+    controller.set_regions.assert_called_with(custom)
 
 
 @pytest.mark.parametrize("enter", [True, False], ids=["enter", "button"])
@@ -695,7 +714,7 @@ def test_calibrator_minimum_size_and_save(calibrator, enter):
     _drag(dialog, corner, dialog.card_rect(2).bottomRight().toPoint())
     x, y, width, height = dialog.regions[2]
     assert (width * dialog.width(), height * dialog.height()) == pytest.approx((40, 40))
-    assert (x + width, y + height) == pytest.approx((0.81, 0.75))
+    assert (x + width, y + height) == pytest.approx((.768, .638))
     expected = dialog.regions.copy()
     if enter:
         QTest.keyClick(dialog, Qt.Key_Return)

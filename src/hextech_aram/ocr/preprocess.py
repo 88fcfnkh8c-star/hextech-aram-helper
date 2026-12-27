@@ -24,25 +24,49 @@ def signature_changed(previous: bytes, current: bytes) -> bool:
     return np.count_nonzero(diff > 26) >= 8
 
 
+def is_flashing(previous: tuple[bytes, ...], current: tuple[bytes, ...]) -> bool:
+    """只抑制大面积明暗突变时的低频探测。下一帧仍与最新画面比较。"""
+    if not previous:
+        return False
+    diff = cv2.absdiff(np.frombuffer(b"".join(previous), np.uint8),
+                       np.frombuffer(b"".join(current), np.uint8))
+    return np.count_nonzero(diff > 45) > .35 * diff.size
+
+
 def is_likely_augment_strip(img: Image.Image | np.ndarray) -> bool:
     """寻找一行密集的亮色笔画，排除空白、均匀噪点及铺满画面的纹理。"""
     gray = _gray(img)
-    if gray.size == 0 or gray.max() < 140:
+    if gray.size == 0 or gray.max() < 80:
         return False
-    # 只统计亮侧边缘。横向多次明暗交替比单条卡框更像文字。
-    edges = (gray >= 135) & (np.abs(cv2.Sobel(gray, cv2.CV_16S, 1, 0)) > 180)
-    counts = edges.sum(axis=1)
+    if np.count_nonzero(gray < 80) < .55 * gray.size:
+        return False
+    # 卡框和两侧战场容易引入分散亮边，只统计中央文字的亮侧笔画。
+    dark = np.count_nonzero(gray < 32) > .58 * gray.size
+    margin = gray.shape[1] // 5
+    if margin:
+        gray = gray[:, margin:-margin]
+    gradient = np.abs(cv2.Sobel(gray, cv2.CV_16S, 1, 0))
     height, width = gray.shape
-    rows = np.count_nonzero(counts >= max(5, min(10, width * 0.018)))
+    # 仅两个暗字时，笔画少但集中在中央，外围没有铺满画面的战场纹理。
+    weak = (gray >= 55) & (gradient > 90)
+    if .05 * height <= np.count_nonzero(weak.sum(axis=1) >= 4) <= .45 * height:
+        center = weak[:, width // 4:3 * width // 4]
+        if np.count_nonzero(center) >= .85 * np.count_nonzero(weak):
+            return True
+    counts = ((gray >= 80) & (gradient > 140)).sum(axis=1)
+    rows = np.count_nonzero(counts >= (8 if dark else 12))
     if not 0.055 * height <= rows <= 0.88 * height or counts.max() >= 0.6 * width:
         return False
+    # 接近纯黑的卡底可放宽行集中度，允许低亮短名或上下平移后露出的多行文字。
+    if dark and np.count_nonzero(counts >= 13) >= .05 * height:
+        return True
     # 技能光圈和血条也有高亮边缘，但通常不会在同一行密集排列。
     # 用滑动窗口找最集中的一行，允许标题在校准框内上下偏移。
     span = max(1, round(height * .55))
     cumulative = np.cumsum(counts, dtype=np.int64)
     cumulative = np.insert(cumulative, 0, 0)
     strongest = (cumulative[span:] - cumulative[:-span]).max()
-    return bool(strongest >= cumulative[-1] * .76)
+    return bool(counts.max() >= 20 and strongest >= cumulative[-1] * .76)
 
 
 def enhance_title(img: Image.Image, *, binary: bool = False) -> Image.Image:

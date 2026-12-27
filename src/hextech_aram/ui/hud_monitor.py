@@ -37,6 +37,7 @@ class HudMonitor(QObject):
         self._auto_scan = c.settings.hud_auto_scan
         self._scanner = self._context = None
         self._last_cards = ()
+        self._last_layout = None
         self._unconfirmed_miss = False
         self._manual_position = None
         self._rendered = None
@@ -311,8 +312,10 @@ class HudMonitor(QObject):
         if not c.ocr_busy:
             if self._last_cards and self._rendered is None and s.hud_auto_scan:
                 # 切回前台时马上恢复画面。只重画贴片，不能覆盖失焦期间玩家的输入。
-                regions = title_regions_for(rect.width, rect.height, s.card_title_regions)
-                cards = tuple(replace(card, rect_ratio=regions[card.slot_index]) for card in self._last_cards)
+                cards = self._last_cards
+                if self._last_layout != (rect.width, rect.height, tuple(s.card_title_regions)):
+                    regions = title_regions_for(rect.width, rect.height, s.card_title_regions)
+                    cards = tuple(replace(card, rect_ratio=regions[card.slot_index]) for card in cards)
                 self._render(rect, cards)
             self._peek(rect)
             if not s.peek_hotkey and not s.corner_trigger_enabled:
@@ -332,6 +335,8 @@ class HudMonitor(QObject):
             self._scanner = GameAugmentScanner(c.ocr, c.matcher, s.card_title_regions)
         scanner = self._scanner
         generation = c._candidate_generation
+        # 只在 GUI 线程读取 Qt 窗口状态，工作线程使用不可变的物理屏幕矩形。
+        excluded = self.hud.visible_rects()
         self.busy = True
 
         def scan():
@@ -339,7 +344,7 @@ class HudMonitor(QObject):
             if self._scanner is not scanner or tracker.find_lol_game_window() != window:
                 return None
             try:
-                return scanner.scan_frame(rect)
+                return scanner.scan_frame(rect, exclude_rects=excluded)
             except Exception:
                 # 只在异常发生当下确认窗口已变时取消。交付时才失焦的真实错误仍须上报。
                 if tracker.find_lol_game_window() != window:
@@ -382,6 +387,7 @@ class HudMonitor(QObject):
                 self._rendered = None
             return
         self._last_cards = result.cards
+        self._last_layout = (rect.width, rect.height, tuple(self.controller.settings.card_title_regions))
         self._unconfirmed_miss = False
         self._render(rect, result.cards, update_candidates=True)
 

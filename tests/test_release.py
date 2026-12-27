@@ -35,7 +35,7 @@ def test_release_uses_versioned_portable_layout_and_sample_allowlist(tmp_path, m
     assert tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"] == APP_VERSION
     assert release.ARCHIVE == f"HextechAramHelper-v{APP_VERSION}-win64.zip"
     assert all(term in release.DEFAULT_NOTES for term in
-               (f"v{APP_VERSION}", "HUD", "贴片", "浮窗", "主窗口", "趣味徽章", "点评", "重随", "胜率"))
+               (f"v{APP_VERSION}", "HUD", "贴片", "WinRT", "宽带", "超宽屏", "补识", "校准", "胜率"))
     icon = tmp_path / "icon.ico"
     release.draw_icon(icon)
     with Image.open(icon) as image:

@@ -4,6 +4,8 @@ import json
 import subprocess
 from base64 import b64encode
 from collections.abc import Sequence
+from dataclasses import dataclass
+from math import isfinite
 from pathlib import Path
 from threading import Event, Lock, Timer
 from typing import TYPE_CHECKING, Self
@@ -15,6 +17,17 @@ from .augment_matcher import AugmentMatcher
 
 if TYPE_CHECKING:
     from ..monitor.window_tracker import WindowRect
+
+
+@dataclass(frozen=True, slots=True)
+class OcrLine:
+    """一行文字和所有单词的外接矩形，单位为传入图像的像素。"""
+
+    text: str
+    x: float
+    y: float
+    w: float
+    h: float
 
 
 def capture_screen(rect: "WindowRect | None" = None) -> Image.Image:
@@ -101,13 +114,27 @@ while ($null -ne ($line = [Console]::ReadLine())) {
         $bitmap = $bitmapType::CreateCopyFromBuffer($buffer, $format, $request.width, $request.height)
         $task = $asTask.Invoke($null, @($engine.RecognizeAsync($bitmap)))
         $result = $task.GetAwaiter().GetResult()
-        $reply = @{text = ($result.Lines | ForEach-Object { $_.Text }) -join "`n"}
+        $lines = @(foreach ($row in $result.Lines) {
+            if (!$row.Words.Count) { continue }
+            $left = [double]$request.width
+            $top = [double]$request.height
+            $right = $bottom = 0.0
+            foreach ($word in $row.Words) {
+                $rect = $word.BoundingRect
+                $left = [Math]::Min($left, $rect.X)
+                $top = [Math]::Min($top, $rect.Y)
+                $right = [Math]::Max($right, $rect.X + $rect.Width)
+                $bottom = [Math]::Max($bottom, $rect.Y + $rect.Height)
+            }
+            @{text = $row.Text; x = $left; y = $top; w = $right - $left; h = $bottom - $top}
+        })
+        $reply = @{text = ($result.Lines | ForEach-Object { $_.Text }) -join "`n"; lines = $lines}
     } catch {
         $reply = @{error = $_.Exception.Message}
     } finally {
         if ($bitmap) { $bitmap.Dispose() }
     }
-    [Console]::WriteLine((ConvertTo-Json -Compress -InputObject $reply))
+    [Console]::WriteLine((ConvertTo-Json -Compress -Depth 3 -InputObject $reply))
 }
 """
 
@@ -160,7 +187,7 @@ class WinRtOcrEngine:
             encoding="utf-8", creationflags=subprocess.CREATE_NO_WINDOW,
         )
 
-    def _exchange(self, request: str) -> str:
+    def _exchange(self, request: str) -> dict:
         if self._closing.is_set():
             raise InterruptedError("OCR 已关闭")
         if self._process is None or self._process.poll() is not None:
@@ -199,10 +226,9 @@ class WinRtOcrEngine:
             raise RuntimeError(f"WinRT 中文识别失败，{reply['error']}")
         if not isinstance(reply.get("text"), str):
             raise ValueError("OCR 响应缺少识别文本")
-        return reply["text"]
+        return reply
 
-    def recognize_image(self, pil_image: Image.Image) -> str:
-        """传送连续单通道像素，按 WinRT 原始行序返回文本。"""
+    def _recognize(self, pil_image: Image.Image) -> dict:
         pixels = pil_image.convert("L").tobytes()
         request = json.dumps({
             "width": pil_image.width, "height": pil_image.height,
@@ -216,6 +242,27 @@ class WinRtOcrEngine:
                     self._stop()
                     if self._closing.is_set() or attempt or isinstance(exc, (TimeoutError, RuntimeError)):
                         raise
+
+    def recognize_image(self, pil_image: Image.Image) -> str:
+        """传送连续单通道像素，按 WinRT 原始行序返回文本。"""
+        return self._recognize(pil_image)["text"]
+
+    def recognize_lines(self, pil_image: Image.Image) -> list[OcrLine]:
+        """单次识别，返回原始行序及相对于图像左上角的像素坐标。"""
+        rows = self._recognize(pil_image).get("lines")
+        if not isinstance(rows, list):
+            raise ValueError("OCR 响应缺少识别行")
+        lines = []
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("text"), str):
+                raise ValueError("OCR 行文本格式错误")
+            coords = [row.get(key) for key in ("x", "y", "w", "h")]
+            if not all(isinstance(v, (float, int)) and isfinite(v) for v in coords):
+                raise ValueError("OCR 行坐标格式错误")
+            line = OcrLine(row["text"], *coords)
+            if line.w > 0 and line.h > 0:
+                lines.append(line)
+        return lines
 
     def recognize_file(self, path: Path | str) -> str:
         with Image.open(path) as image:

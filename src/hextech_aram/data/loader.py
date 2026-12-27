@@ -1,6 +1,7 @@
 """按 AramHex 原始表结构解析，将两套静态数据补入统一模型。"""
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -151,7 +152,7 @@ def _parse_bundle(docs: dict[str, Any], is_fallback: bool) -> DatasetBundle:
              for key, row in docs["augments.json"].items()}
     if not names or not all(map(normalize_text, names.values())):
         raise SnapshotError("海克斯列表为空或名称无法识别")
-    # CommunityDragon 还会返回其他模式的占位条目，其中可能没有可显示的名称。
+    # 效果、榜单和推荐仅使用有 AramHex 统计的 ID。补充 OCR 词库另读原始静态表。
     cherry = [row for row in cherry if _id(row["id"]) in names]
     for row in cherry:
         _text(row["nameTRA"], "海克斯静态名称")
@@ -234,8 +235,27 @@ class PreparedSnapshot:
     matcher: AugmentMatcher
 
 
+def _extra_augment_names(cherry: list[dict], tracked: dict[int, AugmentMeta]) -> Iterator[str]:
+    """新强化可能早于统计表上线。忽略其他模式的空名称和测试占位。"""
+    placeholders = ("tft", "test", "placeholder", "测试", "占位")
+    for row in cherry:
+        if _id(row["id"]) in tracked:
+            continue
+        name = row.get("nameTRA")
+        if not isinstance(name, str):
+            continue
+        name = name.strip()
+        if not name.isprintable() or not any(ch.isalpha() for ch in name):
+            continue
+        if any(normalize_text(value).startswith(placeholders)
+               for value in (name, row.get("augmentNameId")) if isinstance(value, str)):
+            continue
+        yield name
+
+
 def prepare_snapshot(docs: dict[str, Any], *, is_fallback: bool = False) -> PreparedSnapshot:
     """构建依赖统计数据的索引后才能提交磁盘或切换内存快照。"""
     bundle = load_bundle(docs, is_fallback=is_fallback)
-    matcher = AugmentMatcher(list(bundle.augments.values()))
+    extras = _extra_augment_names(docs["static/cherry-augments.json"], bundle.augments)
+    matcher = AugmentMatcher(list(bundle.augments.values()), extra_names=extras)
     return PreparedSnapshot(bundle, matcher)

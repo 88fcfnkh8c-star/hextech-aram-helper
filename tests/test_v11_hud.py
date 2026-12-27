@@ -104,7 +104,7 @@ def test_dim_static_titles_reprobe_after_miss_but_reuse_positive_frames(monitor,
     watcher, _, _ = monitor
     clock = Mock(return_value=10.)
     monkeypatch.setattr(game_scanner, "monotonic", clock)
-    engine = Mock()
+    engine = Mock(spec=["recognize_cards_fast"])
     engine.recognize_cards_fast.side_effect = [["", "", ""], ["尖端发明家", "泰坦的坚决", "珠光护手"]]
     scanner = GameAugmentScanner(engine, watcher.controller.matcher)
 
@@ -116,9 +116,9 @@ def test_dim_static_titles_reprobe_after_miss_but_reuse_positive_frames(monitor,
                 draw.rectangle((x, y + 15, x + 3, y + 34), fill=brightness)
         return frame
 
-    assert not scanner.scan_frame(image(130)).active
+    assert not scanner.scan_frame(image(65)).active
     clock.return_value = 11.
-    bright = image(151)  # 越过亮度预筛阈值，仍低于指纹差分阈值。
+    bright = image(86)  # 越过亮度预筛阈值，仍低于指纹差分阈值。
     assert scanner.scan_frame(bright).reused
     engine.recognize_cards_fast.assert_not_called()
     clock.return_value = 11.3
@@ -309,7 +309,7 @@ def test_ultrawide_scanner_and_hud_use_same_centered_title_boxes(monitor, monkey
     monkeypatch.setattr(game_hud, "_desktop_area", lambda rect: (game, game))
     capture = Mock(side_effect=lambda area: Image.new("RGB", (area.width, area.height)))
     monkeypatch.setattr(game_scanner, "capture_screen", capture)
-    ocr = Mock()
+    ocr = Mock(spec=["recognize_cards_fast"])
     ocr.recognize_cards_fast.return_value = ["尖端发明家", "泰坦的坚决", "珠光护手"]
     scanner = GameAugmentScanner(ocr, watcher.controller.matcher)
     hit = scanner.scan_frame(rect, force=True)
@@ -338,7 +338,7 @@ def test_calibrator_uses_game_client_and_preserves_adaptive_defaults(app, monkey
     dialog = RegionCalibrator(c, titles=True)
     assert dialog.geometry() == QRect(-3240, 80, 1680, 720)
     assert "已对齐 LOL 游戏窗口" in [item.text() for item in dialog.toolbar.findChildren(QLabel)]
-    assert dialog.card_rect(0).left() == pytest.approx(200 + .19 * 1280)
+    assert dialog.card_rect(0).left() == pytest.approx(200 + .232 * 1280)
     assert not dialog.grab().isNull()
     dialog.regions[0] = (.1, .4, .18, .08)
     dialog.reset_regions()
