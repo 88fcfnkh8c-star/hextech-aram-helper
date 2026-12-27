@@ -59,9 +59,9 @@ def test_hud_passthrough_slot_order_and_label_settings(hud, app):
     cards = tuple(DetectedHudCard(i, ident, "", 1, region)
                   for i, (ident, region) in enumerate(zip((2, None, 1), settings.card_title_regions)))
     recs = [AugmentRecommendation(1, .54, smoothed_win_rate=.54, games=700, action_label="首选",
-                                  tier="S", tier_cn="强"),
+                                  tier="S", tier_cn="猛"),
             AugmentRecommendation(2, .45, smoothed_win_rate=.45, games=2300, action_label="建议重随",
-                                  tier="D", tier_cn="避")]
+                                  tier="D", tier_cn="逃")]
     tops = []
     for position, mode in zip(("above", "inside_top", "below"), ("transparent", "translucent", "solid")):
         settings.hud_label_position, settings.hud_background_mode = position, mode
@@ -82,7 +82,8 @@ def test_hud_passthrough_slot_order_and_label_settings(hud, app):
         tops.append(hud.labels[0].y())
         assert "建议重随" in hud.labels[0].rows[0][0]
         assert "待识别" in hud.labels[1].rows[0][0]
-        assert all(s in hud.labels[2].rows[0][0] for s in ("首选", "强", "54.0%"))
+        assert all(s in hud.labels[2].rows[0][0] for s in ("首选", "猛", "54.0%"))
+        assert [label.action for label in hud.labels] == ["↻ 快换掉", "…瞅瞅看", "★ 就选它"]
     assert tops[0] < tops[1] < tops[2]
     settings.hud_overlay_enabled = False
     hud.update_cards(GAME, cards, recs)
@@ -97,8 +98,8 @@ def test_card_names_and_badges_fit_at_default_and_reduced_width(hud, monkeypatch
     recs = [AugmentRecommendation(i, .54, smoothed_win_rate=.62, delta_win_rate=.114, games=700,
                                   action_label=action, tier=tier, tier_cn=cn,
                                   linked_items=(Mock(),) if i == 1 else ())
-            for i, (action, tier, cn) in enumerate((("首选", "S+", "夯"), ("可选", "A", "强"),
-                                                    ("建议重随", "D", "避")), 1)]
+            for i, (action, tier, cn) in enumerate((("首选", "S+", "夯"), ("可选", "A", "香"),
+                                                    ("建议重随", "D", "逃")), 1)]
     rendered = {}
     draw = game_hud._Panel._text
 

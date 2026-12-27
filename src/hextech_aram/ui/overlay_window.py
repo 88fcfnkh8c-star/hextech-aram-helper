@@ -5,10 +5,12 @@ from PySide6.QtGui import QColor, QGuiApplication, QLinearGradient, QPainter, QP
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLayout, QSlider, QVBoxLayout, QWidget
 
 from ..engine import hero_tier
+from ..engine.recommender import all_reroll
+from .augment_copy import NO_SAMPLE, action_key, confirm_text, ocr_notice, tier_text
 from .game_hud import ensure_topmost, threat_tags
 from .theme import (
     AMBER, BAND_NAMES, CYAN, GOLD, MUTED, RED, TEXT, TIER_COLORS, IconLabel, TitleBar, badge, button, card,
-    clear_layout, display_hero, emblem, label, swap_badge,
+    augment_badge, augment_comment, clear_layout, display_hero, emblem, label, reroll_banner, swap_badge,
 )
 
 
@@ -121,11 +123,9 @@ class OverlayWindow(QFrame):
 
     def _ocr_result(self, matches):
         count = sum(m.matched for m in matches)
-        if not count:
-            self.ocr_feedback.setText("未识别到海克斯，请重试或打开主窗口校准。")
-        else:
-            self.ocr_feedback.setText(f"已识别 {count} / 3 张，请对照游戏核对名称。")
-        self.ocr_feedback.setVisible(count < 3 or any(m.low_confidence for m in matches))
+        check_names = count < 3 or any(m.low_confidence for m in matches)
+        self.ocr_feedback.setText(ocr_notice(count, check_names, overlay=True))
+        self.ocr_feedback.setVisible(check_names)
 
     def paintEvent(self, event):
         # 透明顶层窗口由绘制器负责圆角、底色和细边，避免透出下层游戏画面。
@@ -177,7 +177,7 @@ class OverlayWindow(QFrame):
         if c.recording_disabled:
             self.content.addWidget(label(c.recording_disabled, 13, AMBER, wrap=True))
         if c.recommendations:
-            title = "海克斯推荐"
+            title = "海克斯小军师"
             self._augments()
         elif c.phase == "EndOfGame":
             title = "模拟结算" if c.demo else "对局结算"
@@ -200,7 +200,7 @@ class OverlayWindow(QFrame):
             self._selection()
         elif c.demo:
             title = "海克斯三选一"
-            self.content.addWidget(label(f"本局已选 {len(c.picked_ids)} 张，可继续抽取或进入混战", 13, MUTED))
+            self.content.addWidget(label(f"本局拿下 {len(c.picked_ids)} 张啦！再抽一轮还是上桥开团？", 13, MUTED, wrap=True))
             play = button("进入局内混战")
             play.clicked.connect(lambda: c.demo_live())
             self.content.addWidget(play)
@@ -213,29 +213,23 @@ class OverlayWindow(QFrame):
 
     def _augments(self):
         c = self.controller
-        if (len(c.recommendations) == 3 and c.recommendations[0].reasons
-                and all(r.action_label == "建议重随" for r in c.recommendations)):
-            self.content.addWidget(label(c.recommendations[0].reasons[0], 12, AMBER, True, True))
+        if all_reroll(c.recommendations):
+            self.content.addWidget(reroll_banner())
         for rec in c.recommendations:
             meta = c.repo.get_augment(rec.augment_id)
-            action = rec.action_label or ("首选" if rec.is_best else "可选")
-            if not rec.games:
-                action = "未评级"
-            preferred = action == "首选"
+            preferred = action_key(rec) == "首选"
             panel = card(preferred)
+            panel.setToolTip("\n".join(rec.reasons))
             box = QVBoxLayout(panel)
             box.setContentsMargins(7, 5, 7, 5)
-            box.setSpacing(4)
+            box.setSpacing(2)
             top = QHBoxLayout()
             top.setSpacing(4)
             top.addWidget(IconLabel(c, "augment", rec.augment_id, 24, GOLD if preferred else None))
             top.addWidget(label(meta.name if meta else str(rec.augment_id), 13, TEXT, True, True), 1)
-            color = GOLD if preferred else RED if action == "建议重随" else CYAN if rec.games else MUTED
-            tag = badge("首选 TOP PICK" if preferred else action, color)
-            tag.setToolTip("\n".join(rec.reasons))
-            top.addWidget(tag)
+            top.addWidget(augment_badge(rec))
             if rec.tier:
-                top.addWidget(badge(f"{rec.tier} {rec.tier_cn}".strip(), TIER_COLORS[rec.tier]))
+                top.addWidget(badge(tier_text(rec), TIER_COLORS[rec.tier]))
             box.addLayout(top)
             row = QHBoxLayout()
             if rec.games:
@@ -245,16 +239,15 @@ class OverlayWindow(QFrame):
                 delta = label(f"{rec.delta_win_rate:+.1%}", 12, RED if rec.delta_win_rate < 0 else CYAN)
                 delta.setToolTip("相对英雄基准胜率的变化")
                 row.addWidget(delta)
-                if rec.low_sample:
-                    row.addWidget(label("低样本", 12, AMBER))
             else:
-                row.addWidget(label("当前分段暂无样本", 12, MUTED))
+                row.addWidget(label(NO_SAMPLE, 12, MUTED))
             row.addStretch()
-            pick = button("确认已选", "primary" if preferred else "")
+            pick = button(confirm_text(rec, overlay=True), "primary" if preferred else "")
             pick.clicked.connect(lambda checked=False, aid=rec.augment_id: c.confirm_pick(aid))
             row.addWidget(pick)
             self.confirm_buttons.append(pick)
             box.addLayout(row)
+            box.addLayout(augment_comment(c, rec))
             self.content.addWidget(panel)
 
     def _selection(self):

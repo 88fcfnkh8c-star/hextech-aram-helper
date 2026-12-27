@@ -7,6 +7,7 @@ import pytest
 from hextech_aram.config import BANDS
 from hextech_aram.data.repository import DataRepository
 from hextech_aram.engine import DemoSimulator, Recommender, augment_tier, hero_tier, smoothed_win_rate
+from hextech_aram.engine.recommender import REROLL_HINT, all_reroll
 from hextech_aram.models import (
     AugmentRecommendation, BenchChampionInfo, BuildAdvice, ChampSelectState, ChampSwapRecommendation,
     HeroAugmentStat, LiveMatchState, LivePlayerState,
@@ -63,7 +64,7 @@ def controlled_engine(repo, monkeypatch):
         (1002, 2700, 1440), (1005, 100, 60), (1001, 100, 60), (1004, 49, 49),
         (1013, 700, 335), (1020, 700, 334), (1029, 700, 325),
         (1036, 700, 324), (1038, 700, 300), (1041, 0, 0),
-        (1007, 50, 32), (1022, 50, 31),
+        (1007, 50, 32), (1022, 50, 31), (1048, 700, 350),
     ]
     rows = [HeroAugmentStat(games, wins, wins / games if games else 0, games < 50, 1, aid)
             for aid, games, wins in samples]
@@ -75,8 +76,8 @@ def test_strategy_changes_ranking_without_changing_displayed_stats(controlled_en
     recommend = controlled_engine.recommend_augments
     steady, upside = recommend(1, [1002, 1005])
     assert steady.augment_id == 1002 and steady.strategy == "balanced"
-    assert steady.action_label == "首选" and steady.tier_cn == "强"
-    assert upside.action_label == "可选" and upside.tier_cn == "稳"
+    assert steady.action_label == "首选" and steady.tier_cn == "猛"
+    assert upside.action_label == "可选" and upside.tier_cn == "香"
     chased = recommend(1, [1002, 1005], strategy="highroll")
     assert [row.augment_id for row in chased] == [1005, 1002]
     assert all(row.strategy == "highroll" and row.score > row.smoothed_win_rate for row in chased)
@@ -86,12 +87,27 @@ def test_strategy_changes_ranking_without_changing_displayed_stats(controlled_en
     assert prism.augment_id == 1001 and prism.score > gold.score
     assert prism.delta_win_rate == gold.delta_win_rate
     assert low.games == 49 and low.score <= 0.5 and not low.is_best
+    assert "棱彩" in "".join(prism.reasons) and "棱彩" not in "".join(gold.reasons)
+    assert "50 场" in "".join(low.reasons) and "基准封顶" in "".join(low.reasons)
     exact, below = recommend(1, [1007, 1022], strategy="highroll")
     assert exact.delta_win_rate == pytest.approx(0.02)
     assert exact.score == pytest.approx(exact.smoothed_win_rate + 7 / 150 + 0.01)
     assert below.score == pytest.approx(below.smoothed_win_rate + 6 / 150)
     with pytest.raises(ValueError, match="策略"):
         recommend(1, [1001], strategy="unknown")
+
+
+def test_augment_reasons_preserve_displayed_stats_and_tiers(controlled_engine):
+    rows = controlled_engine.recommend_augments(1, [1004, 1002, 1005, 1048, 1036, 1038])
+    assert [(r.tier, r.tier_cn) for r in rows] == [
+        ("S+", "夯"), ("S", "猛"), ("A", "香"), ("B", "稳"), ("C", "悬"), ("D", "逃"),
+    ]
+    steady = "\n".join(rows[1].reasons)
+    assert all(part in steady for part in (
+        "尖端发明家", "2,700 场大乱斗", "原始胜率 53.33%", "平滑胜率 53.00%",
+        "英雄基准 50.00%", "+3.00 个百分点",
+    ))
+    assert "-5.00 个百分点" in "".join(rows[-1].reasons)
 
 
 def test_action_thresholds_and_all_weak(controlled_engine):
@@ -103,10 +119,13 @@ def test_action_thresholds_and_all_weak(controlled_engine):
     assert recommend(1, [1020])[0].action_label == "可选"
     weak = recommend(1, [1038, 1029, 1036])
     assert all(row.action_label == "建议重随" for row in weak)
-    assert "三张整体偏弱，有刷新机会建议重随" in weak[0].reasons
-    assert weak[-1].tier == "D" and weak[-1].tier_cn == "避"
+    assert all_reroll(weak) and not all_reroll(weak[:2]) and not all_reroll([best, ok, bad])
+    assert weak[0].reasons[0] == REROLL_HINT == "这三张有点弱，有骰子就重随换波手气~"
+    assert all(REROLL_HINT not in row.reasons for row in (best, *weak[1:]))
+    assert weak[-1].tier == "D" and weak[-1].tier_cn == "逃"
     empty = recommend(1, [1041, 99999])
     assert all(row.action_label == "暂无样本" and not row.tier_cn and not row.is_best for row in empty)
+    assert all("暂无样本" in row.reasons[0] and "%" not in "".join(row.reasons) for row in empty)
 
 
 def test_global_augment_aggregation_and_top_ten(repo, monkeypatch):
@@ -166,7 +185,8 @@ def test_augments_band_links_picks_and_no_data(repo):
     assert destiny.delta_win_rate == pytest.approx(smoothed_win_rate(stat.wins, stat.games, base) - base)
     assert destiny.tier == augment_tier(destiny.smoothed_win_rate, base)
     assert destiny.linked_items == tuple(repo.get_augment_items(1, 3081))
-    assert "风暴狂涌" in "".join(destiny.reasons)
+    linked = "、".join(ref.name for ref in destiny.linked_items)
+    assert "风暴狂涌" in linked and linked in "".join(destiny.reasons)
     assert repo.band == "all"
     kept, unknown = engine.recommend_augments(1, [3081, 3081, 1048, 99999], picked_ids=[1048])
     assert kept.augment_id == 3081 and unknown.games == 0 and unknown.raw_win_rate is None

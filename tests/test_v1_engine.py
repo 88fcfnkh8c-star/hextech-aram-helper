@@ -36,7 +36,7 @@ def matcher():
 
 
 def test_visual_packages_and_settings(tmp_path):
-    assert mss.MSS and cv2.__version__ and APP_VERSION == "1.1.1"
+    assert mss.MSS and cv2.__version__ and APP_VERSION == "1.1.2"
     settings = AppSettings()
     assert settings.strategy == "balanced" and settings.hud_auto_scan and settings.hud_overlay_enabled
     assert settings.hud_label_position == "above" and settings.hud_background_mode == "translucent"

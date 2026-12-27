@@ -15,7 +15,9 @@ from PySide6.QtWidgets import (
 from shiboken6 import isValid
 
 from ..config import ASSETS_DIR, BUNDLE_DIR
-from ..models import ChampSwapRecommendation
+from ..engine.recommender import REROLL_HINT
+from ..models import AugmentRecommendation, ChampSwapRecommendation
+from .augment_copy import action_key, action_text, card_comment
 
 BG, PANEL, CARD, BORDER = "#060E1B", "#0B192D", "#0F1E36", "#263D5B"
 GOLD, CYAN, PURPLE, AMBER, RED = "#EDC47F", "#48DFD3", "#CD90FF", "#F6B958", "#FF7589"
@@ -213,6 +215,33 @@ def badge(text, color=GOLD):
         "border-radius:9px; padding:1px 6px; font-size:12px; font-weight:700;"
     )
     return widget
+
+
+def augment_badge(rec: AugmentRecommendation) -> QLabel:
+    color = {"首选": GOLD, "可选": CYAN, "建议重随": RED}.get(action_key(rec), MUTED)
+    tag = badge(action_text(rec), color)
+    tag.setToolTip("\n".join(rec.reasons))
+    return tag
+
+
+def reroll_banner() -> QLabel:
+    hint = label(REROLL_HINT, 12, AMBER, True, True)
+    hint.setAlignment(Qt.AlignCenter)
+    hint.setStyleSheet(hint.styleSheet() + "background:#20F6B958; border-radius:6px; padding:2px 5px;")
+    return hint
+
+
+def augment_comment(controller, rec: AugmentRecommendation, *, compact=False) -> QHBoxLayout:
+    row = QHBoxLayout()
+    row.setSpacing(4)
+    color = AMBER if rec.low_sample or not rec.games else MUTED
+    row.addWidget(label(card_comment(rec), 11 if compact else 12, color, wrap=True), 1)
+    if rec.linked_items:
+        row.addWidget(label("联动装", 11, GOLD))
+        linked = IconLabel(controller, "item", rec.linked_items[0].item_id, 20, border_color=GOLD)
+        linked.setToolTip("联动装备 · " + "、".join(i.name for i in rec.linked_items))
+        row.addWidget(linked)
+    return row
 
 
 def swap_badge(rec: ChampSwapRecommendation) -> QLabel:

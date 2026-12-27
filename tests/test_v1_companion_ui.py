@@ -339,7 +339,7 @@ def test_hud_preview_action_badges_backgrounds_and_passthrough(window, app):
     w.settings_button.click()
     w.settings_view.preview_button.click()
     labels = monitor.hud.labels
-    assert [panel.action for panel in labels] == ["★ 首选", "可选", "↻ 重随"]
+    assert [panel.action for panel in labels] == ["★ 闭眼冲", "✦ 不错哟", "↻ 快换掉"]
     assert len({panel.accent for panel in labels}) == 3
     assert all(panel.rate.endswith("%") and panel.tier for panel in labels)
     assert labels[0].delta.startswith("+") and labels[2].delta.startswith("-")

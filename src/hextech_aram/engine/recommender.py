@@ -1,7 +1,7 @@
 """选人、海克斯和局内推荐。所有胜率与分差均使用比例，数据只从仓库读取。"""
 
 from collections import Counter, defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from functools import cache
 from math import isfinite
@@ -17,8 +17,13 @@ from .build import build_advice, hero_tags, prefers_magic
 
 _ROLES = ("Tank", "Fighter", "Mage", "Assassin", "Marksman", "Support")
 _TIERS = ("S+", "S", "A", "B", "C", "D")
-_TIER_CN = dict(zip(_TIERS, ("夯", "强", "稳", "中", "弱", "避")))
+_TIER_CN = dict(zip(_TIERS, ("夯", "猛", "香", "稳", "悬", "逃")))
 _MIN_GAMES = 50
+REROLL_HINT = "这三张有点弱，有骰子就重随换波手气~"
+
+
+def all_reroll(choices: Sequence[AugmentRecommendation]) -> bool:
+    return len(choices) == 3 and all(c.action_label == "建议重随" for c in choices)
 
 
 def smoothed_win_rate(wins: int, games: int, prior_wr: float, k: float = 300) -> float:
@@ -207,26 +212,27 @@ class Recommender:
             tier = ""
             action = "暂无样本"
             if stat is None or not games:
-                reasons = [f"{name}暂无该英雄的分段样本，无法评定强度"]
+                reasons = [f"「{name}」和这位英雄的搭配还是个谜！本分段暂无样本，先不评级~"]
             else:
                 tier = augment_tier(wr, base)
                 action = "建议重随" if round(delta, 10) <= -0.025 or tier == "D" else "可选"
                 score = wr
                 reasons = [
-                    f"{name}共 {games:,} 场，原始胜率 {raw:.2%}，平滑后 {wr:.2%}",
-                    f"相对英雄基准 {base:.2%} 相差 {delta * 100:+.2f} 个百分点",
+                    f"「{name}」陪这位英雄打了 {games:,} 场大乱斗！",
+                    f"原始胜率 {raw:.2%} · 平滑胜率 {wr:.2%}",
+                    f"平滑胜率相对英雄基准 {base:.2%} 变化 {delta * 100:+.2f} 个百分点",
                 ]
                 if strategy == "highroll":
                     prismatic = meta is not None and meta.rarity == "prismatic"
                     score = _highroll_score(stat, wr, base, prismatic)
                     if games < _MIN_GAMES:
-                        reasons.append(f"不足 {_MIN_GAMES} 场，追胡排序分最高按英雄基准计算")
+                        reasons.append(f"还没打满 {_MIN_GAMES} 场，追胡排序分先按英雄基准封顶~")
                     elif score > wr:
-                        reasons.append("娱乐追胡优先考虑正向涨幅" + ("和棱彩上限" if prismatic else ""))
+                        reasons.append("胜率有涨，追胡加分！" + ("棱彩卡还有额外加分哟~" if prismatic else ""))
                 if low:
-                    reasons.append("样本较少，结果波动较大")
+                    reasons.append("样本还少，胜率容易忽上忽下，先当参考哟~")
             if linked:
-                reasons.append("联动装备可选" + "、".join(ref.name for ref in linked))
+                reasons.append("联动装备来助阵啦！试试" + "、".join(ref.name for ref in linked))
             choices.append(AugmentRecommendation(
                 augment_id=aid, score=score, reasons=tuple(reasons), stat=stat,
                 raw_win_rate=raw, smoothed_win_rate=wr, delta_win_rate=delta, games=games,
@@ -238,8 +244,8 @@ class Recommender:
             best = choices[0]
             action = "首选" if round(best.delta_win_rate, 10) >= -0.015 else best.action_label
             reasons = best.reasons
-            if len(choices) == 3 and all(c.action_label == "建议重随" for c in choices):
-                reasons = ("三张整体偏弱，有刷新机会建议重随", *reasons)
+            if all_reroll(choices):
+                reasons = (REROLL_HINT, *reasons)
             choices[0] = replace(best, is_best=True, action_label=action, reasons=reasons)
         return choices
 

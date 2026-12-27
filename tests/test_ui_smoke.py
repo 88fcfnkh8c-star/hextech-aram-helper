@@ -28,9 +28,11 @@ from hextech_aram.config import (
 from hextech_aram.data.repository import DataRepository
 from hextech_aram.data.snapshot import ALL_FILES, ARAMHEX_FILES, STATIC_FILES
 from hextech_aram.data.sync_service import PACKAGE_FORMAT
+from hextech_aram.engine.recommender import REROLL_HINT
 from hextech_aram.monitor import MatchSnapshot
 from hextech_aram.models import BenchChampionInfo, ChampSelectState, LiveMatchState, LivePlayerState
 from hextech_aram.ui.app_controller import AppController
+from hextech_aram.ui.augment_copy import NO_SAMPLE, action_text, card_comment, tier_text
 from hextech_aram.ui.main_window import MainWindow
 from hextech_aram.ui.overlay_window import OverlayWindow
 from hextech_aram.ui.tasks import BackgroundTasks
@@ -437,8 +439,49 @@ def test_overlay_distinguishes_low_and_missing_samples(desktop, monkeypatch):
     stat = replace(c.repo.get_hero_augments(1)[0], games=2, wins=1, win_rate=.5, low_sample=True)
     monkeypatch.setitem(c.repo.bundle.bands["all"].hero_augments, 1, [stat])
     c.set_candidates((stat.augment_id, 1001))
-    text = visible_text(desktop.overlay)
-    assert "低样本" in text and "未评级" in text and "第 2 名" not in text
+    for surface in (desktop.match_view.picker_view, desktop.overlay):
+        text = visible_text(surface)
+        assert "样本不多，像开盲盒~" in text and "第 2 名" not in text
+        assert "？神秘卡" in text and "本分段暂无数据" in text and "神秘盲盒" in text
+
+
+def test_augment_badges_comments_and_reroll_match_both_windows(desktop, monkeypatch):
+    c = desktop.controller
+    c.set_hero(1)
+    picker, overlay = desktop.match_view.picker_view, desktop.overlay
+    ids = (3081, 1002, 1001)
+    c.set_candidates(ids)
+    assert "海克斯小军师" in visible_text(overlay)
+    assert "风暴狂涌" in visible_text(picker) and "风暴狂涌" in visible_text(overlay)
+    assert any(r.action_label == "首选" for r in c.recommendations)
+
+    def check_cards():
+        for surface, alternative in ((picker, "选它"), (overlay, "选这个")):
+            visible_text(surface)
+            assert len(surface.confirm_buttons) == len(c.recommendations)
+            for rec, button in zip(c.recommendations, surface.confirm_buttons):
+                assert button.text() == ("就它啦" if rec.action_label == "首选" else alternative)
+                panel = button.parentWidget()
+                texts = {field.text() for field in panel.findChildren(QLabel) if field.isVisible()}
+                assert {action_text(rec), card_comment(rec), tier_text(rec) or NO_SAMPLE} <= texts
+                assert all(reason in panel.toolTip() for reason in rec.reasons)
+                assert ("联动装" in texts) == bool(rec.linked_items)
+                if rec.linked_items:
+                    linked = next(i for i in panel.findChildren(IconLabel) if i.kind == "item")
+                    assert all(i.name in linked.toolTip() for i in rec.linked_items)
+
+    check_cards()
+    base = c.repo.get_hero_augments(1)[0]
+    weak = [replace(base, augment_id=aid, wins=150, games=700, win_rate=150 / 700) for aid in ids]
+    monkeypatch.setitem(c.repo.bundle.bands["all"].hero_augments, 1, weak)
+    c.set_candidates(ids)
+    assert c.recommendations[0].is_best and all(r.action_label == "建议重随" for r in c.recommendations)
+    check_cards()
+    for surface in (picker, overlay):
+        assert visible_text(surface).count(REROLL_HINT) == 1
+    c.set_candidates(ids[:2])
+    for surface in (picker, overlay):
+        assert REROLL_HINT not in visible_text(surface)
 
 
 def test_selection_and_tier_table_use_same_source_route(desktop):
@@ -574,7 +617,7 @@ def test_real_game_hidden_manual_ocr_and_settlement(desktop, monkeypatch):
     c.hotkeys.actions[0]()
     wait_for(lambda: not c.ocr_busy)
     assert seen == [False] and not w.isVisible() and o.isVisible() and not o.collapsed
-    assert len(c.recommendations) == 3 and "TOP PICK" in visible_text(o)
+    assert len(c.recommendations) == 3 and "★ " in visible_text(o)
     c._apply_snapshot(MatchSnapshot("InProgress"))
     assert o.isVisible()
     c._apply_snapshot(MatchSnapshot("EndOfGame"))
@@ -627,9 +670,20 @@ def test_hidden_empty_manual_ocr_shows_retry_hint(desktop, monkeypatch):
                         lambda *args: c.matcher.match_card_texts(["", "", ""]))
     c.request_ocr("空白截图.png")
     wait_for(lambda: not c.ocr_busy)
-    assert not w.isVisible() and "未识别到海克斯" in visible_text(w.overlay)
+    assert not w.isVisible() and "没瞅见海克斯" in visible_text(w.overlay)
+    assert "主窗口校准" in w.overlay.ocr_feedback.text() and "再试一次" in w.message.text()
     c.demo_draw()
-    assert "未识别到海克斯" not in visible_text(w.overlay)
+    assert "没瞅见海克斯" not in visible_text(w.overlay)
+
+
+def test_ocr_error_keeps_long_diagnostics_in_tooltips(desktop, monkeypatch):
+    c = desktop.controller
+    error = RuntimeError("Windows OCR 服务未响应，请检查本机系统简体中文识别功能。")
+    monkeypatch.setattr(c.tasks, "submit", lambda group, work, done: done(None, error))
+    c.request_ocr("frame.png")
+    for field in (desktop.message, desktop.settings_view.feedback):
+        assert field.text() == "咦，识图卡住啦，试试手动快搜~"
+        assert str(error) in field.toolTip()
 
 
 def test_hide_all_preserves_pending_match_edits(desktop, app):
@@ -711,7 +765,7 @@ def test_all_demo_scenes_and_confirm_from_overlay(desktop):
     click(settings_tab(w, 3).scenarios["balanced"])
     assert not c.champ_advice.weaknesses
     demo_scene(w, 1)
-    assert "海克斯三选一" in visible_text(w) and "TOP PICK" in visible_text(o)
+    assert "海克斯三选一" in visible_text(w) and "★ " in visible_text(o)
     for rarity in ("prismatic", "gold", "silver"):
         w.match_view.picker_view.rarity_combo.setCurrentIndex(w.match_view.picker_view.rarity_combo.findData(rarity))
         click(w.match_view.picker_view.draw_button)
@@ -720,6 +774,7 @@ def test_all_demo_scenes_and_confirm_from_overlay(desktop):
     aid = c.recommendations[0].augment_id
     click(o.confirm_buttons[0])
     assert c.picked_ids == (aid,) and not c.recommendations
+    assert w.message.text() == f"拿下啦！本局已选「{c.repo.get_augment(aid).name}」~"
     demo_scene(w, 2)
     assert c.phase == "InProgress" and c.live_match.player.augment_ids == (aid,)
     assert len(c.live_match.allies) == 4 and len(c.live_match.enemies) == 5
@@ -754,7 +809,7 @@ def test_manual_search_rank_and_remove(desktop):
         field.setText(name)
         assert len(view.confirm_buttons) == i + 1
     assert c.recommendations == ranked and ranked[0].is_best
-    assert "首选" in visible_text(w) and "TOP PICK" in visible_text(w.overlay)
+    assert "★ " in visible_text(w) and "★ " in visible_text(w.overlay)
     click(view.confirm_buttons[0])
     assert c.picked_ids == (ranked[0].augment_id,) and not c.candidate_ids
     assert all(not f.text() for f in view.inputs)
@@ -799,7 +854,8 @@ def test_real_three_card_ocr_updates_ui_and_reaps_worker(desktop, tmp_path, monk
     assert [f.text() for f in desktop.match_view.picker_view.inputs] == names
     assert c.recommendations[0].is_best and len(c.recommendations) == 3
     assert all(name in visible_text(desktop.match_view.picker_view) for name in names)
-    assert "TOP PICK" in visible_text(desktop.overlay)
+    assert "★ " in visible_text(desktop.overlay)
+    assert desktop.message.text() == "叮咚~ 认出 3 / 3 张海克斯啦！"
     worker = c.ocr._process
     assert worker.poll() is None
     desktop.quit_application()

@@ -1,8 +1,8 @@
 {
-  "version": "1.1.1",
-  "notes": "海克斯大乱斗助手 v1.1.1 修复游戏切屏后贴片、迷你浮窗和出装抽屉不再提示的问题。切回游戏时自动恢复置顶，解决旧版定时识别与后台自动扫卡的冲突。",
-  "sha256": "d1b8d3d7de40edf69cab93b9e54b8b2124a6501b7d62e83fc1b84b603feba40c",
-  "size_bytes": 104471678,
-  "download_url": "https://github.com/88fcfnkh8c-star/hextech-aram-helper/releases/download/v1.1.1/HextechAramHelper-v1.1.1-win64.zip",
-  "html_url": "https://github.com/88fcfnkh8c-star/hextech-aram-helper/releases/tag/v1.1.1"
+  "version": "1.1.2",
+  "notes": "海克斯大乱斗助手 v1.1.2 给三卡直贴 HUD、迷你浮窗和主窗口换上了趣味徽章。三选一新增一句话点评和全弱重随提示，窄贴片也能看清动作、梯队和胜率。推荐算法和胜率口径不变。",
+  "sha256": "f298d9b592d977116cb635d442d26af8738b547e4a769f1ced737a53705a7830",
+  "size_bytes": 104474289,
+  "download_url": "https://github.com/88fcfnkh8c-star/hextech-aram-helper/releases/download/v1.1.2/HextechAramHelper-v1.1.2-win64.zip",
+  "html_url": "https://github.com/88fcfnkh8c-star/hextech-aram-helper/releases/tag/v1.1.2"
 }

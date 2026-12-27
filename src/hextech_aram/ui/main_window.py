@@ -491,7 +491,9 @@ class MainWindow(QMainWindow):
 
     def show_notice(self, text):
         self.message.setToolTip(text)
-        self.message.setText(self.message.fontMetrics().elidedText(" ".join(text.split()), Qt.ElideRight, 225))
+        # 通知首行给出操作提示，换行后的诊断信息保留在悬停详情里。
+        summary = " ".join(text.partition("\n")[0].split())
+        self.message.setText(self.message.fontMetrics().elidedText(summary, Qt.ElideRight, 225))
         self.keys.hide()
         self.message.show()
         self._notice_timer.start()

@@ -15,6 +15,7 @@ from ..config import DEFAULT_CARD_TITLE_REGIONS, DEFAULT_OCR_REGIONS, OcrRegion
 from ..models import AugmentRecommendation, DetectedHudCard
 from ..monitor.window_tracker import WindowRect
 from ..ocr.game_scanner import title_regions_for
+from .augment_copy import action_key, action_text, hud_mood, hud_placeholder, tier_text
 from .theme import BAND_NAMES, CYAN, GOLD, MUTED, PURPLE, RED, TEXT, TIER_COLORS, display_hero
 
 _DOCK_GAP = 2
@@ -219,7 +220,7 @@ class _Panel(QWidget):
             self._paint_content(p)
 
 
-_ACTION = {"首选": ("★ 首选", "#FFD581"), "可选": ("可选", CYAN), "建议重随": ("↻ 重随", "#FF789B")}
+_ACTION_COLORS = {"首选": "#FFD581", "可选": CYAN, "建议重随": "#FF789B"}
 
 
 class _CardTagPanel(_Panel):
@@ -228,19 +229,19 @@ class _CardTagPanel(_Panel):
     def set_card(self, rec, name):
         self.name = name
         self.rec = rec
+        action = action_key(rec)
+        self.action = action_text(rec)
+        self.accent = _ACTION_COLORS.get(action, MUTED)
         item = rec.linked_items[0].name if rec and rec.linked_items else ""
         self.item_name = item.strip() if isinstance(item, str) else ""
         self.link = f"联动·{self.item_name}" if self.item_name else ""
         if rec and rec.games:
-            action = rec.action_label or ("首选" if rec.is_best else "可选")
-            self.action, self.accent = _ACTION.get(action, (action, MUTED))
-            self.tier = f"{rec.tier} {rec.tier_cn}".strip()
+            self.tier = tier_text(rec)
             self.rate = f"{rec.smoothed_win_rate:.1%}"
             self.delta = "0.0%" if abs(rec.delta_win_rate) < .0005 else f"{rec.delta_win_rate:+.1%}"
             self.rows = ((f"{action} {self.tier} {self.rate} {self.delta} {name}", self.accent),)
         else:
-            self.action, self.accent = ("暂无样本" if rec else "待识别"), MUTED
-            self.rows = ((self.action, MUTED),)
+            self.rows = ((action, MUTED),)
         if self.link:
             self.rows += ((self.link, GOLD),)
 
@@ -251,61 +252,110 @@ class _CardTagPanel(_Panel):
         p.setPen(QColor(TEXT if color == MUTED else color).lighter(133))
         p.drawText(rect, flags, text)
 
+    def _caption(self, p, rect, text, size, color, align=Qt.AlignHCenter):
+        """极窄时将长名称分两行显示，避免只露出半件装备。"""
+        font = p.font()
+        font.setBold(False)
+        font.setPixelSize(size)
+        metrics = QFontMetrics(font, p.device())
+        if metrics.horizontalAdvance(text) <= rect.width():
+            self._text(p, rect, text, size, color, bold=False, align=align)
+            return
+        split = len(text) // 2
+        lines = (text[:split].rstrip(), text[split:].lstrip())
+        if all(metrics.horizontalAdvance(line) <= rect.width() for line in lines):
+            height = rect.height() // 2
+            for i, line in enumerate(lines):
+                box = QRect(rect.x(), rect.y() + i * height, rect.width(), height)
+                self._text(p, box, line, size, color, bold=False, align=Qt.AlignHCenter)
+
     def _paint_content(self, p):
         w, rec = self.width(), self.rec
         if not rec or not rec.games:
             if self.link:
                 self._text(p, QRect(6, 8, w - 12, 23), self.action, 14, MUTED, align=Qt.AlignHCenter)
-                self._text(p, QRect(6, 32, w - 12, 30), self.link, 11, GOLD, bold=False, align=Qt.AlignRight)
+                self._caption(p, QRect(6, 32, w - 12, 30), self.link, 11, GOLD)
             else:
-                self._text(p, self.rect(), self.action, 14, MUTED, align=Qt.AlignHCenter)
+                self._text(p, self.rect(), hud_placeholder(rec), 14, MUTED, align=Qt.AlignHCenter)
             return
-        if w < 138:
-            left, gap = 4, 3
-            pill_width, tier_width = round(w * .47), round(w * .38)
-        elif w < 190:
-            left, gap, pill_width, tier_width = 5, 3, 60, 46
-        else:
-            left, gap, pill_width, tier_width = 9, 4, 72, 56
-        pill = QRect(left, 8, pill_width, 23)
-        tier = QRect(w - tier_width - left, 8, tier_width, 23)
-        self._pill(p, pill, self.action, self.accent, 11 if w < 138 else 13)
-        self._pill(p, tier, self.tier, TIER_COLORS.get(rec.tier, TEXT), 11 if w < 138 else 12)
-        # 用两位数涨幅、五个全角字选择字号，避免三张贴片因涨幅不同而忽大忽小。
-        font = p.font()
-        font.setBold(True)
 
-        def advance(text, size):
+        font = p.font()
+
+        def advance(text, size, bold=True):
+            font.setBold(bold)
             font.setPixelSize(size)
             return QFontMetrics(font, p.device()).horizontalAdvance(text)
 
-        for rate_size, delta_size, name_size in ((23, 14, 13), (20, 13, 12), (18, 12, 12),
-                                                 (16, 11, 11), (14, 10, 10)):
-            delta_x = left + advance(self.rate, rate_size) + gap
-            if delta_x + advance("+88.8%", delta_size) + gap + 5 * name_size < w - left:
+        if w < 138:
+            left, gap, pill_width, tier_width, action_size, tier_size = 3, 2, 50, 32, 11, 11
+        elif w < 160:
+            left, gap, pill_width, tier_width, action_size, tier_size = 5, 3, 54, 35, 12, 11
+        elif w < 190:
+            left, gap, pill_width, tier_width, action_size, tier_size = 5, 3, 64, 46, 13, 12
+        else:
+            left, gap, pill_width, tier_width, action_size, tier_size = 9, 4, 70, 56, 13, 12
+        available = w - 2 * left
+        middle = available - pill_width - tier_width - 2 * gap
+        # 用两位数涨幅、五个全角字选择字号，避免三张贴片因涨幅不同而忽大忽小。
+        for rate_size, delta_size, name_size in ((23, 14, 13), (20, 13, 12), (18, 12, 12), (16, 11, 11)):
+            rate_width = advance(self.rate, rate_size)
+            delta_width = advance(self.delta, delta_size)
+            spare = available - rate_width - 2 * gap
+            if spare >= max(delta_width, advance("+88.8%", delta_size)) + 5 * name_size:
                 break
-        name_x = delta_x + advance(self.delta, delta_size) + gap
-        spare = w - left - name_x
-        self._text(p, QRect(left, 32, delta_x - left, 30), self.rate, rate_size, TEXT)
-        self._text(p, QRect(delta_x, 32, name_x - delta_x, 30), self.delta, delta_size,
-                   CYAN if rec.delta_win_rate >= 0 else RED)
-        font.setBold(False)
+        spare -= delta_width
         title, color = self.name, MUTED
+        hint, hint_color = hud_mood(rec), MUTED
         if rec.linked_items:
-            hint = QRect(pill.right() + 4, 8, tier.left() - pill.right() - 8, 23)
-            hint_text, hint_color = "联动装", GOLD
-            if self.link and advance(self.link, 11) <= spare:
-                title, color, name_size = self.link, GOLD, 11
-                hint_text, hint_color = self.name, TEXT
-            elif self.item_name and advance(self.item_name, 11) <= spare and advance(hint_text, 11) <= hint.width():
-                # 窄卡将「联动装」与装备名分行，避免只露出半个装备名。
-                title, color, name_size = self.item_name, GOLD, 11
-            if advance(hint_text, 11) <= hint.width():
-                self._text(p, hint, hint_text, 11, hint_color, bold=False, align=Qt.AlignHCenter)
-        if spare >= 2 * name_size:
-            if name_size > 11 and advance(title, name_size) > spare:
-                name_size = 11
-            self._text(p, QRect(name_x, 32, spare, 30), title, name_size, color, bold=False, align=Qt.AlignRight)
+            hint, hint_color = "联动装", GOLD
+            if self.item_name:
+                name_size, color = 11, GOLD
+                if (advance(hint, 11, False) > middle or
+                        (advance(self.link, 11, False) <= spare and advance(self.name, 11, False) <= middle)):
+                    title, hint, hint_color = self.link, self.name, TEXT
+                else:
+                    title = self.item_name
+
+        # 窄卡和长名称独占第三行，优先保住完整的动作、梯队和胜率数据。
+        if name_size > 11 and advance(title, name_size, False) > spare:
+            name_size = 11
+        title_width = advance(title, name_size, False)
+        stacked = title_width > spare
+        if title_width > available:
+            name_size = 10
+        if not stacked:
+            top, pill_height = 8, 23
+            x, y, height = left, 32, 30
+            name_rect = QRect(w - left - spare, y, spare, height)
+        else:
+            sizes = ((13, 10), (10, 10))
+            if advance(title, name_size, False) > available:
+                top, pill_height = 4, 16
+                y, height = 20, 17
+                name_rect = QRect(left, 37, available, 26)
+            else:
+                top, pill_height = 5, 19
+                y, height = 25, 21
+                name_rect = QRect(left, 47, available, 16)
+                sizes = ((16, 12), (14, 11), *sizes)
+            for rate_size, delta_size in sizes:
+                rate_width = advance(self.rate, rate_size)
+                delta_width = advance(self.delta, delta_size)
+                if rate_width + gap + delta_width <= available:
+                    break
+            x = (w - rate_width - gap - delta_width) // 2
+
+        pill = QRect(left, top, pill_width, pill_height)
+        tier = QRect(w - tier_width - left, top, tier_width, pill_height)
+        self._pill(p, pill, self.action, self.accent, action_size)
+        self._pill(p, tier, self.tier, TIER_COLORS.get(rec.tier, TEXT), tier_size)
+        if hint and advance(hint, 11, False) <= middle:
+            self._text(p, QRect(left + pill_width + gap, top, middle, pill_height), hint, 11, hint_color,
+                       bold=False, align=Qt.AlignHCenter)
+        self._text(p, QRect(x, y, rate_width, height), self.rate, rate_size, TEXT)
+        self._text(p, QRect(x + rate_width + gap, y, delta_width, height), self.delta, delta_size,
+                   CYAN if rec.delta_win_rate >= 0 else RED)
+        self._caption(p, name_rect, title, name_size, color, Qt.AlignHCenter if stacked else Qt.AlignRight)
 
 
 def threat_tags(threats):

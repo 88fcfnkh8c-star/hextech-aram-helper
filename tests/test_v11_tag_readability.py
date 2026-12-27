@@ -18,6 +18,8 @@ from hextech_aram.ui.theme import apply_theme
 
 REC = AugmentRecommendation(1, .54, games=700, smoothed_win_rate=.62, delta_win_rate=.114,
                             action_label="首选", tier="S+", tier_cn="夯")
+UNKNOWN = AugmentRecommendation(2, 0, action_label="暂无样本", low_sample=True)
+LONG_ITEM = SimpleNamespace(name="多米尼克领主的致意")
 
 
 @pytest.fixture
@@ -46,6 +48,52 @@ def test_transparent_tag_has_no_gap_under_light_band(panel):
     for x in (11, 104, 196):
         assert [image.pixelColor(x, y).alpha() for y in range(6)] == [255, 255, 255, 112, 112, 112]
     assert image.pixelColor(0, 0).alpha() == 0
+
+
+@pytest.mark.parametrize("rec, badge, mood", [
+    (REC, "★ 闭眼冲", "天胡！"),
+    (replace(REC, tier="S", tier_cn="猛", delta_win_rate=.04), "★ 就选它", "超搭~"),
+    (replace(REC, action_label="可选", tier="A", tier_cn="香", delta_win_rate=.01), "✦ 不错哟", "超搭~"),
+    (replace(REC, action_label="可选", tier="B", tier_cn="稳", delta_win_rate=0), "✦ 稳稳拿", "稳哒~"),
+    (replace(REC, action_label="可选", tier="C", tier_cn="悬", delta_win_rate=-.02), "✦ 稳稳拿", "小心哟"),
+    (replace(REC, action_label="建议重随", tier="D", tier_cn="逃", delta_win_rate=-.12), "↻ 快换掉", "快溜~"),
+    (replace(REC, low_sample=True, smoothed_win_rate=1, delta_win_rate=1), "★ 闭眼冲", "开盲盒"),
+    (replace(REC, linked_items=(LONG_ITEM,)), "★ 闭眼冲", "联动装"),
+    (replace(UNKNOWN, linked_items=(LONG_ITEM,)), "？神秘卡", ""),
+    (UNKNOWN, "？神秘卡", "？神秘盲盒"),
+    (None, "…瞅瞅看", "…正在瞅卡"),
+])
+def test_complete_text_without_overlap_at_every_hud_width(panel, monkeypatch, rec, badge, mood):
+    name = "属性叠属性叠属性！"
+    panel.set_card(rec, name)
+    assert panel.action == badge
+    draws = []
+    draw = panel._text
+
+    def record(painter, rect, text, *args, **kwargs):
+        draw(painter, rect, text, *args, **kwargs)
+        metrics = painter.fontMetrics()
+        assert metrics.elidedText(text, Qt.ElideRight, rect.width()) == text
+        flags = kwargs.get("align", Qt.AlignLeft) | Qt.AlignVCenter
+        assert rect.contains(metrics.boundingRect(rect, flags, text))
+        assert panel.rect().contains(rect)
+        assert not any(rect.intersects(other) for _, other in draws)
+        draws.append((text, rect))
+
+    monkeypatch.setattr(panel, "_text", record)
+    for width in range(90, 241):
+        draws.clear()
+        _render(panel, width)
+        lines = [text for text, _ in draws]
+        if rec is None or (not rec.games and not rec.linked_items):
+            assert lines == [mood]
+            continue
+        assert badge in lines
+        if rec.games:
+            assert {panel.tier, panel.rate, panel.delta} <= set(lines)
+            if width >= 166:
+                assert mood in lines
+        assert (LONG_ITEM.name if rec.linked_items else name) in "".join(lines)
 
 
 @pytest.mark.parametrize("name", ["弹跳蜜蜂", "战争交响乐", "嗡嗡怪兽"])

@@ -6,11 +6,14 @@ from PySide6.QtWidgets import (
     QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
+from ...engine.recommender import all_reroll
 from ...models import AugmentRecommendation
 from ...ocr.augment_matcher import normalize_text
+from ..augment_copy import NO_SAMPLE, action_key, confirm_text, tier_text
 from ..theme import (
-    AMBER, BORDER, CYAN, GOLD, MUTED, RARITY_COLORS, RARITY_NAMES, RED, TEXT, TIER_COLORS,
-    IconLabel, augment_effect, badge, button, card, clear_layout, display_hero, label,
+    BORDER, CYAN, GOLD, MUTED, RARITY_COLORS, RARITY_NAMES, RED, TEXT, TIER_COLORS, IconLabel,
+    augment_badge, augment_comment, augment_effect, badge, button, card, clear_layout, display_hero,
+    label, reroll_banner,
 )
 
 
@@ -73,7 +76,6 @@ class AugmentPickerView(QWidget):
         self._editing = False
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(6)
         self._wide = False
         self.quick = card()
         self.quick.hide()
@@ -115,8 +117,9 @@ class AugmentPickerView(QWidget):
         self.picked_layout = QGridLayout()
         editor.addLayout(self.picked_layout)
 
+        self.reroll_hint = reroll_banner()
+        root.addWidget(self.reroll_hint)
         self.cards = QBoxLayout(QBoxLayout.TopToBottom)
-        self.cards.setSpacing(6)
         self.confirm_buttons: list[QPushButton] = []
         root.addLayout(self.cards)
 
@@ -129,7 +132,7 @@ class AugmentPickerView(QWidget):
         self.rarity_combo.addItem("全部稀有度", None)
         for key in ("prismatic", "gold", "silver"):
             self.rarity_combo.addItem(RARITY_NAMES[key], key)
-        self.draw_button = button("重新抽取")
+        self.draw_button = button("再抽一轮")
         self.draw_button.clicked.connect(lambda: controller.demo_draw(self.rarity_combo.currentData()))
         draw.addWidget(self.rarity_combo)
         draw.addWidget(self.draw_button)
@@ -213,79 +216,75 @@ class AugmentPickerView(QWidget):
                     field.setText(meta.name if meta else "")
         clear_layout(self.cards)
         self.confirm_buttons.clear()
+        self.reroll_hint.setVisible(all_reroll(c.recommendations))
+        # 从局内切回三选一时，战况和出装仍在下方。窄窗把点评并入胜率行。
+        compact = c.live_match is not None and not self._wide
+        gap = 3 if compact else 6
+        self.layout().setSpacing(gap)
+        self.cards.setSpacing(gap)
         for rec in c.recommendations:
-            self.cards.addWidget(self._choice(rec), 1)
+            self.cards.addWidget(self._choice(rec, compact), 1)
 
-    def _choice(self, rec: AugmentRecommendation):
+    def _choice(self, rec: AugmentRecommendation, compact: bool):
         c = self.controller
         meta = c.repo.get_augment(rec.augment_id)
         slot = "左中右"[c.card_slots.index(rec.augment_id)]
-        preferred = rec.action_label == "首选"
-        action, color = {
-            "首选": ("★ 首选", GOLD),
-            "可选": ("可选", CYAN),
-            "建议重随": ("↻ 重随", RED),
-        }.get(rec.action_label, ("未评级", MUTED))
+        preferred = action_key(rec) == "首选"
         panel = card(preferred)
-        panel.setMinimumHeight(112 if self._wide else 74)
         detail = "\n".join(rec.reasons)
         if meta:
             detail += "\n" + augment_effect(meta)
         panel.setToolTip(detail)
         layout = QHBoxLayout(panel)
-        layout.setContentsMargins(5, 6, 8, 6)
-        layout.setSpacing(7)
+        inset = 2 if compact else 4
+        layout.setContentsMargins(5, inset, 7, inset)
+        layout.setSpacing(4 if compact else 6)
         layout.addWidget(_ribbon(meta.rarity if meta else None))
-        icon = IconLabel(c, "augment", rec.augment_id, 32,
+        icon = IconLabel(c, "augment", rec.augment_id, 24 if compact else 32,
                          border_color=RARITY_COLORS[meta.rarity] if meta else BORDER)
         icon.setToolTip(detail)
-        if not self._wide:
-            layout.addWidget(icon)
         body = QVBoxLayout()
-        body.setSpacing(3)
-        layout.addLayout(body, 1)
+        body.setSpacing(3 if self._wide else 1)
         title = QHBoxLayout()
-        title.setSpacing(5)
-        if self._wide:
-            title.addWidget(icon)
+        title.setSpacing(4)
+        (title if self._wide or compact else layout).addWidget(icon)
+        layout.addLayout(body, 1)
         title.addWidget(label(slot, 12, MUTED, True))
         name = meta.name if meta else f"海克斯 {rec.augment_id}"
         title.addWidget(label(name, 13, TEXT, True, True), 1)
         body.addLayout(title)
         metrics = QHBoxLayout()
         metrics.setSpacing(5)
-        value = f"{rec.smoothed_win_rate:.1%}" if rec.games else "—"
-        rate = label(value, 20, GOLD if preferred else TEXT, True)
-        rate.setToolTip(f"平滑胜率 · {rec.games:,} 场\n{detail}")
-        metrics.addWidget(rate)
         if rec.games:
-            delta = label(f"ΔWR {rec.delta_win_rate:+.1%}", 12, CYAN if rec.delta_win_rate >= 0 else RED, True)
+            rate = label(f"{rec.smoothed_win_rate:.1%}", 16 if compact else 20, GOLD if preferred else TEXT, True)
+            rate.setToolTip(f"平滑胜率 · {rec.games:,} 场\n{detail}")
+            metrics.addWidget(rate)
+            change = f"{rec.delta_win_rate:+.1%}"
+            delta = label(change if compact else f"ΔWR {change}", 12, CYAN if rec.delta_win_rate >= 0 else RED, True)
+            delta.setToolTip("ΔWR · 相对英雄基准胜率的变化")
             metrics.addWidget(delta)
-            metrics.addWidget(badge(rec.tier, TIER_COLORS[rec.tier]))
-        metrics.addStretch()
+            (title if compact else metrics).addWidget(badge(tier_text(rec), TIER_COLORS[rec.tier]))
+        else:
+            metrics.addWidget(label(NO_SAMPLE, 12, MUTED))
         body.addLayout(metrics)
+        if compact:
+            metrics.addLayout(augment_comment(c, rec, compact=True), 1)
+        else:
+            metrics.addStretch()
+            body.addLayout(augment_comment(c, rec))
         if self._wide:
             actions = QHBoxLayout()
             body.addLayout(actions)
         else:
             actions = title
-        tag = badge(action, color)
+        tag = augment_badge(rec)
         tag.setToolTip(detail)
         actions.addWidget(tag)
-        extra = actions if self._wide else metrics
-        if rec.linked_items:
-            item = rec.linked_items[0]
-            extra.addWidget(label("联动", 11, GOLD))
-            linked = IconLabel(c, "item", item.item_id, 20, border_color=GOLD)
-            linked.setToolTip("联动装备 · " + "、".join(i.name for i in rec.linked_items))
-            extra.addWidget(linked)
-        elif rec.low_sample:
-            extra.addWidget(label("低样本" if rec.games else "无样本", 11, AMBER))
         if self._wide:
             actions.addStretch()
-        confirm = button("已选", "primary" if preferred else "")
+        confirm = button(confirm_text(rec), "primary" if preferred else "")
         confirm.setStyleSheet("padding:1px 6px; font-size:12px;")
-        confirm.setToolTip(f"确认选择「{name}」，同步更新本局出装")
+        confirm.setToolTip(f"记下「{name}」，这就更新本局出装~")
         confirm.clicked.connect(lambda: c.confirm_pick(rec.augment_id))
         self.confirm_buttons.append(confirm)
         actions.addWidget(confirm)

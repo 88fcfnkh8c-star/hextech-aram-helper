@@ -96,6 +96,7 @@ class SettingsView(QWidget):
 
     def _notice(self, text):
         self.feedback.setToolTip(text)
+        text = text.partition("\n")[0]
         self.feedback.setText(_feedback(text if len(text) <= 48 else text[:46] + "…"))
 
     def _demo(self):

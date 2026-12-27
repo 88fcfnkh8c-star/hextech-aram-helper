@@ -354,7 +354,7 @@ class HudMonitor(QObject):
                 # 失焦或窗口移动后才返回的异常同样使本局旧卡失效。
                 self._ocr_failed()
                 self._retry_at = monotonic() + 15
-                c.notice.emit(f"自动识别暂不可用，稍后重试。{error}")
+                c.notice.emit(f"自动识图卡住啦，稍后再试~\n{error}")
                 return
             if self._scanner is not scanner:
                 return

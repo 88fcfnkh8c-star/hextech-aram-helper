@@ -28,6 +28,7 @@ from ..storage import MatchStore
 from ..updater import (
     AppUpdater, ReleaseInfo, UpdateError, is_newer_version, launch_updater_script, local_update_checksum,
 )
+from .augment_copy import ocr_notice
 from .hotkeys import GlobalHotkeys
 from .tasks import BackgroundTasks, diagnostic_checks, recognize_cards
 
@@ -465,7 +466,7 @@ class AppController(QObject):
         if (not self.identity_unconfirmed and aid in self.candidate_ids and aid not in self.picked_ids
                 and self._set_picks((*self.picked_ids, aid), manual=True)):
             self.set_candidates(())
-            self.notice.emit(f"本局已选 · {self.repo.get_augment(aid).name}")
+            self.notice.emit(f"拿下啦！本局已选「{self.repo.get_augment(aid).name}」~")
 
     def remove_pick(self, aid):
         self._set_picks(tuple(i for i in self.picked_ids if i != aid), manual=True)
@@ -621,7 +622,7 @@ class AppController(QObject):
                 # 手工候选可能已更改，但本局旧贴片仍需撤销。其它对局的失败不能影响当前结果。
                 if not self.closed and generation[1:] == context()[1:] and matcher is self.matcher:
                     self.ocr_failed.emit()
-                    self.notice.emit(f"识别失败，可手动搜索。{error}")
+                    self.notice.emit(f"咦，识图卡住啦，试试手动快搜~\n{error}")
                 return
             if matches is None or generation != context() or matcher is not self.matcher:
                 return
@@ -638,8 +639,7 @@ class AppController(QObject):
             self.ocr_finished.emit(matches)
             if show_overlay and self.main_window_hidden:
                 self.show_overlay_requested.emit()
-            tip = "，请手动核对" if count < 3 or any(m.low_confidence for m in matches) else ""
-            self.notice.emit(f"已识别 {count} / 3 张海克斯{tip}")
+            self.notice.emit(ocr_notice(count, count < 3 or any(m.low_confidence for m in matches)))
 
         def submit():
             def work():
