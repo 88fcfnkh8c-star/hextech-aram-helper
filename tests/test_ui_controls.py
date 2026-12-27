@@ -2,6 +2,7 @@
 
 import ctypes
 import os
+from dataclasses import replace
 from threading import current_thread, main_thread
 from time import monotonic
 from ctypes import wintypes
@@ -455,8 +456,8 @@ def test_disconnected_manual_pick_remove_clear_never_touch_last_result(controlle
     monkeypatch.setattr(flow.live, "poll_once", lambda: None)
     c._apply_snapshot(flow.poll_once())
     assert c.phase == "Disconnected" and not c.last_record
-    replace = Mock(wraps=flow.replace_augments)
-    monkeypatch.setattr(flow, "replace_augments", replace)
+    replace = Mock(wraps=flow.try_replace_augments)
+    monkeypatch.setattr(flow, "try_replace_augments", replace)
     for aid in (1002, 1048):
         c.set_candidates([aid])
         c.confirm_pick(aid)
@@ -464,6 +465,71 @@ def test_disconnected_manual_pick_remove_clear_never_touch_last_result(controlle
     c.clear_picks()
     assert not c.picked_ids and c.store.get_match("771") == saved
     replace.assert_not_called()
+
+
+def test_pick_rejected_before_unconfirmed_snapshot_reaches_gui(controller, monkeypatch):
+    c, flow = controller, controller.orchestrator
+    live = LiveMatchState(LivePlayerState(22, "同名#我"), game_id="991")
+    monkeypatch.setattr(window_tracker, "find_lol_client_window", lambda: None)
+    monkeypatch.setattr(flow.lcu, "get_gameflow_phase", lambda: "InProgress")
+    monkeypatch.setattr(flow.live, "poll_once", Mock(side_effect=[live, None, live]))
+    flow.live.received_data = True
+    c._apply_snapshot(flow.poll_once())
+    c.set_candidates([1002])
+    consumed, changed, notices = Mock(), Mock(), []
+    c.offer_consumed.connect(consumed)
+    c.picks_changed.connect(changed)
+    c.notice.connect(notices.append)
+
+    # 工作线程已失去身份确认，主线程仍显示上一帧。手动控制快照交付顺序。
+    pending = []
+    monkeypatch.setattr(c.tasks, "submit", lambda group, work, done: pending.append((done, work())))
+    c._poll()
+    done, snapshot = pending.pop()
+    assert snapshot.identity_unconfirmed and not c.identity_unconfirmed
+    c.confirm_pick(1002)
+    assert not c.picked_ids and c.candidate_ids == (1002,) and not c._consumed_offer
+    consumed.assert_not_called()
+    changed.assert_not_called()
+    assert not notices
+    done(snapshot, None)
+    assert c.identity_unconfirmed and not c.picked_ids
+
+    c._apply_snapshot(flow.poll_once())
+    c.confirm_pick(1002)
+    assert c.picked_ids == (1002,) and not c.has_offer
+    consumed.assert_called_once()
+    changed.assert_called_once()
+    assert len(notices) == 1 and "拿下" in notices[0]
+
+
+@pytest.mark.parametrize("delivery", ["queued_disconnect", "disconnected", "queued_reconnect"])
+def test_pick_between_polls_survives_same_game_reconnect(controller, monkeypatch, delivery):
+    c, flow = controller, controller.orchestrator
+    live = LiveMatchState(LivePlayerState(22), elapsed_seconds=70, game_id="991")
+    monkeypatch.setattr(window_tracker, "find_lol_game_window", lambda: None)
+    monkeypatch.setattr(window_tracker, "find_lol_client_window", lambda: None)
+    monkeypatch.setattr(flow.lcu, "get_gameflow_phase", Mock(side_effect=["InProgress", None, "Reconnect"]))
+    monkeypatch.setattr(flow.live, "poll_once", Mock(side_effect=[live, None, live]))
+    c._apply_snapshot(flow.poll_once())
+    c.set_candidates([1002], automatic=True)
+    pending = []
+    monkeypatch.setattr(c.tasks, "submit", lambda group, work, done: pending.append((done, work())))
+    for phase in ("Disconnected", "InProgress"):
+        c._poll()
+        done, snapshot = pending.pop()
+        if (phase, delivery) in (("Disconnected", "queued_disconnect"), ("InProgress", "queued_reconnect")):
+            c.confirm_pick(1002)
+        done(snapshot, None)
+        assert c.phase == phase and c._match_id == "991"
+        if phase == "Disconnected" and delivery == "disconnected":
+            c.confirm_pick(1002)
+    assert not c.has_offer and c.picked_ids == c.live_match.player.augment_ids == (1002,)
+    c._apply_snapshot(MatchSnapshot("Disconnected", match_id="991", picked_augment_ids=(1002,),
+                                    identity_unconfirmed=True))
+    c.set_candidates([1048])
+    c.confirm_pick(1048)
+    assert c.picked_ids == (1002,)
 
 
 def test_manual_edits_commit_before_shutdown_while_poll_is_blocked(controller, monkeypatch):
@@ -558,6 +624,68 @@ def test_hidden_ocr_respects_manual_show_and_hide_while_busy(controller, monkeyp
     assert show.call_count == 2 and not c.recommendations
 
 
+@pytest.mark.parametrize("source", ["cards", "titles", "crop", "file_lines", "manual_edit", "new_game"])
+def test_snapshot_sync_rematches_raw_f8_text_once_in_current_context(controller, monkeypatch, tmp_path, source):
+    from PIL import Image
+    from hextech_aram.ocr import AugmentMatcher, OcrLine
+    from hextech_aram.ui import app_controller, tasks
+
+    c = controller
+    c.main_window_hidden = True
+    c._apply_snapshot(MatchSnapshot("InProgress"))
+    monkeypatch.setattr(app_controller, "find_lol_game_window", lambda: None)
+    monkeypatch.setattr(app_controller, "QTimer", Mock(singleShot=lambda delay, owner, submit: submit()))
+    pending = []
+    monkeypatch.setattr(c.tasks, "submit", lambda group, work, done: pending.append((work, done)))
+    frame = Image.new("L", (1920, 1080))
+    capture = Mock(return_value=frame)
+    monkeypatch.setattr(tasks, "capture_screen", capture)
+    path = None
+    # 新词不在旧词典里。重复匹配旧结果的规范名无法恢复这张卡。
+    names = ["蘑菇快递员", "暴击律动", "虚幻武器"]
+    texts = names.copy()
+    engine = Mock(spec=["recognize_image"])
+    if source in ("titles", "crop"):
+        texts[0] = ""
+        engine = Mock()
+        engine.recognize_lines.return_value = [OcrLine(name, x, 87, 80, 20)
+                                               for x, name in zip((258, 613, 968), names)]
+        engine.recognize_cards_fast.return_value = [names[0] if source == "crop" else ""]
+    elif source == "file_lines":
+        path = tmp_path / "三行.png"
+        frame.save(path)
+        texts = ["", "", "", "\n".join(names)]
+    engine.recognize_image.side_effect = texts
+    monkeypatch.setattr(c, "ocr", engine)
+    finished, notices, shown = [], [], Mock()
+    c.ocr_finished.connect(finished.append)
+    c.notice.connect(notices.append)
+    c.show_overlay_requested.connect(shown)
+    c.request_ocr(path)
+    work, done = pending.pop()
+    result = work()
+    assert not result[0].recognized
+    updated = AugmentMatcher(c.repo.get_all_augments(), extra_names=names[:1])
+    c._publish_snapshot(replace(c.repo.snapshot, matcher=updated))
+    if source == "manual_edit":
+        c.set_candidates([1133])
+    elif source == "new_game":
+        c._apply_snapshot(MatchSnapshot("InProgress", game_generation=1))
+    done(result, None)
+    assert not c.ocr_busy and capture.call_count == int(path is None)
+    assert engine.recognize_image.call_count == len(texts)
+    if source in ("titles", "crop"):
+        assert engine.recognize_lines.call_count == engine.recognize_cards_fast.call_count == 1
+    if source in ("manual_edit", "new_game"):
+        assert not finished and not shown.called
+        assert c.candidate_ids == ((1133,) if source == "manual_edit" else ())
+    else:
+        assert len(finished) == 1 and [s.name for s in finished[0]] == names
+        assert names[0] in notices[-1] and c.candidate_slots[0].known_untracked
+        assert c.card_slots == (None, 1328, 1029) and c.candidate_origin == "f8"
+        shown.assert_called_once_with()
+
+
 def test_hud_scan_takes_priority_over_legacy_timer(controller, monkeypatch):
     c = controller
     c._apply_snapshot(MatchSnapshot("InProgress"))
@@ -573,6 +701,71 @@ def test_hud_scan_takes_priority_over_legacy_timer(controller, monkeypatch):
     c.hud_paused = True
     c._auto_timer.timeout.emit()
     request.assert_called_once()
+
+
+def test_legacy_auto_ocr_can_refresh_an_all_untracked_offer(controller, monkeypatch):
+    from hextech_aram.ui import app_controller
+
+    c = controller
+    c._apply_snapshot(MatchSnapshot("InProgress"))
+    c.settings.auto_ocr, c.settings.hud_auto_scan = True, False
+    monkeypatch.setattr(app_controller, "QGuiApplication", Mock(focusWindow=lambda: None))
+    monkeypatch.setattr(app_controller, "find_lol_game_window", lambda: (22, WindowRect(0, 0, 1280, 720), True))
+    monkeypatch.setattr(app_controller, "QTimer", Mock(singleShot=lambda delay, owner, submit: submit()))
+    pending, notices = [], []
+    monkeypatch.setattr(c.tasks, "submit", lambda group, work, done: pending.append(done))
+    c.notice.connect(notices.append)
+
+    def poll(matches):
+        c._auto_ocr()
+        assert c.ocr_busy and len(pending) == 1
+        pending.pop()(matches, None)
+        assert not c.ocr_busy
+
+    extras = c.matcher.match_card_texts(["心灵净化", "卡皮巴拉空投", "？？？"])
+    assert all(m.known_untracked for m in extras)
+    poll(extras)
+    assert c.candidate_origin == "legacy" and c.has_offer and not c.candidate_ids
+    poll(extras)
+    assert len(notices) == 1
+    ids = (1001, 1002, 1048)
+    poll(c._matches_for_ids(ids))
+    assert c.candidate_ids == ids and c.candidate_origin == "legacy" and len(notices) == 2
+    c._auto_ocr()
+    assert not pending and not c.ocr_busy
+
+
+@pytest.mark.parametrize("source", ["game", "assistant", "tray", "viewer", "absent", "tiny", "closed", "switched"])
+def test_manual_f8_uses_relevant_game_rect_or_primary_screen(controller, monkeypatch, source):
+    from PIL import Image
+    from hextech_aram.ui import app_controller, tasks
+
+    rect = WindowRect(-1920, 40, 1280, 720)
+    initial = (22, rect, source == "game")
+    if source == "absent":
+        initial = None
+    if source == "tiny":
+        initial = (22, WindowRect(0, 0, 319, 180), True)
+    moved = WindowRect(-1680, 100, 1600, 900)
+    latest = None if source == "closed" else (33 if source == "switched" else 22, moved, source == "game")
+    monkeypatch.setattr(app_controller, "find_lol_game_window", lambda: initial)
+    monkeypatch.setattr(app_controller, "QGuiApplication",
+                        Mock(focusWindow=lambda: object() if source in ("assistant", "closed", "switched") else None))
+    monkeypatch.setattr(app_controller, "is_assistant_foreground", lambda: source == "tray")
+    monkeypatch.setattr(window_tracker, "find_lol_game_window", lambda: latest)
+    monkeypatch.setattr(app_controller, "QTimer", Mock(singleShot=lambda delay, owner, submit: submit()))
+    monkeypatch.setattr(controller.tasks, "submit", lambda group, work, done: done(work(), None))
+    capture = Mock(return_value=Image.new("L", (1600, 900)))
+    monkeypatch.setattr(tasks, "capture_screen", capture)
+    monkeypatch.setattr(controller.ocr, "recognize_image", Mock(side_effect=["尖端发明家", "泰坦的坚决", "珠光护手"]))
+    states = []
+    controller.capturing.connect(states.append)
+    controller.request_ocr()
+    if source in ("game", "assistant", "tray"):
+        capture.assert_called_once_with(moved)
+    else:
+        capture.assert_called_once_with()
+    assert states == [True, False] and len(controller.candidate_ids) == 3
 
 
 @pytest.mark.parametrize("change", ["lost", "switched", "closed", "moved", "disabled", "invalid",
@@ -705,6 +898,31 @@ def test_full_card_calibrator_centers_ultrawide_without_overwriting_defaults(app
     assert dialog.regions == custom
     dialog.accept()
     controller.set_regions.assert_called_with(custom)
+
+
+def test_full_card_calibrator_shares_game_capture_coordinates(app, monkeypatch):
+    from PySide6.QtCore import QRect
+    from hextech_aram.ocr.game_scanner import card_regions_for
+    from hextech_aram.ui import game_hud
+
+    screen = Mock(geometry=lambda: QRect(-3440, 0, 2293, 960), devicePixelRatio=lambda: 1.5,
+                  availableGeometry=lambda: QRect(-3440, 0, 2293, 920))
+    monkeypatch.setattr(game_hud, "QGuiApplication", Mock(screens=lambda: [screen]))
+    rect = WindowRect(-3140, 120, 2520, 1080)
+    game = Mock(return_value=(22, rect, False))
+    monkeypatch.setattr(window_tracker, "find_lol_game_window", game)
+    c = Mock(settings=AppSettings())
+    dialog = RegionCalibrator(c)
+    assert dialog.geometry() == QRect(-3240, 80, 1680, 720)
+    assert tuple(dialog.regions) == card_regions_for(rect.width, rect.height, c.settings.ocr_regions)
+    assert dialog.card_rect(0).left() == pytest.approx(200 + .232 * 1280)
+    dialog.accept()
+    c.set_regions.assert_called_once_with(DEFAULT_OCR_REGIONS)
+    for unavailable in (None, (22, WindowRect(0, 0, 500, 179), True)):
+        game.return_value = unavailable
+        fallback = RegionCalibrator(c)
+        assert fallback.geometry() == app.primaryScreen().geometry()
+        fallback.reject()
 
 
 @pytest.mark.parametrize("enter", [True, False], ids=["enter", "button"])

@@ -65,6 +65,14 @@ def deduplicate_matches(matches: list[AugmentMatch]) -> list[AugmentMatch]:
     return unique
 
 
+def is_partial_title(short: AugmentMatch, complete: AugmentMatch) -> bool:
+    """整行和整段完全命中的分差只有 0.01，不能让断行片段覆盖完整标题。"""
+    if not short.recognized or complete.score < .99:
+        return False
+    part, whole = normalize_text(short.name), normalize_text(complete.name)
+    return bool(part) and part != whole and part in whole
+
+
 def _score(name: str, text: str, lines: set[str]) -> float:
     if text == name:
         return 1.0
@@ -95,17 +103,49 @@ class AugmentMatcher:
         ]
         # 补充名只用于 OCR，不进入需要统计 ID 的手动搜索和推荐。
         tracked = {name for name, _, _ in self._entries}
+        self._short_titles = {name: aug for name, _, aug in self._entries if len(name) == 2}
         self._extra_names: dict[str, str] = {}
+        self._symbols: dict[str, str] = {}
         for label in extra_names:
             name = normalize_text(label)
             if name and name not in tracked:
                 self._extra_names.setdefault(name, label.strip())
+            elif _display_form(label) == "???":
+                # loader 已核对 1424 的来源。标点不能参与子串、模糊或跨行匹配。
+                self._symbols["???"] = label.strip()
+        self._titles = tracked | self._extra_names.keys()
+
+    def may_wrap(self, match: AugmentMatch) -> bool:
+        """已命中的一行仍可能是较长卡名的一部分。"""
+        part = normalize_text(match.name)
+        return bool(part) and any(part != name and part in name for name in self._titles)
+
+    def _title_lines(self, text: str) -> set[str]:
+        """完整的相邻两行与单行同分，允许断行另一侧夹带角标或说明。"""
+        rows = [normalize_text(line) for line in text.splitlines()]
+        lines = set(rows)
+        for a, b in zip(rows, rows[1:]):
+            if not a or not b:
+                continue
+            pair = a + b
+            if pair in self._titles:
+                lines.add(pair)
+            elif a in self._titles or b in self._titles:
+                # 只延伸同一断行处的精确片段，不抬高说明中其他名称的分数。
+                lines.update(name for name in self._titles
+                             if (name.startswith(a) and pair.startswith(name))
+                             or (name.endswith(b) and pair.endswith(name)))
+        return lines
 
     def match(self, text: str) -> AugmentMatch:
         clean = normalize_text(text)
         if not clean:
+            if len(text.strip().splitlines()) == 1 and (label := self._symbols.get(_display_form(text))):
+                return AugmentMatch(score=1., known_untracked=True, matched_name=label)
             return AugmentMatch()
-        lines = {normalize_text(line) for line in text.splitlines()}
+        if label := self._extra_names.get(clean):
+            return AugmentMatch(score=1., known_untracked=True, matched_name=label)
+        lines = self._title_lines(text)
         display = _display_form(text)
         chars = set(clean)
         best_rank = (0.0, 0, 0)
@@ -119,7 +159,7 @@ class AugmentMatcher:
             if score >= 0.60 and rank > best_rank:
                 best_rank = rank
                 best = AugmentMatch(meta, score, matched_name=meta.name)
-        if not best.low_confidence:
+        if not best.low_confidence and not any(name in self._extra_names for name in lines):
             return best
 
         # 词库包含其他模式的名称。只接受完整出现的补充名，避免模糊猜测触发 HUD。
@@ -128,8 +168,28 @@ class AugmentMatcher:
              for name, label in self._extra_names.items() if name in clean),
             default=(0.0, 0, ""),
         )
-        if score > best.score:
-            return AugmentMatch(score=score, known_untracked=True, matched_name=label)
+        extra = AugmentMatch(score=score, known_untracked=True, matched_name=label)
+        if score > best.score or is_partial_title(best, extra):
+            return extra
+        return best
+
+    def match_title(self, text: str) -> AugmentMatch:
+        """仅供已定位的标题行使用。整卡说明仍走保守的 match。"""
+        best = self.match(text)
+        if best.score == 1. or len(text.strip().splitlines()) != 1:
+            return best
+        clean = normalize_text(text)
+        if len(clean) == 3:
+            edges = {clean[:2], clean[1:]} & self._short_titles.keys()
+            if len(edges) == 1:
+                aug = self._short_titles[edges.pop()]
+                return AugmentMatch(aug, .90, matched_name=aug.name)
+        elif len(clean) >= 4:
+            # 只纠正唯一的等长单字替换；与统计名或另一补充名有歧义则放弃。
+            near = [name for name in self._titles if len(name) == len(clean)
+                    and sum(a != b for a, b in zip(name, clean)) == 1]
+            if len(near) == 1 and (label := self._extra_names.get(near[0])):
+                return AugmentMatch(score=.90, known_untracked=True, matched_name=label)
         return best
 
     def match_card_texts(self, card_texts: list[str]) -> list[AugmentMatch]:

@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 import zlib
 from collections.abc import Callable
@@ -41,6 +42,12 @@ _MAX_CHECKSUM_BYTES = 16384
 _VERSION = re.compile(
     r"[vV]?([0-9]+(?:\.[0-9]+)*)(?:-([a-zA-Z0-9.-]+)|([a-zA-Z][a-zA-Z0-9.-]*))?"
     r"(?:\+[a-zA-Z0-9.-]+)?"
+)
+# 两种常见命名分别把版本放在平台前后。保留预发布后缀和构建号，不能只比数字部分。
+# 平台在前时，x86_64 内部的下划线不能作为版本分隔符。
+_ASSET_VERSION = re.compile(
+    r"(?:^|[- .]|(?<!x86)_)v?([0-9].*?)"
+    r"(?:[-_](?:win(?:dows)?(?:64)?|x64|x86_64|amd64|portable))*\.zip$", re.I
 )
 _REPO = r"[a-zA-Z0-9_-]+/[a-zA-Z0-9_-][a-zA-Z0-9._-]*"
 _GITHUB_ASSET = re.compile(rf"https://github\.com/{_REPO}/releases/download/[^/?#]+/[^/?#]+")
@@ -164,12 +171,20 @@ def local_update_checksum(zip_path: Path) -> str:
     return expected
 
 
-def _asset_score(name: str) -> int:
+def _asset_score(name: str, version: str) -> tuple[bool, int] | None:
+    if len(name) > 255 or not name.lower().endswith(".zip"):
+        return None
+    match = _ASSET_VERSION.search(name)
+    if match and match[1] != version:
+        return None
     name = name.lower()
-    if not name.endswith(".zip") or re.search(r"linux|darwin|macos|arm64|win32|source|源码", name):
-        return -1
-    return sum(weight for key, weight in (("win64", 8), ("portable", 4), ("win", 2),
-                                          ("hextech", 1)) if key in name)
+    if (("win" not in name and "portable" not in name)
+            or re.search(r"linux|darwin|macos|arm64|win32|source|源码", name)):
+        return None
+    # 只有找不到精确版本时，才在无版本号的候选中比较平台与包名。
+    score = sum(weight for key, weight in (("win64", 8), ("portable", 4), ("win", 2),
+                                           ("hextech", 1)) if key in name)
+    return match is not None, score
 
 
 def _asset_url(asset: dict) -> str:
@@ -309,20 +324,25 @@ class AppUpdater:
                     raise UpdateError("发布清单或校验文件过大")
             return body.decode("utf-8-sig")
 
-    def _release_asset(self, doc: dict, notes: str) -> tuple[str, str, int]:
+    def _release_asset(self, doc: dict, notes: str, version: str) -> tuple[str, str, int]:
         assets = doc.get("assets")
         if isinstance(assets, dict):
             assets = assets.get("links")
         if not isinstance(assets, list):
             assets = []
-        files = {a["name"]: a for a in assets
-                 if isinstance(a, dict) and isinstance(a.get("name"), str)}
-        name = max(files, key=_asset_score, default="")
-        if _asset_score(name) < 0:
-            raise UpdateError("新版缺少适用于 Windows 的便携 ZIP 包")
-        asset = files[name]
+        files = [a for a in assets if isinstance(a, dict) and isinstance(a.get("name"), str)]
+        scored = [(score, a) for a in files if (score := _asset_score(a["name"], version)) is not None]
+        if not scored:
+            raise UpdateError(f"新版缺少适用于 Windows 的 v{version} 便携 ZIP 包")
+        best = max(score for score, _ in scored)
+        matches = [a for score, a in scored if score == best]
+        if len(matches) != 1:
+            raise UpdateError(f"存在多个匹配 v{version} 的 Windows 便携 ZIP 包，无法确定更新包")
+        asset = matches[0]
+        name = asset["name"]
         url = _asset_url(asset)
-        sidecar = files.get(name + ".sha256") or files.get(name[:-4] + ".sha256")
+        by_name = {a["name"]: a for a in files}
+        sidecar = by_name.get(name + ".sha256") or by_name.get(name[:-4] + ".sha256")
         # 优先使用 API 对该附件给出的摘要，避免直连附件站点受阻时拿不到校验值。
         if isinstance(asset.get("digest"), str) and asset["digest"].startswith("sha256:"):
             digest = _check_hash(asset["digest"][7:])
@@ -375,7 +395,7 @@ class AppUpdater:
                 size = doc.get("size_bytes", 0)
             else:
                 notes = doc.get("body")
-                download_url, digest, size = self._release_asset(doc, str(notes or ""))
+                download_url, digest, size = self._release_asset(doc, str(notes or ""), version)
             if type(size) is int and size > MAX_DOWNLOAD_BYTES:
                 raise UpdateError("更新包超过体积限制")
             return ReleaseInfo(
@@ -502,16 +522,32 @@ class AppUpdater:
     def launch_updater_script(script_path: Path) -> None:
         if not getattr(sys, "frozen", False) or sys.platform != "win32":
             raise UpdateError("仅 Windows 绿色便携版可执行原地更新")
-        shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        ready = script_path.with_name("ready.ok")
         try:
-            subprocess.Popen(
+            if ready.is_symlink() or ready.is_junction() or ready.exists():
+                raise UpdateError("更新目录已存在就绪标记，请重新准备更新包")
+            shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+            process = subprocess.Popen(
                 [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                  "-File", script_path.absolute()], cwd=script_path.parent, stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"},
                 creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW,
             )
-        except OSError as exc:
+            deadline = time.monotonic() + 2.5
+            while True:
+                signalled = not ready.is_symlink() and ready.is_file()
+                if (code := process.poll()) is not None:
+                    raise UpdateError(f"更新脚本提前退出，退出码 {code}")
+                if signalled:
+                    return
+                if time.monotonic() >= deadline:
+                    # 不留下可能在用户稍后退出时意外安装的脚本。
+                    process.terminate()
+                    process.wait(timeout=1)
+                    raise UpdateError("等待更新脚本就绪超时")
+                time.sleep(.05)
+        except (KeyError, OSError, subprocess.SubprocessError) as exc:
             raise UpdateError(f"无法启动更新脚本。{exc}") from exc
 
 
@@ -526,6 +562,7 @@ $ErrorActionPreference = 'Stop'
 $app = [IO.Path]::GetFullPath([IO.Path]::Combine($PSScriptRoot, '..\..\..'))
 $stage = [IO.Path]::Combine($PSScriptRoot, 'stage')
 $backup = [IO.Path]::Combine($PSScriptRoot, 'backup')
+$ready = [IO.Path]::Combine($PSScriptRoot, 'ready.ok')
 $health = [IO.Path]::Combine($PSScriptRoot, 'health.ok')
 $log = [IO.Path]::Combine($PSScriptRoot, 'update.log')
 $changes = [Collections.Stack]::new()
@@ -632,11 +669,14 @@ if ([IO.Directory]::Exists($backup) -or [IO.File]::Exists($health)) {
     throw '更新目录已使用，拒绝复用上次的备份或健康标记'
 }
 try {
+    $stagedExe = [IO.Path]::Combine($stage, $exe)
+    if (![IO.File]::Exists($stagedExe)) { throw '更新文件缺失' }
+    Assert-RegularPath $stagedExe
     Write-UpdateLog "等待原进程退出 $oldPid"
     $old = Get-Process -Id $oldPid -ErrorAction SilentlyContinue
+    [IO.File]::Open($ready, [IO.FileMode]::CreateNew).Dispose()
     if ($old -and !$old.WaitForExit(20000)) { throw '程序未能在 20 秒内退出' }
     $canRestart = $true
-    if (![IO.File]::Exists([IO.Path]::Combine($stage, $exe))) { throw '更新文件缺失' }
     Write-UpdateLog "备份并安装 $backup"
     Install-Files ''
     Write-UpdateLog '启动新版'

@@ -3,16 +3,21 @@
 from operator import attrgetter
 from pathlib import Path
 
-from ..config import BANDS, CACHE_DIR, FALLBACK_DIR, Band
+from ..config import BANDS, CACHE_DIR, FALLBACK_DIR, FROZEN, PACKAGED_FALLBACK_DIR, Band
 from ..models import (
     AugmentItemRef, AugmentMeta, BandStats, ChampionInfo, CoreBuild, DataMeta, DatasetBundle,
     HeroAugmentStat, HeroItemStat, HeroStat, ItemMeta, SpellComboStat,
 )
 from .icons import IconCache
-from .loader import prepare_snapshot
-from .snapshot import ALL_FILES, decode_files, read_cache
+from .loader import PreparedSnapshot, prepare_snapshot
+from .snapshot import ALL_FILES, DATA_ERRORS, decode_files, read_cache
 
 __all__ = ["DataRepository", "IconCache"]
+
+
+def _load_fallback(root: Path) -> PreparedSnapshot:
+    files = {name: (root / name).read_bytes() for name in ALL_FILES}
+    return prepare_snapshot(decode_files(files), is_fallback=True)
 
 
 class DataRepository:
@@ -27,16 +32,23 @@ class DataRepository:
     def load(self) -> DatasetBundle:
         """同步或导入成功后可再次调用。缓存缺失、损坏或版本不兼容时换用完整离线样本。"""
         self.cache_error: str | None = None
+        self.fallback_error: str | None = None
         if not self.offline:
             try:
                 manifest, files = read_cache(self.cache_dir)
                 self.snapshot = prepare_snapshot(decode_files(files, manifest))
                 return self.bundle
-            except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError,
-                    OverflowError, RecursionError) as exc:
+            except DATA_ERRORS as exc:
                 self.cache_error = str(exc)
-        files = {n: (self.fallback_dir / n).read_bytes() for n in ALL_FILES}
-        self.snapshot = prepare_snapshot(decode_files(files), is_fallback=True)
+        try:
+            self.snapshot = _load_fallback(self.fallback_dir)
+        except DATA_ERRORS as exc:
+            # 绿色版旁的旧样本可能只剩部分文件，整套切回包内数据，避免拼接不同版本。
+            if (not FROZEN or self.fallback_dir != FALLBACK_DIR
+                    or self.fallback_dir == PACKAGED_FALLBACK_DIR):
+                raise
+            self.snapshot = _load_fallback(PACKAGED_FALLBACK_DIR)
+            self.fallback_error = f"外部离线样本 {self.fallback_dir} 加载失败，已使用内置离线样本。{exc}"
         return self.bundle
 
     @property

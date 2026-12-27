@@ -302,7 +302,7 @@ class LiveMatchView(QWidget):
         live, advice = c.live_match, c.build_advice
         if c.identity_unconfirmed or c.is_loading:
             live, advice = None, None
-        ended = c.phase == "EndOfGame" and not c.candidate_ids
+        ended = c.phase == "EndOfGame" and not c.has_offer
         self.summary.setVisible(ended)
         self.header.setVisible(not ended)
         self.picker_view.setVisible(not ended)
@@ -312,11 +312,11 @@ class LiveMatchView(QWidget):
         self._show_top_augments()
         if ended:
             self._end()
-        elif c.phase in ("GameStart", "InProgress", "Augment") or c.candidate_ids:
+        elif c.phase in ("GameStart", "InProgress", "Augment") or c.has_offer:
             self._header(live)
             # 选人后直接演练三选一时尚无实战快照，仅展示该英雄的出装。
             if (advice is None and not c.identity_unconfirmed and not c.is_loading
-                    and (c.phase == "Augment" or c.candidate_ids)):
+                    and (c.phase == "Augment" or c.has_offer)):
                 player = LivePlayerState(c.hero_id, augment_ids=c.picked_ids)
                 advice = c.recommender.recommend_live_build(LiveMatchState(player))
         key = (id(c.repo.bundle), advice, c.picked_ids)
@@ -343,7 +343,7 @@ class LiveMatchView(QWidget):
 
     def _show_top_augments(self):
         c = self.controller
-        if c.candidate_ids or not c.live_match or c.phase == "EndOfGame" or c.identity_unconfirmed or c.is_loading:
+        if c.has_offer or not c.live_match or c.phase == "EndOfGame" or c.identity_unconfirmed or c.is_loading:
             self.top_augments.hide()
             return
 
@@ -407,7 +407,7 @@ class LiveMatchView(QWidget):
             self.score.setText(f"{left} : {right}")
             self.score.setToolTip("我方击杀 / 敌方击杀")
         else:
-            self.clock.setText("海克斯三选一" if c.candidate_ids or c.phase == "Augment"
+            self.clock.setText("海克斯三选一" if c.has_offer or c.phase == "Augment"
                                else "正在加载对局…" if c.is_loading else "等待对局数据")
             self.score.clear()
         self.quick_button.setText(f"快搜 · {len(c.picked_ids)}" if c.picked_ids else "快搜")

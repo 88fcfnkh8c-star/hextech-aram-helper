@@ -102,15 +102,16 @@ class MatchView(QStackedWidget):
     def _stage(self):
         c = self.controller
         # 手动识图也可在大厅与选人界面触发，识别成功后优先显示结果。
-        if c.candidate_ids or c.phase in ("GameStart", "InProgress", "Augment", "EndOfGame"):
+        if c.has_offer or c.phase in ("GameStart", "InProgress", "Augment", "EndOfGame"):
             index = 2
         elif c.phase == "ChampSelect":
             index = 1
         else:
             index = 0
         # 只在切换阶段或一组新候选出现时回顶，保留轮询、分段与策略更新时的阅读位置。
-        new_cards = c.candidate_ids and self._last_slots != c.card_slots
-        self._last_slots = c.card_slots
+        slots = tuple((m.augment_id, m.name) for m in c.candidate_slots)
+        new_cards = c.has_offer and self._last_slots != slots
+        self._last_slots = slots
         if self.currentIndex() != index or new_cards:
             self.setCurrentIndex(index)
             self.currentWidget().verticalScrollBar().setValue(0)

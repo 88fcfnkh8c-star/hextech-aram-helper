@@ -10,14 +10,14 @@ from PySide6.QtCore import QEvent, QObject, QRectF, Qt, QVariantAnimation, Signa
 from PySide6.QtGui import QColor, QFontDatabase, QIcon, QPainter, QPainterPath, QPalette, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QDialog, QFrame, QGraphicsDropShadowEffect, QHBoxLayout, QLabel,
-    QPushButton, QSizePolicy,
+    QPushButton, QSizePolicy, QVBoxLayout,
 )
 from shiboken6 import isValid
 
 from ..config import ASSETS_DIR, BUNDLE_DIR
 from ..engine.recommender import REROLL_HINT
 from ..models import AugmentRecommendation, ChampSwapRecommendation
-from .augment_copy import action_key, action_text, card_comment
+from .augment_copy import MYSTERY_BADGE, MYSTERY_NOTE, action_key, action_text, card_comment
 
 BG, PANEL, CARD, BORDER = "#060E1B", "#0B192D", "#0F1E36", "#263D5B"
 GOLD, CYAN, PURPLE, AMBER, RED = "#EDC47F", "#48DFD3", "#CD90FF", "#F6B958", "#FF7589"
@@ -346,6 +346,21 @@ def card(highlight=False):
     widget = QFrame()
     widget.setObjectName("highlight" if highlight else "card")
     return widget
+
+
+def mystery_card(slot: str, name: str):
+    panel = card()
+    box = QVBoxLayout(panel)
+    box.setContentsMargins(7, 5, 7, 5)
+    box.setSpacing(2)
+    title = QHBoxLayout()
+    title.setSpacing(5)
+    title.addWidget(label(slot, 12, MUTED, True))
+    title.addWidget(label(name, 13, TEXT, True, wrap=True), 1)
+    title.addWidget(badge(MYSTERY_BADGE, PURPLE))
+    box.addLayout(title)
+    box.addWidget(label(MYSTERY_NOTE, 12, MUTED, wrap=True))
+    return panel
 
 
 def clear_layout(layout):

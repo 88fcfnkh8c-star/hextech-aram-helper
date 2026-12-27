@@ -22,23 +22,51 @@ STATIC_FILES = (
 )
 ALL_FILES = ARAMHEX_FILES + STATIC_FILES
 MANIFEST = "aramhex/latest.json"
+DATA_ERRORS = (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError,
+               OverflowError, RecursionError)
+_PATCH_PATTERN = r"[0-9]+\.[0-9]+"
 
 
 class SnapshotError(ValueError):
     """清单、哈希或数据结构不符合约定。"""
 
 
-def snapshot_dir(cache_dir: Path, manifest: dict) -> Path:
-    patch = manifest["patch"]
-    if not isinstance(patch, str) or not re.fullmatch(r"[0-9]+\.[0-9]+", patch):
-        raise SnapshotError("无效的版本号")
-    if manifest["mode"] != "normal" or manifest["path"] != f"patches/{patch}/normal":
-        raise SnapshotError("清单未指向该版本的常规模式")
+class UnsafeSnapshotPath(SnapshotError):
+    """拒绝越界或非约定的快照路径，不再尝试其他镜像。"""
+
+
+def _validate_digest(name: str, digest: object) -> None:
+    if not isinstance(digest, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", digest):
+        raise SnapshotError(f"{name} 的 SHA-256 格式错误")
+
+
+def validate_manifest(manifest: object) -> None:
+    """在选定镜像、读取缓存或导入数据包前，检查清单的路径和每份必需摘要。"""
+    if not isinstance(manifest, dict):
+        raise SnapshotError("无效的统计清单")
+    patch, path = manifest.get("patch"), manifest.get("path")
+    if isinstance(patch, str) and patch and not re.fullmatch(_PATCH_PATTERN, patch):
+        raise UnsafeSnapshotPath("无效的版本号")
+    if isinstance(path, str) and path and not re.fullmatch(f"patches/{_PATCH_PATTERN}/normal", path):
+        raise UnsafeSnapshotPath("清单未指向该版本的常规模式")
+    files = manifest.get("files")
+    if (not isinstance(patch, str) or path != f"patches/{patch}/normal"
+            or manifest.get("mode") != "normal" or not isinstance(files, dict)):
+        raise SnapshotError("无效的常规模式统计清单")
     for name in ARAMHEX_FILES:
-        digest = manifest["files"][name]["sha256"]
-        if not isinstance(digest, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", digest):
-            raise SnapshotError(f"{name} 的 SHA-256 格式错误")
-    return cache_dir / "aramhex" / patch / "normal"
+        entry = files.get(name)
+        _validate_digest(name, entry.get("sha256") if isinstance(entry, dict) else None)
+    if "static_sha256" in manifest:
+        static = manifest["static_sha256"]
+        if not isinstance(static, dict):
+            raise SnapshotError("无效的静态文件摘要清单")
+        for name in STATIC_FILES:
+            _validate_digest(name, static.get(name))
+
+
+def snapshot_dir(cache_dir: Path, manifest: dict) -> Path:
+    validate_manifest(manifest)
+    return cache_dir / "aramhex" / manifest["patch"] / "normal"
 
 
 def check_hash(name: str, raw: bytes, digest: str) -> None:

@@ -393,7 +393,8 @@ def test_portable_download_only_quits_after_script_started(app, tmp_path, monkey
         return script
 
     def launch(path):
-        assert path == script and current_thread() == main_thread()
+        assert path == script and current_thread() != main_thread()
+        assert c.orchestrator._writes_paused
         events.append("launch")
         if launch_fails:
             raise UpdateError("脚本启动失败")
@@ -406,7 +407,7 @@ def test_portable_download_only_quits_after_script_started(app, tmp_path, monkey
     monkeypatch.setattr(c.updater, "stage_and_apply_portable_update", stage)
     try:
         c.download_update(release)
-        wait_for(lambda: "launch" in events or not c.update_busy)
+        wait_for(lambda: "quit" in events or not c.update_busy)
         if launch_fails:
             assert events == ["stage", "launch"] and not c.update_busy
             assert "脚本启动失败" in c.update_status
@@ -538,6 +539,19 @@ def test_navigation_render_overlay_and_settings(desktop):
     assert w.calibrator.isVisible() and not overlay.isVisible() and not w.isVisible()
     QTest.keyClick(w.calibrator, Qt.Key_Escape)
     assert w.isVisible() and overlay.isVisible() and w.calibrator is None
+
+
+def test_full_card_calibration_stays_on_client_after_show(desktop, app, monkeypatch):
+    from hextech_aram.monitor import window_tracker
+
+    client = window_tracker.WindowRect(100, 100, 600, 360)
+    monkeypatch.setattr(window_tracker, "find_lol_game_window", lambda: (22, client, False))
+    desktop.calibrate(titles=False)
+    app.processEvents()
+    dialog = desktop.calibrator
+    assert dialog.isVisible() and not dialog.isFullScreen()
+    assert dialog.geometry() == QRect(100, 100, 600, 360)
+    dialog.reject()
 
 
 @pytest.mark.parametrize("width,height", [(384, 630), (760, 630), (356, 540)])
@@ -673,6 +687,65 @@ def test_hidden_empty_manual_ocr_shows_retry_hint(desktop, monkeypatch):
     assert "主窗口校准" in w.overlay.ocr_feedback.text() and "再试一次" in w.message.text()
     c.demo_draw()
     assert "没瞅见海克斯" not in visible_text(w.overlay)
+
+
+@pytest.mark.parametrize("visibility", ["hidden", "visible", "dismissed"])
+def test_manual_ocr_failure_with_old_buttons_shows_feedback_unless_dismissed(desktop, monkeypatch, visibility):
+    w, c = desktop, desktop.controller
+    matches = c.matcher.match_card_texts(["尖端发明家", "泰坦的坚决", "珠光护手"])
+    pending = []
+    monkeypatch.setattr(c.tasks, "submit", lambda group, work, done: pending.append(done))
+    c.request_ocr("first.png")
+    pending.pop()(matches, None)
+    visible_text(w.overlay)
+    assert c.candidate_origin == "f8" and len(w.overlay.confirm_buttons) == 3
+    if visibility != "visible":
+        w.toggle_hide_all()
+        assert c.main_window_hidden and not w.overlay.isVisible()
+    c.request_ocr("second.png")
+    if visibility == "dismissed":
+        c.dismiss_ocr_overlay()
+    pending.pop()(None, RuntimeError("OCR 服务超时"))
+    assert not c.has_offer and not c.recommendations
+    assert not w.overlay.confirm_buttons and not w.match_view.picker_view.confirm_buttons
+    assert "OCR 服务超时" in w.message.toolTip()
+    assert w.overlay.isVisible() == (visibility != "dismissed")
+    if visibility != "dismissed":
+        assert "识图卡住" in visible_text(w.overlay) and w.overlay.ocr_feedback.isVisible()
+
+
+@pytest.mark.parametrize("count", [1, 2, 3])
+def test_untracked_ocr_navigates_to_named_picker_and_suppresses_live_top_four(desktop, monkeypatch, count):
+    from hextech_aram.ocr import AugmentMatcher
+
+    w, c = desktop, desktop.controller
+    view, picker = w.match_view, w.match_view.picker_view
+    extra = ["心灵净化", "雪球扭蛋机", "卡皮巴拉空投"]
+    names = extra[:count] + ["尖端发明家", "泰坦的坚决", "珠光护手"][count:]
+    matches = AugmentMatcher(c.repo.get_all_augments(), extra).match_card_texts(names)
+    monkeypatch.setattr(c.tasks, "submit", lambda group, work, done: done(matches, None))
+    w.navigate(1)
+    assert c.phase == "ChampSelect"
+    c.request_ocr("frame.png")
+    assert w.stack.currentIndex() == 0 and view.currentIndex() == 2
+    assert c.has_offer and [field.text() for field in picker.inputs] == names
+    assert len(picker.confirm_buttons) == len(c.candidate_ids) == 3 - count
+    assert "海克斯小军师" in visible_text(w.overlay)
+    assert len(w.overlay.confirm_buttons) == 3 - count
+    panels = [picker.cards.itemAt(i).widget() for i in range(picker.cards.count())]
+    assert len(panels) == 3
+    for side, name in zip("左中右", extra[:count]):
+        panel, = [panel for panel in panels if name in visible_text(panel)]
+        assert {name, side, "？神秘卡"} <= {label.text() for label in panel.findChildren(QLabel)}
+        assert "暂无统计" in visible_text(panel) and not panel.findChildren(QPushButton)
+    c.demo_live()
+    assert view.live_view.top_augments.isVisible()
+    c.request_ocr("frame.png")
+    assert not view.live_view.top_augments.isVisible()
+    picker.inputs[2].setText("珠")
+    assert c.candidate_slots[0].name == names[0] and c.candidate_origin == "manual"
+    c.set_candidates(())
+    assert view.live_view.top_augments.isVisible()
 
 
 def test_ocr_error_keeps_long_diagnostics_in_tooltips(desktop, monkeypatch):

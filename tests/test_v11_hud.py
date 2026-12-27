@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
 from hextech_aram.config import DEFAULT_CARD_TITLE_REGIONS, AppSettings
 from hextech_aram.data.repository import DataRepository
-from hextech_aram.models import DetectedHudCard
+from hextech_aram.models import DetectedHudCard, LiveMatchState, LivePlayerState
 from hextech_aram.monitor import MatchSnapshot, window_tracker
 from hextech_aram.monitor.window_tracker import WindowRect
 from hextech_aram.ocr import AugmentMatcher, GameAugmentScanner, HudScanResult, game_scanner
@@ -27,6 +27,7 @@ from hextech_aram.ui.app_controller import AppController
 from hextech_aram.ui.hud_monitor import HudMonitor, _in_corner
 from hextech_aram.ui.region_calibrator import RegionCalibrator
 from hextech_aram.ui.theme import TitleBar
+from hextech_aram.ui.views.augment_picker_view import AugmentPickerView
 
 GAME = WindowRect(0, 0, 800, 600)
 IDS = (1002, 1001, 1048)
@@ -63,6 +64,215 @@ def monitor(app, tmp_path, monkeypatch):
 def _hit(ids=IDS):
     return HudScanResult(True, tuple(DetectedHudCard(i, aid, "", 1, DEFAULT_CARD_TITLE_REGIONS[i])
                                      for i, aid in enumerate(ids)))
+
+
+def _ocr_result(controller, pending, ids=IDS, *, automatic=False):
+    controller.request_ocr("frame.png", automatic=automatic)
+    pending.pop()(controller.matcher.match_card_texts([controller.repo.get_augment(i).name for i in ids]), None)
+    assert controller.card_slots == ids
+
+
+@pytest.mark.parametrize("source", ["hud", "f8", "manual", "live"])
+def test_confirm_drops_inflight_and_fading_offer_until_next_round(monitor, source):
+    watcher, game, pending = monitor
+    c = watcher.controller
+    if source == "live":
+        state = LiveMatchState(LivePlayerState(c.hero_id), offered_augments=IDS)
+        c._apply_snapshot(MatchSnapshot("InProgress", live_match=state))
+    elif source == "f8":
+        _ocr_result(c, pending)
+    elif source == "manual":
+        c.set_candidates(IDS)
+    watcher.tick()
+    pending.pop()(_hit(), None)
+    assert watcher.hud.isVisible() and c.candidate_origin == source
+    watcher.tick()
+    published = []
+    c.recommendations_changed.connect(lambda: published.append(tuple(c.recommendations)))
+    c.confirm_pick(IDS[0])
+    assert c.picked_ids == IDS[:1] and not c.has_offer
+    assert not watcher.hud.isVisible() and not watcher._last_cards
+    pending.pop()(_hit(), None)  # 按下确认前已经捕获的帧。
+    c.set_candidates(IDS, automatic=True)
+    assert not c.has_offer
+    game.return_value = (1, GAME, False)
+    watcher.tick()
+    game.return_value = (1, GAME, True)
+    for stale in (_hit(), replace(_hit(), reused=True), _hit((None, *IDS[1:]))):
+        watcher.tick()
+        assert not watcher.hud.isVisible()
+        pending.pop()(stale, None)
+        assert not c.has_offer and not watcher._last_cards and not watcher.hud.isVisible()
+    assert published == [()]
+    watcher.tick()
+    pending.pop()(_hit((1133, *IDS[1:])), None)
+    assert c.candidate_ids == (1133, *IDS[1:]) and watcher.hud.isVisible()
+
+
+@pytest.mark.parametrize("withdraw", ["remove", "clear", "snapshot"])
+def test_withdrawing_pick_releases_same_ocr_offer_without_auto_scan(monitor, withdraw):
+    watcher, _, pending = monitor
+    c = watcher.controller
+    c.settings.hud_auto_scan = False
+    _ocr_result(c, pending)
+    c.confirm_pick(IDS[0])
+    assert not c.has_offer
+    if withdraw == "remove":
+        c.remove_pick(IDS[0])
+    elif withdraw == "clear":
+        c.clear_picks()
+    else:
+        c._apply_snapshot(MatchSnapshot("InProgress"))
+    assert not c.picked_ids
+    _ocr_result(c, pending)
+    assert c.candidate_origin == "f8"
+
+
+def test_f8_weak_match_of_previous_pick_keeps_two_reliable_cards(monitor, monkeypatch):
+    from hextech_aram.ui import app_controller
+
+    watcher, _, pending = monitor
+    c = watcher.controller
+    c.set_candidates([IDS[0]])
+    c.confirm_pick(IDS[0])
+    matches = c._matches_for_ids(IDS)
+    monkeypatch.setattr(app_controller, "find_lol_game_window", lambda: None)
+    monkeypatch.setattr(app_controller, "QTimer", Mock(singleShot=lambda delay, owner, submit: submit()))
+    c.request_ocr()
+    pending.pop()((replace(matches[0], score=.72), *matches[1:]), None)
+    assert c.candidate_origin == "f8" and c.card_slots[1:] == IDS[1:]
+    assert c.offer_was_consumed(matches)  # 高置信度命中已选卡时仍需拦截。
+
+
+@pytest.mark.parametrize("end", ["reroll", "cleared"])
+def test_partial_hud_keeps_complete_f8_until_offer_changes(monitor, end):
+    watcher, _, pending = monitor
+    c = watcher.controller
+    _ocr_result(c, pending)
+    original = c.candidate_slots
+    partial = _hit((IDS[0], None, IDS[2]))
+    partial = replace(partial, cards=tuple(replace(card, confidence=.95 if card.augment_id else 0)
+                                           for card in partial.cards))
+    for frame in (partial, replace(partial, reused=True)):
+        watcher.tick()
+        pending.pop()(frame, None)
+        assert c.candidate_origin == "f8" and c.candidate_slots == original
+        assert tuple(card.augment_id for card in watcher._last_cards) == IDS
+    watcher.tick()
+    if end == "reroll":
+        changed = (1133, None, IDS[2])
+        pending.pop()(_hit(changed), None)
+        assert c.candidate_origin == "hud" and c.card_slots == changed
+    else:
+        pending.pop()(HudScanResult(False, cleared=True), None)
+        assert not c.has_offer and not watcher._last_cards
+
+
+def test_partial_hud_drops_weak_f8_slot(monitor):
+    watcher, _, pending = monitor
+    c = watcher.controller
+    matches = c._matches_for_ids(IDS)
+    c.set_candidate_matches((matches[0], replace(matches[1], score=.72), matches[2]), origin="f8")
+    watcher.tick()
+    partial = (IDS[0], None, IDS[2])
+    pending.pop()(_hit(partial), None)
+    assert c.candidate_origin == "hud" and c.card_slots == partial
+
+
+def test_f8_reroll_and_partial_manual_edit_ownership(monitor):
+    watcher, _, pending = monitor
+    c = watcher.controller
+    picker = AugmentPickerView(c)
+    _ocr_result(c, pending)
+    assert c.candidate_origin == "f8"
+    watcher.tick()
+    pending.pop()(_hit(REFRESH), None)
+    assert c.card_slots == REFRESH and c.candidate_origin == "hud"
+    c.set_candidates(())
+    watcher.tick()
+    picker.inputs[1].setText("珠")
+    pending.pop()(_hit(), None)
+    assert c.candidate_origin == "manual" and not c.candidate_ids
+    for frame in (_hit(REFRESH), HudScanResult(False, cleared=True)):
+        watcher.tick()
+        pending.pop()(frame, None)
+        assert picker.inputs[1].text() == "珠" and not c.has_offer
+    picker.inputs[1].setText(c.repo.get_augment(1133).name)
+    watcher.tick()
+    pending.pop()(_hit(), None)
+    assert c.card_slots == (None, 1133, None) and c.candidate_origin == "manual"
+    picker.inputs[1].clear()
+    watcher.tick()
+    pending.pop()(_hit(), None)
+    assert c.card_slots == IDS and c.candidate_origin == "hud"
+
+
+def test_verified_gap_allows_discarded_cards_to_reappear_in_later_round(monitor):
+    watcher, _, pending = monitor
+    c = watcher.controller
+    _ocr_result(c, pending)
+    c.set_hud_preference("hud_auto_scan", False)
+    assert c.candidate_origin == "f8"
+    c.set_hud_preference("hud_auto_scan", True)
+    c.confirm_pick(IDS[0])
+    partial = _hit((None, *IDS[1:]))
+    for frame in (HudScanResult(False), partial, HudScanResult(False), HudScanResult(False)):
+        watcher.tick()
+        pending.pop()(frame, None)
+        assert not c.has_offer and not watcher.hud.isVisible()
+    watcher.tick()
+    pending.pop()(partial, None)
+    assert c.candidate_ids == IDS[1:] and watcher.hud.isVisible()
+
+
+@pytest.mark.parametrize("origin", ["legacy", "f8", "hud", "live", "manual"])
+def test_live_picks_consume_automatic_offers_and_unlock_next_scan(monitor, monkeypatch, origin):
+    watcher, _, pending = monitor
+    c = watcher.controller
+    c.settings.auto_ocr = True
+    c.settings.hud_auto_scan = False
+
+    def report(picks, offered=()):
+        player = LivePlayerState(c.hero_id, augment_ids=picks)
+        c._apply_snapshot(MatchSnapshot("InProgress", live_match=LiveMatchState(player, offered_augments=offered)))
+
+    if origin == "live":
+        report((), IDS)
+    elif origin in ("legacy", "f8"):
+        _ocr_result(c, pending, automatic=origin == "legacy")
+    else:
+        c.set_candidates(IDS, automatic=origin == "hud")
+    assert c.candidate_origin == origin
+    report((1133,))
+    assert c.card_slots == IDS
+    report((1133, IDS[1]), IDS)  # 接口仍携带上一轮候选。
+    report((1133, IDS[1]), (IDS[0], IDS[2]))
+    if origin == "manual":
+        assert c.card_slots == IDS and c.candidate_origin == "manual"
+        return
+    assert not c.has_offer and not c.recommendations and c.candidate_origin is None
+    request = Mock()
+    monkeypatch.setattr(c, "request_ocr", request)
+    monkeypatch.setattr("hextech_aram.ui.app_controller.QGuiApplication", Mock(focusWindow=lambda: None))
+    c._auto_ocr()
+    request.assert_called_once_with(automatic=True)
+
+
+def test_hud_named_supplemental_reroll_with_unchanged_ids(monitor):
+    watcher, _, pending = monitor
+    c = watcher.controller
+    for name in ("心灵净化", "雪球扭蛋机"):
+        names = (name, "卡皮巴拉空投", "？？？")
+        cards = tuple(DetectedHudCard(i, None, text, .95, DEFAULT_CARD_TITLE_REGIONS[i])
+                      for i, text in enumerate(names))
+        watcher.tick()
+        pending.pop()(HudScanResult(True, cards), None)
+        assert c.has_offer and not c.candidate_ids and c.candidate_origin == "hud"
+        assert tuple(s.name for s in c.candidate_slots) == names
+        assert all(s.score == .95 and s.known_untracked for s in c.candidate_slots)
+    watcher.tick()
+    pending.pop()(HudScanResult(False, cleared=True), None)
+    assert not c.has_offer and c.candidate_texts == ("", "", "")
 
 
 @pytest.mark.parametrize("manual", [False, True])
@@ -221,7 +431,7 @@ def test_loading_and_manual_edit_during_auto_scan(monitor, status):
 
 
 @pytest.mark.parametrize("manual", [False, True])
-def test_legacy_scan_hands_off_to_hud_unless_f8_takes_over(monitor, manual):
+def test_legacy_and_f8_scans_both_hand_off_to_hud(monitor, manual):
     watcher, _, pending = monitor
     c = watcher.controller
     c.settings.auto_ocr = True
@@ -234,10 +444,11 @@ def test_legacy_scan_hands_off_to_hud_unless_f8_takes_over(monitor, manual):
     original = c.card_slots
     assert all(original) and c._candidate_generation == generation + int(manual)
     c._publish_snapshot(c.repo.snapshot)
-    for _ in range(2):
+    assert c.candidate_origin == ("f8" if manual else "legacy")
+    for miss in range(2):
         watcher.tick()
         pending.pop()(HudScanResult(False), None)
-    assert c.card_slots == (original if manual else (None,) * 3)
+        assert c.card_slots == (original if not miss else (None,) * 3)
 
 
 def test_dock_respects_drag_until_client_moves_or_phase_changes(monitor, monkeypatch):

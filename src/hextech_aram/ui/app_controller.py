@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from sqlite3 import DatabaseError
 from time import monotonic
+from typing import Literal
 
 import requests
 from PySide6.QtCore import QCoreApplication, QObject, QTimer, Signal
@@ -22,15 +23,19 @@ from ..data.repository import DataRepository
 from ..data.sync_service import SyncService
 from ..engine import DemoSimulator, Recommender
 from ..monitor import LcuClient, LiveClientMonitor, MatchOrchestrator, MatchSnapshot
-from ..monitor.window_tracker import find_lol_game_window, is_game_foreground
-from ..ocr import WinRtOcrEngine
+from ..monitor.window_tracker import (
+    find_lol_game_window, is_assistant_foreground, is_game_foreground, is_usable_game_window,
+)
+from ..ocr import AugmentMatch, WinRtOcrEngine
 from ..storage import MatchStore
 from ..updater import (
     AppUpdater, ReleaseInfo, UpdateError, is_newer_version, launch_updater_script, local_update_checksum,
 )
 from .augment_copy import recognition_feedback
 from .hotkeys import GlobalHotkeys
-from .tasks import BackgroundTasks, diagnostic_checks, recognize_cards
+from .tasks import BackgroundTasks, diagnostic_checks, recognize_cards, rematch_cards
+
+CandidateOrigin = Literal["manual", "f8", "hud", "legacy", "live"]
 
 
 class AppController(QObject):
@@ -43,6 +48,7 @@ class AppController(QObject):
     select_changed = Signal()
     live_changed = Signal()
     recommendations_changed = Signal()
+    offer_consumed = Signal()
     picks_changed = Signal()
     history_changed = Signal()
     data_changed = Signal()
@@ -60,6 +66,7 @@ class AppController(QObject):
     ocr_busy_changed = Signal()
     ocr_finished = Signal(object)
     ocr_failed = Signal()
+    ocr_error = Signal(str)
     capturing = Signal(bool)
     icon_ready = Signal(str, int, str)
     notice = Signal(str)
@@ -118,6 +125,7 @@ class AppController(QObject):
         self._notified_versions: set[str] = set()
         self.phase_changed.connect(self._notify_pending_update)
         self.update_busy = False
+        self._launching_update = False
         self.update_status = ""
         self._startup_timer = QTimer(self, interval=3000, singleShot=True)
         self._startup_timer.timeout.connect(self._startup_checks)
@@ -133,7 +141,6 @@ class AppController(QObject):
         self._auto_hidden = False
         self._started = self.closed = self._poll_busy = self.sync_busy = self.ocr_busy = False
         self._mode_generation = self._candidate_generation = self._pick_generation = 0
-        self._hud_candidates = False
         self._poll_timer = QTimer(self, interval=1700)
         self._poll_timer.timeout.connect(self._poll)
         self._auto_timer = QTimer(self, interval=5100)
@@ -150,8 +157,9 @@ class AppController(QObject):
         self.is_other_mode = False
         self.champ_select = self.live_match = self.last_record = None
         self.champ_advice = self.build_advice = None
-        self.card_slots = (None, None, None)
-        self.candidate_ids = self.picked_ids = ()
+        self.picked_ids = ()
+        self._consumed_offer = frozenset()
+        self._store_offer((), None)
         self.recommendations = []
         self._real_picks = ()
         self._real_hero = self.hero_id
@@ -276,13 +284,16 @@ class AppController(QObject):
             self.tasks.submit("diagnostics", check, lambda result, error, k=key: done(k, result, error))
 
     def _poll(self):
-        if self.closed or self.demo or self._poll_busy:
+        if self.closed or self.demo or self._poll_busy or self._launching_update:
             return
         self._poll_busy = True
         mode, picks = self._mode_generation, self._pick_generation
 
         def done(snapshot, error):
             self._poll_busy = False
+            # 更新脚本就绪前暂停写库，不能把此时返回的占位快照当成断线。
+            if self._launching_update:
+                return
             if mode != self._mode_generation:
                 if not self.demo:
                     self._poll()
@@ -309,7 +320,7 @@ class AppController(QObject):
         self._match_id = ""
         if phase == "EndOfGame":
             self._match_id = snapshot.record.match_id if snapshot.record else snapshot.match_id
-        elif phase == "InProgress":
+        elif phase in ("InProgress", "Disconnected"):
             self._match_id = snapshot.match_id or (live.game_id if live else "")
         if self.identity_unconfirmed:
             live = None
@@ -330,9 +341,11 @@ class AppController(QObject):
             self._game_generation = snapshot.game_generation
         if loading_changed:
             self._candidate_generation += 1
-        if (new_game or (phase_changed and phase in ("Lobby", "ChampSelect", "EndOfGame"))
-                or (loading_changed and self._hud_candidates)):
-            self._replace_candidates(())
+        if new_game or (phase_changed and phase in ("Lobby", "ChampSelect", "EndOfGame")):
+            self._consumed_offer = frozenset()
+            self.set_candidates(())
+        elif loading_changed and self.candidate_origin not in (None, "manual"):
+            self._store_offer((), None)
         previous = self.last_record
         self.phase, self.last_record = phase, snapshot.record if phase == "EndOfGame" else None
         old_hero = (self.champ_select.hero_id if self.champ_select else
@@ -343,7 +356,10 @@ class AppController(QObject):
         hero_id = selection.hero_id if selection else live.player.hero_id if live else None
         if hero_id and (self.demo or hero_id != old_hero or phase_changed):
             self.set_hero(hero_id)
-        changed = self._set_picks(snapshot.picked_augment_ids)
+        picks = snapshot.picked_augment_ids
+        if live and live.player.augment_ids:
+            picks = tuple(dict.fromkeys((*picks, *live.player.augment_ids)))
+        changed = self._set_picks(picks)
         if loading_changed and not changed:
             self._rank()
         if select_changed or phase_changed:
@@ -351,8 +367,11 @@ class AppController(QObject):
         if not changed and (live_changed or phase_changed or loading_changed
                             or mode_changed or previous != self.last_record):
             self._refresh_live()
-        if live and live.offered_augments and live.offered_augments != self.card_slots:
-            self._replace_candidates(live.offered_augments)
+        if live and live.offered_augments and self.candidate_origin != "manual":
+            offer = self._matches_for_ids(live.offered_augments)
+            if (any(m.matched for m in offer) and offer != self.candidate_slots
+                    and not self.offer_was_consumed(offer)):
+                self.set_candidate_matches(offer, origin="live")
         if phase_changed or mode_changed or loading_changed:
             self.phase_changed.emit()
         elif old_connection != self.connection_text:
@@ -399,7 +418,7 @@ class AppController(QObject):
         self.live_changed.emit()
 
     def _rank(self):
-        if self.identity_unconfirmed or self.is_loading:
+        if self.identity_unconfirmed or self.is_loading or not self.candidate_ids:
             self.recommendations = []
         else:
             self.recommendations = self.recommender.recommend_augments(
@@ -422,50 +441,104 @@ class AppController(QObject):
     def set_hero(self, hero_id):
         if hero_id and self.hero_id != hero_id:
             self.hero_id = hero_id
-            self._replace_candidates(())
+            self._consumed_offer = frozenset()
+            self.set_candidates(())
             self.hero_changed.emit()
 
-    def set_candidates(self, ids, *, automatic=False):
-        """手动编辑、清空和 F8 使先前排队的扫描结果失效。"""
-        if not automatic:
-            self._candidate_generation += 1
-        self._replace_candidates(ids, hud=automatic)
+    @property
+    def has_offer(self):
+        return any(slot.recognized for slot in self.candidate_slots)
 
-    def _replace_candidates(self, ids, *, hud=False):
-        slots = tuple(ids)[:3]
-        self.card_slots = slots + (None,) * (3 - len(slots))
-        self.candidate_ids = tuple(dict.fromkeys(i for i in slots if i and self.repo.get_augment(i)))
-        self._hud_candidates = hud and bool(self.candidate_ids)
+    @property
+    def hud_owned(self):
+        return self.candidate_origin in ("hud", "legacy", "f8")
+
+    def _matches_for_ids(self, ids):
+        slots = [AugmentMatch()] * 3
+        for i, aid in enumerate(tuple(ids)[:3]):
+            if aid and (meta := self.repo.get_augment(aid)):
+                slots[i] = AugmentMatch(meta, 1., matched_name=meta.name)
+        return tuple(slots)
+
+    def set_candidates(self, ids, *, automatic=False):
+        matches = self._matches_for_ids(ids)
+        if automatic and (self.candidate_origin in ("manual", "live") or self.offer_was_consumed(matches)):
+            return
+        self.set_candidate_matches(matches, origin="hud" if automatic else "manual")
+
+    def _store_offer(self, matches, origin: CandidateOrigin | None, texts=()):
+        # 三个位置始终保留。补充词库只有卡名，没有可用于推荐或确认的统计 ID。
+        slots = tuple(matches)[:3]
+        self.candidate_slots = slots + (AugmentMatch(),) * (3 - len(slots))
+        self.card_slots = tuple(slot.augment_id for slot in self.candidate_slots)
+        self.candidate_ids = tuple(dict.fromkeys(i for i in self.card_slots if i))
+        self.candidate_texts = texts or tuple(slot.name for slot in self.candidate_slots)
+        self.candidate_origin = origin if self.has_offer or any(self.candidate_texts) else None
+
+    def set_candidate_matches(self, matches, *, origin: CandidateOrigin, texts=()):
+        """手动编辑（包括尚未补全的词）、清空、F8 和接口换卡使排队中的旧帧失效。"""
+        if origin in ("manual", "f8", "live"):
+            self._candidate_generation += 1
+        self._store_offer(matches, origin, texts)
         self._rank()
 
+    @staticmethod
+    def _offer_keys(slots):
+        return frozenset(m.augment_id or m.name for m in slots if m.recognized and not m.low_confidence)
+
+    def offer_was_consumed(self, slots):
+        # 选择动画中，已选卡可能先消失，剩余两张仍然会被扫描器认作一组。
+        keys = self._offer_keys(slots)
+        return bool(keys and (keys.intersection(self.picked_ids) or keys <= self._consumed_offer))
+
+    def scanned_offer_gone(self):
+        # 标题确实消失后，下一轮可以再次出现未选中的卡。
+        self._consumed_offer = frozenset()
+        if self.hud_owned:
+            self.set_candidates((), automatic=True)
+
     def _set_picks(self, ids, *, manual=False):
-        if ids == self.picked_ids or self.closed:
+        if ids == self.picked_ids or self.closed or (manual and self.identity_unconfirmed):
             return False
-        if manual and not self.demo and self.phase in ("InProgress", "EndOfGame") and self._match_id:
+        if manual and not self.demo and self._match_id:
+            if self._launching_update:
+                self.notice.emit("正在启动更新程序，暂时无法更正本局记录")
+                return False
             try:
-                record = self.orchestrator.replace_augments(
+                accepted, record = self.orchestrator.try_replace_augments(
                     ids, game_generation=self._game_generation, match_id=self._match_id)
             except (DatabaseError, ValueError, OSError) as exc:
                 self.notice.emit(f"无法更新本局记录。{exc}")
                 return False
-            if self.last_record and not record:
-                self.notice.emit("该局已不可更正，请在战绩页核对")
+            if not accepted:
+                if self.last_record:
+                    self.notice.emit("该局已不可更正，请在战绩页核对")
                 return False
             if record:
                 if self.last_record and record.match_id == self.last_record.match_id:
                     self.last_record = record
                 self.history_changed.emit()
+        added = set(ids).difference(self.picked_ids)
+        if self._consumed_offer.intersection(self.picked_ids).difference(ids):
+            self._consumed_offer = frozenset()
         self.picked_ids = tuple(ids)
         self._pick_generation += 1
+        picked = added.intersection(self.candidate_ids)
+        if picked and (manual or self.candidate_origin != "manual"):
+            # 先整体撤下这轮候选，再通知任何视图，避免短暂发布剩余两张的推荐。
+            self._consumed_offer = self._offer_keys(self.candidate_slots) | picked
+            self._candidate_generation += 1
+            self._store_offer((), None)
+            self.recommendations = []
+            self.offer_consumed.emit()
         self.picks_changed.emit()
         self._rank()
         self._refresh_live()
         return True
 
     def confirm_pick(self, aid):
-        if (not self.identity_unconfirmed and aid in self.candidate_ids and aid not in self.picked_ids
+        if (aid in self.candidate_ids and aid not in self.picked_ids
                 and self._set_picks((*self.picked_ids, aid), manual=True)):
-            self.set_candidates(())
             self.notice.emit(f"拿下啦！本局已选「{self.repo.get_augment(aid).name}」~")
 
     def remove_pick(self, aid):
@@ -570,10 +643,14 @@ class AppController(QObject):
         # 标题扫描无需隐藏助手。两种自动模式不能轮流占用同一个 OCR 队列。
         return self.settings.auto_ocr and not self.settings.hud_auto_scan and not self.hud_paused
 
+    def _can_refresh_legacy_offer(self):
+        # 全是补充卡时没有确认按钮，允许旧版定时识别继续刷新自己的候选。
+        return self.candidate_origin is None or (self.candidate_origin == "legacy" and not self.candidate_ids)
+
     def _auto_ocr(self):
         if (self._legacy_ocr_enabled() and not self.demo and not self.is_other_mode
                 and not self.identity_unconfirmed and self.phase == "InProgress" and not self.is_loading
-                and not self.candidate_ids and not self.ocr_busy and not QGuiApplication.focusWindow()):
+                and self._can_refresh_legacy_offer() and not self.ocr_busy and not QGuiApplication.focusWindow()):
             self.request_ocr(automatic=True)
 
     def dismiss_ocr_overlay(self):
@@ -587,19 +664,22 @@ class AppController(QObject):
             # 自动识别尚未完成时也响应 F8，复用同一帧，避免排队重复截图。
             if not automatic:
                 self._ocr_manual = True
-                if self.main_window_hidden:
-                    self._ocr_overlay_pending = True
+                self._ocr_overlay_pending = True
             return
-        game_hwnd = None
-        if automatic and not path:
-            if not self._legacy_ocr_enabled() or self.identity_unconfirmed:
+        game_hwnd = manual_window = None
+        if path is None:
+            if automatic and (not self._legacy_ocr_enabled() or self.identity_unconfirmed):
                 return
             window = find_lol_game_window()
-            if not is_game_foreground(window):
-                return
-            game_hwnd = window[0]
-        # 截图会临时隐藏窗口，只有用户在主窗已隐藏时主动识别才需要呼出浮窗。
-        self._ocr_overlay_pending = self.main_window_hidden and not automatic
+            if automatic:
+                if not is_game_foreground(window):
+                    return
+                game_hwnd = window[0]
+            elif is_usable_game_window(window) and (
+                    window[2] or QGuiApplication.focusWindow() is not None or is_assistant_foreground()):
+                manual_window = window
+        # 以识别结束时的主窗状态决定是否弹出。用户中途主动收起时撤销请求。
+        self._ocr_overlay_pending = not automatic
         self._ocr_manual = not automatic
         self.ocr_busy = True
         self.ocr_busy_changed.emit()
@@ -618,24 +698,38 @@ class AppController(QObject):
             self.ocr_busy_changed.emit()
             if game_hwnd is not None and not manual and not self._legacy_ocr_enabled():
                 return
-            if error:
+            if error or (manual and matches is None):
                 # 手工候选可能已更改，但本局旧贴片仍需撤销。其它对局的失败不能影响当前结果。
-                if not self.closed and generation[1:] == context()[1:] and matcher is self.matcher:
+                if not self.closed and generation[1:] == context()[1:]:
+                    if manual and self.candidate_origin == "f8" and generation == context():
+                        self.set_candidates(())
                     self.ocr_failed.emit()
-                    self.notice.emit(f"咦，识图卡住啦，试试手动快搜~\n{error}")
+                    message = "咦，识图卡住啦，试试手动快搜~"
+                    if manual:
+                        self.ocr_error.emit(message)
+                        if show_overlay and self.main_window_hidden:
+                            self.show_overlay_requested.emit()
+                    self.notice.emit(f"{message}\n{error or '游戏窗口已切换'}")
                 return
-            if matches is None or generation != context() or matcher is not self.matcher:
+            if self.closed or matches is None or generation != context():
+                return
+            if matcher is not self.matcher:
+                matches = rematch_cards(matches, self.matcher)
+            if self.offer_was_consumed(matches):
+                if manual:
+                    self.notice.emit("这轮已经拿下啦，等下一轮再瞅瞅~")
                 return
             if manual:
-                self.set_candidates(m.augment_id for m in matches)
+                self.set_candidate_matches(matches, origin="f8")
             else:
                 if (not self.settings.auto_ocr or self.phase != "InProgress" or self.is_other_mode
-                        or self.is_loading or self.identity_unconfirmed or self.candidate_ids
-                        or not any(m.matched for m in matches)
-                        or any(m.low_confidence or m.augment_id in self.picked_ids for m in matches)):
+                        or self.is_loading or self.identity_unconfirmed or not self._can_refresh_legacy_offer()
+                        or len(matches) != 3 or any(not m.recognized or m.low_confidence for m in matches)):
+                    return
+                if tuple(matches) == self.candidate_slots:
                     return
                 # 旧版定时识别先命中时，也允许标题扫描器接管刷新和消失确认。
-                self.set_candidates((m.augment_id for m in matches), automatic=True)
+                self.set_candidate_matches(matches, origin="legacy")
             self.ocr_finished.emit(matches)
             if show_overlay and self.main_window_hidden:
                 self.show_overlay_requested.emit()
@@ -649,7 +743,8 @@ class AppController(QObject):
                     self.capturing.emit(False)
                     return None
                 return recognize_cards(self.ocr, matcher, regions, Path(path) if path else None,
-                                       self.tasks.stopping, lambda: self.capturing.emit(False), game_hwnd)
+                                       self.tasks.stopping, lambda: self.capturing.emit(False),
+                                       game_hwnd, manual_window)
 
             self.tasks.submit("ocr", work, done)
 
@@ -805,8 +900,18 @@ class AppController(QObject):
         self._icon_pending.clear()
         self._icon_paths.clear()
         self._icon_retry.clear()
-        self.card_slots = tuple(i if i and self.repo.get_augment(i) else None for i in self.card_slots)
-        self.candidate_ids = tuple(dict.fromkeys(i for i in self.card_slots if i))
+        slots = []
+        for match in self.candidate_slots:
+            if match.matched:
+                meta = self.repo.get_augment(match.augment_id)
+                match = AugmentMatch(meta, match.score, matched_name=meta.name) if meta else AugmentMatch()
+            elif match.known_untracked:
+                updated = self.matcher.match(match.name)
+                if updated.name == match.name:
+                    match = replace(updated, score=match.score)
+            slots.append(match)
+        self._store_offer(slots, self.candidate_origin,
+                          self.candidate_texts if self.candidate_origin == "manual" else ())
         self.data_changed.emit()
         self._refresh_advice()
 
@@ -970,27 +1075,37 @@ class AppController(QObject):
                 archive, APP_DIR, os.getpid(), expected_sha256=expected_sha256,
                 stopping=self.tasks.stopping)
 
+        def failed(error):
+            message = f"更新未完成。{error}"
+            self._update_state(message)
+            self.notice.emit(message)
+
+        def launched(_, error):
+            if error:
+                self.orchestrator.resume_writes()
+                self._launching_update = False
+                failed(error)
+                return
+            self._update_state("正在退出并安装更新…", busy=True)
+            self.quit_requested.emit()
+            if not self.closed:
+                QCoreApplication.quit()
+
         def done(path, error):
-            if not error and FROZEN:
-                try:
+            if error:
+                failed(error)
+            elif not FROZEN:
+                self._update_state(f"更新包已下载到 {path}")
+                self.update_downloaded.emit(path)
+            else:
+                self._launching_update = True
+                self._update_state("正在启动更新程序…", busy=True)
+
+                def launch():
                     self.orchestrator.flush_writes()
                     launch_updater_script(path)
-                except (OSError, RuntimeError, ValueError, DatabaseError) as exc:
-                    self.orchestrator.resume_writes()
-                    error = exc
-                else:
-                    self._update_state("正在退出并安装更新…", busy=True)
-                    self.quit_requested.emit()
-                    if not self.closed:
-                        QCoreApplication.quit()
-                    return
-            if error:
-                message = f"更新未完成。{error}"
-                self._update_state(message)
-                self.notice.emit(message)
-                return
-            self._update_state(f"更新包已下载到 {path}")
-            self.update_downloaded.emit(path)
+
+                self.tasks.submit("update", launch, launched)
 
         self.tasks.submit("update", run, done)
 

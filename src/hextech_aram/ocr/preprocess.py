@@ -24,6 +24,11 @@ def signature_changed(previous: bytes, current: bytes) -> bool:
     return np.count_nonzero(diff > 26) >= 8
 
 
+def has_title_texture(signatures: tuple[bytes, ...]) -> bool:
+    """增强探测至少要有两个非空白卡位，避免在黑屏或纯色遮罩上重复放大。"""
+    return sum(max(sig) - min(sig) > 12 for sig in signatures) >= 2
+
+
 def is_flashing(previous: tuple[bytes, ...], current: tuple[bytes, ...]) -> bool:
     """只抑制大面积明暗突变时的低频探测。下一帧仍与最新画面比较。"""
     if not previous:

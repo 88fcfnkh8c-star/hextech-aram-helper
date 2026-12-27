@@ -396,7 +396,7 @@ class SettingsView(QWidget):
         self.auto_ocr.toggled.connect(self.controller.set_auto_ocr)
         row.addWidget(self.auto_ocr)
         layout.addLayout(row)
-        layout.addWidget(label("整卡选区按主屏比例计算，自动扫描的标题区单独校准。", 12, MUTED))
+        layout.addWidget(label("整卡和标题分别校准，优先对齐游戏窗口，无游戏时使用主屏。", 12, MUTED, wrap=True))
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(4)

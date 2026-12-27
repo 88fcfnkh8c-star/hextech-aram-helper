@@ -98,6 +98,8 @@ def main(*, single_instance=False) -> int:
 
     if args.check or args.sync or args.export or args.package:
         repo = DataRepository(band=settings.band, offline=args.offline)
+        if repo.using_fallback and repo.fallback_error:
+            print(repo.fallback_error, file=sys.stderr)
         source = "离线样本" if repo.using_fallback else "完整缓存"
         print(f"{source}  {repo.meta.patch} 常规  {len(repo.list_heroes())} 名英雄  "
               f"{len(repo.get_all_augments())} 个海克斯  {len(repo.bundle.items)} 件装备")

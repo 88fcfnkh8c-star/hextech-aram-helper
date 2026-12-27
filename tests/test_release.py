@@ -35,7 +35,7 @@ def test_release_uses_versioned_portable_layout_and_sample_allowlist(tmp_path, m
     assert tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"] == APP_VERSION
     assert release.ARCHIVE == f"HextechAramHelper-v{APP_VERSION}-win64.zip"
     assert all(term in release.DEFAULT_NOTES for term in
-               (f"v{APP_VERSION}", "HUD", "贴片", "WinRT", "宽带", "超宽屏", "补识", "校准", "胜率"))
+               (f"v{APP_VERSION}", "F8", "校准", "断线", "神秘卡", "浮窗", "720p", "更新脚本"))
     icon = tmp_path / "icon.ico"
     release.draw_icon(icon)
     with Image.open(icon) as image:
@@ -148,6 +148,45 @@ def test_remove_only_verified_previous_archive(tmp_path, release, previous):
     sha.write_text(f"{hashlib.sha256(b'old').hexdigest()}  {archive.name}\n", encoding="utf-8")
     release.remove_previous_archive(tmp_path)
     assert not archive.exists() and not sha.exists() and source.read_bytes() == b"source"
+
+
+def test_remove_all_previous_releases_keeps_unverified_and_unrelated_files(tmp_path, release):
+    def bundle(name):
+        archive = tmp_path / name
+        archive.write_bytes(name.encode())
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        sidecar = archive.with_suffix(".zip.sha256")
+        sidecar.write_text(f"{digest}  {name}\n", encoding="utf-8")
+        return archive, sidecar
+
+    previous = [path for version in ("0.10.12", "1.1.0", "1.1.1", "1.1.2", "1.1.3")
+                for path in bundle(f"{release.NAME}-v{version}-win64.zip")]
+    for name in (release.ARCHIVE, "hextech-aram-helper.zip", "HextechAramHelper-vbackup-win64.zip",
+                 "HextechAramHelper-v1.0.2-win32.zip", "Other-v1.0.2-win64.zip"):
+        bundle(name)
+    archive, _ = bundle(f"{release.NAME}-v1.0.2-win64.zip")
+    archive.write_bytes(b"changed")
+    archive, sidecar = bundle(f"{release.NAME}-v1.0.3-win64.zip")
+    sidecar.write_text(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  wrong.zip\n", "utf-8")
+    (tmp_path / f"{release.NAME}-v1.0.4-win64.zip").write_bytes(b"no sidecar")
+    keep = {path: path.read_bytes() for path in tmp_path.iterdir() if path not in previous}
+    release.remove_previous_archive(tmp_path)
+    assert {path: path.read_bytes() for path in tmp_path.iterdir()} == keep
+
+
+@pytest.mark.parametrize("link,method", [("dist", "is_junction"), ("archive", "is_symlink"),
+                                         ("checksum", "is_symlink")])
+def test_archive_cleanup_skips_links_without_opening_them(tmp_path, release, monkeypatch, link, method):
+    archive = tmp_path / "HextechAramHelper-v1.1.3-win64.zip"
+    archive.write_bytes(b"old")
+    checksum = archive.with_suffix(".zip.sha256")
+    checksum.write_text(f"{hashlib.sha256(b'old').hexdigest()}  {archive.name}\n", "utf-8")
+    linked = {"dist": tmp_path, "archive": archive, "checksum": checksum}[link]
+    original = getattr(Path, method)
+    monkeypatch.setattr(Path, method, lambda path: path == linked or original(path))
+    monkeypatch.setattr(hashlib, "file_digest", lambda *_: pytest.fail("读取了链接目标"))
+    release.remove_previous_archive(tmp_path)
+    assert archive.exists() and checksum.exists()
 
 
 def test_check_commands_and_published_manifest(release, tmp_path):

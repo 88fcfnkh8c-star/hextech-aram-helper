@@ -610,7 +610,7 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentIndex(index)
 
     def _ocr_result(self, matches):
-        if any(m.matched for m in matches):
+        if any(m.recognized for m in matches):
             self.navigate(0)
             if self.settings_dialog.isVisible():
                 self.settings_dialog.hide()
@@ -793,10 +793,8 @@ class MainWindow(QMainWindow):
                     self.open_settings()
 
         self.calibrator.finished.connect(restore)
-        if titles:
-            self.calibrator.show()
-        else:
-            self.calibrator.showFullScreen()
+        # 标定窗口已按游戏客户区或主屏定位，全屏会覆盖客户区几何。
+        self.calibrator.show()
         self.calibrator.activateWindow()
 
     def quit_application(self):

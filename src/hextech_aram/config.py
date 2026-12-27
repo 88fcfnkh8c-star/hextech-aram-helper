@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile
 from typing import Literal, Self, get_args
 from urllib.parse import urlsplit
 
-APP_VERSION = "1.1.3"
+APP_VERSION = "1.1.4"
 DEFAULT_UPDATE_SOURCE = "88fcfnkh8c-star/hextech-aram-helper"
 DEFAULT_UPDATE_REPO_URL = f"https://github.com/{DEFAULT_UPDATE_SOURCE}"
 UPDATE_CHECK_MINUTES_RANGE = (5, 1440)
@@ -26,9 +26,12 @@ DATA_DIR = APP_DIR / "data"
 CACHE_DIR = DATA_DIR / "cache"
 ICON_CACHE_DIR = DATA_DIR / "icons"
 UPDATES_DIR = DATA_DIR / "updates"
+PACKAGED_FALLBACK_DIR = BUNDLE_DIR / "data" / "fallback"
+if FROZEN and BUNDLE_DIR == APP_DIR and (APP_DIR / "_internal").is_dir():
+    PACKAGED_FALLBACK_DIR = APP_DIR / "_internal" / "data" / "fallback"
 FALLBACK_DIR = DATA_DIR / "fallback"
 if FROZEN and not FALLBACK_DIR.is_dir():
-    FALLBACK_DIR = BUNDLE_DIR / "data" / "fallback"
+    FALLBACK_DIR = PACKAGED_FALLBACK_DIR
 DB_PATH = DATA_DIR / "personal.db"
 SETTINGS_PATH = APP_DIR / "settings.json"
 LOGS_DIR = APP_DIR / "logs"

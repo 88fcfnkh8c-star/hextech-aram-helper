@@ -289,11 +289,11 @@ def test_sync_failure_preserves_last_good_snapshot(synced, failure, monkeypatch)
 
 
 def test_incomplete_manifest_leaves_first_run_offline(tmp_path):
-    server = MockServer()
+    server = MirrorServer()
     del server.manifest["files"]["bands/mid/hero_spells.json"]
     with pytest.raises(SyncError, match="hero_spells.json"):
         SyncService(tmp_path, session=server).sync()
-    assert len(server.calls) == 1
+    assert server.calls == [f"{base}/latest.json" for base in MIRRORS.values()]
     assert not list(tmp_path.iterdir())
     assert DataRepository(tmp_path).using_fallback
 
@@ -389,6 +389,8 @@ def test_ignore_unrelated_static_placeholder_but_validate_active_name():
 def test_extra_static_augment_names_only_extend_ocr():
     docs = decode_files({name: (FALLBACK_DIR / name).read_bytes() for name in ALL_FILES})
     cherry = docs["static/cherry-augments.json"]
+    # 排除离线词库自带的补充名和正式问号卡，只验证下方注入的记录。
+    cherry[:] = [row for row in cherry if str(row["id"]) in docs["augments.json"]]
     extras = ("心灵净化", "卡皮巴拉空投", "雪球扭蛋机", "魄罗爆破手")
     invalid = ("", "  ", "？？？", "TFT_测试用", "Test_Augment", "占位符", "123", None, 42)
     cherry.extend({"id": i, "nameTRA": name} for i, name in enumerate((*extras, *invalid), 10000))
@@ -550,6 +552,42 @@ def test_api_error_with_200_status_retries_another_mirror(tmp_path):
     assert not DataRepository(tmp_path).using_fallback
 
 
+@pytest.mark.parametrize("bad", [
+    {"files": None}, {"files": []}, {"files": {}},
+    {"patch": None}, {"patch": ""}, {"mode": []}, {"path": False}, {"path": ""},
+    {"static_sha256": None}, {"static_sha256": {"static/version.json": "z" * 64}},
+])
+def test_invalid_manifest_structure_retries_before_downloading_files(tmp_path, bad):
+    server = MirrorServer()
+    first = f"{MIRRORS['github']}/latest.json"
+    server.faults[first] = _json(server.manifest | bad)
+    result = SyncService(tmp_path, session=server).sync()
+    assert server.calls[:2] == [first, f"{MIRRORS['jsdelivr']}/latest.json"]
+    assert result.source_used == "jsdelivr,github"
+    assert not DataRepository(tmp_path).using_fallback
+
+
+@pytest.mark.parametrize("entry", [
+    pytest.param(None, id="missing"), [], {}, {"sha256": 1},
+    {"sha256": "a" * 63}, {"sha256": "G" * 64},
+])
+def test_invalid_required_digest_retries_even_for_last_band_file(tmp_path, entry):
+    server = MirrorServer()
+    first = f"{MIRRORS['github']}/latest.json"
+    name = ARAMHEX_FILES[-1]
+    files = server.manifest["files"].copy()
+    if entry is None:
+        del files[name]
+    else:
+        files[name] = entry
+    server.faults[first] = _json(server.manifest | {"files": files})
+    server.manifest["files"][name]["sha256"] = server.manifest["files"][name]["sha256"].upper()
+    result = SyncService(tmp_path, session=server).sync()
+    assert server.calls[:2] == [first, f"{MIRRORS['jsdelivr']}/latest.json"]
+    assert result.source_used == "jsdelivr,github"
+    assert not DataRepository(tmp_path).using_fallback
+
+
 def test_no_valid_manifest_leaves_cache_untouched(synced):
     service, _, _ = synced
     server = MirrorServer()
@@ -571,6 +609,16 @@ def test_remote_manifest_cannot_traverse_directories(tmp_path, field, bad):
     with pytest.raises(SyncError, match="版本"):
         SyncService(tmp_path, session=server).sync()
     assert server.calls == [f"{ARAMHEX_BASE_URL}/latest.json"]
+    assert not list(tmp_path.iterdir())
+
+
+def test_unsafe_path_stops_even_if_manifest_also_lacks_required_files(tmp_path):
+    server = MirrorServer()
+    first = f"{MIRRORS['github']}/latest.json"
+    server.faults[first] = _json({"path": "../../outside", "files": {}})
+    with pytest.raises(SyncError, match="版本"):
+        SyncService(tmp_path, session=server).sync()
+    assert server.calls == [first]
     assert not list(tmp_path.iterdir())
 
 

@@ -16,7 +16,7 @@ from ..models import AugmentRecommendation, DetectedHudCard
 from ..monitor.window_tracker import WindowRect
 from ..ocr.augment_matcher import HIGH_CONFIDENCE
 from ..ocr.game_scanner import title_regions_for
-from .augment_copy import action_key, action_text, hud_mood, hud_placeholder, tier_text
+from .augment_copy import MYSTERY_BADGE, action_key, action_text, hud_mood, hud_placeholder, tier_text
 from .theme import BAND_NAMES, CYAN, GOLD, MUTED, PURPLE, RED, TEXT, TIER_COLORS, display_hero
 
 _DOCK_GAP = 2
@@ -40,6 +40,30 @@ def _screen_for(rect: WindowRect):
 
 def _logical_box(physical: QRect, origin: QPoint, dpr: float) -> QRect:
     return QRect(origin + (physical.topLeft() - origin) / dpr, physical.size() / dpr)
+
+
+def _physical_box(logical: QRect, screen) -> QRect:
+    origin, dpr = screen.geometry().topLeft(), screen.devicePixelRatio()
+    return QRect(origin + (logical.topLeft() - origin) * dpr, logical.size() * dpr)
+
+
+def _free_regions(bounds: QRect, blocked: list[QRect]):
+    """以遮挡物的左右边为界，合并每个候选宽度内的遮挡行，留下连续可用的矩形。"""
+    boxes = [box.intersected(bounds) for box in blocked if box.intersects(bounds)]
+    boxes.sort(key=QRect.top)
+    for left in sorted({bounds.left(), *(box.right() + 1 for box in boxes)}):
+        for right in sorted({bounds.right(), *(box.left() - 1 for box in boxes)}, reverse=True):
+            if right < left:
+                continue
+            top = bounds.top()
+            for box in boxes:
+                if box.right() < left or box.left() > right:
+                    continue
+                if top < box.top():
+                    yield QRect(left, top, right - left + 1, box.top() - top)
+                top = max(top, box.bottom() + 1)
+            if top <= bounds.bottom():
+                yield QRect(left, top, right - left + 1, bounds.bottom() - top + 1)
 
 
 def _anchor_screen(rect: WindowRect, x: int, y: int, dx: float, dy: float) -> tuple[QPoint, float]:
@@ -230,9 +254,8 @@ class _CardTagPanel(_Panel):
     frosted = True
 
     def set_card(self, rec, name, *, known_untracked=False):
-        self.name = name
+        self.name = name if rec or known_untracked else ""
         self.rec = rec
-        self.known_untracked = known_untracked
         action = action_key(rec)
         self.action = action_text(rec)
         self.accent = _ACTION_COLORS.get(action, MUTED)
@@ -244,11 +267,12 @@ class _CardTagPanel(_Panel):
             self.rate = f"{rec.smoothed_win_rate:.1%}"
             self.delta = "0.0%" if abs(rec.delta_win_rate) < .0005 else f"{rec.delta_win_rate:+.1%}"
             self.rows = ((f"{action} {self.tier} {self.rate} {self.delta} {name}", self.accent),)
-        elif known_untracked:
-            self.action = "？神秘卡"
-            self.rows = ((self.action, MUTED), (name, TEXT))
         else:
+            if known_untracked:
+                self.action = action = MYSTERY_BADGE
             self.rows = ((action, MUTED),)
+            if self.name:
+                self.rows += ((self.name, TEXT),)
         if self.link:
             self.rows += ((self.link, GOLD),)
 
@@ -279,9 +303,9 @@ class _CardTagPanel(_Panel):
     def _paint_content(self, p):
         w, rec = self.width(), self.rec
         if not rec or not rec.games:
-            if self.link or self.known_untracked:
+            if self.link or self.name:
                 self._text(p, QRect(6, 8, w - 12, 23), self.action, 14, MUTED, align=Qt.AlignHCenter)
-                self._caption(p, QRect(6, 32, w - 12, 30), self.link or self.name, 11 if self.link else 13,
+                self._caption(p, QRect(6, 31, w - 12, 34), self.link or self.name, 11 if self.link else 13,
                               GOLD if self.link else TEXT)
             else:
                 self._text(p, self.rect(), hud_placeholder(rec), 14, MUTED, align=Qt.AlignHCenter)
@@ -380,9 +404,12 @@ def threat_tags(threats):
 
 
 class _BuildPeekPanel(_Panel):
+    compact_height = 120  # 保留英雄、威胁和核心三件（含下一件标记）。
+
     def __init__(self, controller):
         super().__init__()
         self.controller = controller
+        self.compact = False
         self.pixmaps = {}
         self.names = {}
         self._state = None
@@ -414,6 +441,7 @@ class _BuildPeekPanel(_Panel):
             return False
         self._state = state
         self.advice = advice
+        self.compact = False
         self.names.clear()
         self.pixmaps.clear()
         self.rows = [("暂无核心出装数据", MUTED)]
@@ -448,14 +476,24 @@ class _BuildPeekPanel(_Panel):
             self.rows.append(("下一件  " + name(advice.next_item) if advice.next_item else "核心装备已完成", GOLD))
         else:
             self.rows.append(("暂无核心出装数据", MUTED))
+        self._core_rows = self.rows.copy()
         self.extra_rows = []
         for title, items, color in (("备选", self.counters, CYAN), ("联动", self.linked, PURPLE)):
             if items:
                 self.extra_rows.append((title, items, color))
                 self.rows.append((title + "  " + " / ".join(map(name, items)), color))
         self.rows.append((self.note, MUTED))
+        self._full_rows = self.rows
         self.panel_height = 146 + 36 * len(self.extra_rows)
         return True
+
+    def present_build(self, box, mode, changed, *, compact=False):
+        if self.compact != compact:
+            self.compact = compact
+            self.rows = self._core_rows if compact else self._full_rows
+            changed = True
+        if changed or self.geometry() != box or self.mode != mode:
+            self.present(box, mode)
 
     def _icon(self, p, kind, ident, rect, color):
         image = self.pixmaps.get((kind, ident))
@@ -486,7 +524,8 @@ class _BuildPeekPanel(_Panel):
         if not self.advice:
             self._text(p, self.rect(), "暂无核心出装数据", 14, MUTED, align=Qt.AlignHCenter)
             return
-        p.scale(self.width() / _DRAWER_WIDTH, self.height() / self.panel_height)
+        height = self.compact_height if self.compact else self.panel_height
+        p.scale(self.width() / _DRAWER_WIDTH, self.height() / height)
         hero = self.advice.hero_id
         self._icon(p, "hero", hero, QRect(12, 11, 34, 34), CYAN)
         self._text(p, QRect(56, 7, 122, 21), self.names["hero", hero], 15, TEXT)
@@ -512,6 +551,8 @@ class _BuildPeekPanel(_Panel):
                     p.drawPolyline([QPointF(x + 13, 86), QPointF(x + 16, 89), QPointF(x + 21, 83)])
                 else:
                     self._text(p, rect, "下一件", 10, "#07101E", align=Qt.AlignHCenter, outline=False)
+        if self.compact:
+            return
         for row, (title, items, color) in enumerate(self.extra_rows):
             y = 120 + 36 * row
             self._pill(p, QRect(12, y + 4, 42, 20), title, color)
@@ -541,14 +582,14 @@ class GameHud:
             # 游戏在前台时，普通主窗即便被游戏完全覆盖，Qt 也仍认为它可见。
             if panel is self.main_window and not panel.windowFlags() & Qt.WindowStaysOnTopHint:
                 continue
-            screen = panel.screen()
-            origin = screen.geometry().topLeft()
-            dpr = screen.devicePixelRatio()
-            box = panel.frameGeometry()
-            pos = origin + (box.topLeft() - origin) * dpr
-            size = box.size() * dpr
-            rects.append(WindowRect(pos.x(), pos.y(), size.width(), size.height()))
+            box = _physical_box(panel.frameGeometry(), panel.screen())
+            rects.append(WindowRect(*box.getRect()))
         return tuple(rects)
+
+    def avoid_overlay(self, rect: WindowRect):
+        overlay = getattr(self.main_window, "overlay", None)
+        if overlay is not None and overlay.isVisible() and hasattr(overlay, "avoid_cards"):
+            overlay.avoid_cards(rect, self._reserved_boxes)
 
     def update_cards(self, rect: WindowRect, cards: tuple[DetectedHudCard, ...],
                      recommendations: list[AugmentRecommendation], *, preview=False) -> bool:
@@ -556,7 +597,7 @@ class GameHud:
         # 用同一套物理坐标判断边界和遮挡，选定位置后才转换为各小窗的 Qt 坐标。
         game = QRect(rect.left, rect.top, rect.width, rect.height)
         slots = {card.slot_index: card for card in cards} if preview or settings.hud_overlay_enabled else {}
-        titles = {i: _title_rect(game, card.rect_ratio) for i, card in slots.items()}
+        titles = {card.slot_index: _title_rect(game, card.rect_ratio) for card in cards}
         self._reserved_boxes = list(titles.values())
         by_id = {rec.augment_id: rec for rec in recommendations}
         presented = True
@@ -609,6 +650,8 @@ class GameHud:
                 presented = False
             if label.isVisible():
                 self._reserved_boxes.append(box)
+        if not preview:
+            self.avoid_overlay(rect)
         return presented
 
     def peek(self, rect: WindowRect, visible: bool, *, preview_match=None):
@@ -626,6 +669,9 @@ class GameHud:
         regions = title_regions_for(rect.width, rect.height, c.settings.card_title_regions)
         blocked = [_title_rect(game, region) for region in regions]
         blocked.extend(self._reserved_boxes)
+        overlay = getattr(self.main_window, "overlay", None)
+        if isinstance(overlay, QWidget) and overlay.isVisible() and not overlay.isMinimized():
+            blocked.append(_physical_box(overlay.frameGeometry(), overlay.screen()))
         right = c.settings.corner_position == "top_right"
         x = game.right() if right else game.left()
         # 小屏或高缩放下，先换上下角，再等比收窄，避免盖住 OCR 标题或直贴推荐。
@@ -643,11 +689,33 @@ class GameHud:
                 if bottom:
                     box.moveBottom(game.bottom() - inset)
                 if game.contains(box) and not any(box.intersects(other) for other in blocked):
-                    box = _logical_box(box, origin, dpr)
-                    if changed or panel.geometry() != box or panel.mode != c.settings.hud_background_mode:
-                        panel.present(box, c.settings.hud_background_mode)
+                    panel.present_build(_logical_box(box, origin, dpr), c.settings.hud_background_mode, changed)
                     return
-        panel.hide()
+
+        # 720p 高缩放时，标题和贴片之间可能只剩一条横带。优先保住字号和核心出装。
+        height = panel.compact_height if panel.advice else panel.panel_height
+        best, placement = (0., 0), None
+        for area in _free_regions(game, blocked):
+            # 留出物理像素余量，避免 Qt 分数缩放取整后压到贴片或标题。
+            area.adjust(3, 3, -3, -3)
+            if area.isEmpty():
+                continue
+            edge = area.right() if right else area.left()
+            origin, dpr = _anchor_screen(rect, edge, area.top(),
+                                         (-1 if right else 1) * _DRAWER_WIDTH / 2, height / 2)
+            scale = min(dpr, area.width() / _DRAWER_WIDTH, area.height() / height)
+            rank = (scale / dpr, -abs(x - edge) - (area.top() - game.top()))
+            if scale < min(.75 * dpr, 1.) or rank <= best:
+                continue
+            best = rank
+            box = QRect(area.left(), area.top(), round(_DRAWER_WIDTH * scale), round(height * scale))
+            if right:
+                box.moveRight(edge)
+            placement = _logical_box(box, origin, dpr)
+        if placement is None:
+            panel.hide()
+        else:
+            panel.present_build(placement, c.settings.hud_background_mode, changed, compact=bool(panel.advice))
 
     def undock(self):
         if self._client_edge:

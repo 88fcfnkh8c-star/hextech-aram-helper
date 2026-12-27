@@ -275,10 +275,10 @@ class WinRtOcrEngine:
         texts = []
         for image in images:
             text = self.recognize_image(enhance_title(image))
-            match = matcher.match(text)
+            match = matcher.match_title(text)
             if match.low_confidence:
                 retry = self.recognize_image(enhance_title(image, binary=True))
-                if matcher.match(retry).score > match.score:
+                if matcher.match_title(retry).score > match.score:
                     text = retry
             texts.append(text)
         return texts

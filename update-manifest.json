@@ -1,8 +1,8 @@
 {
-  "version": "1.1.3",
-  "notes": "海克斯大乱斗助手 v1.1.3 修正国服三选一识别与直贴 HUD 定位。WinRT 宽带识别会跟随标题移动，适配超宽屏，漏卡时自动补识。升级自动迁移旧默认区域，保留手动校准。补充词库里的新海克斯会在贴片显示原名，胜率榜单不变。",
-  "sha256": "39b9fdac4bad2f40e02f42aabf10fd59cd8c094796a55433ad98952f8175d6b7",
-  "size_bytes": 104492010,
-  "download_url": "https://github.com/88fcfnkh8c-star/hextech-aram-helper/releases/download/v1.1.3/HextechAramHelper-v1.1.3-win64.zip",
-  "html_url": "https://github.com/88fcfnkh8c-star/hextech-aram-helper/releases/tag/v1.1.3"
+  "version": "1.1.4",
+  "notes": "海克斯大乱斗助手 v1.1.4 优化三选一识别。F8 截图与区域校准对齐游戏窗口，选定后立即收起旧候选，同局短暂断线后保留已选记录。暂无胜率的神秘卡也会显示原名。高缩放下浮窗自动避开卡牌标题，720p 下也能查看出装。程序更新会核对版本，确认更新脚本就绪后才退出。",
+  "sha256": "3f70d7717305874c8aee9c1fd0ec41408ddff1eed954dcb7ab5e5411984e9038",
+  "size_bytes": 104525043,
+  "download_url": "https://github.com/88fcfnkh8c-star/hextech-aram-helper/releases/download/v1.1.4/HextechAramHelper-v1.1.4-win64.zip",
+  "html_url": "https://github.com/88fcfnkh8c-star/hextech-aram-helper/releases/tag/v1.1.4"
 }

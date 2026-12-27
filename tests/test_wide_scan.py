@@ -246,3 +246,284 @@ def test_manual_combines_complementary_hits_without_recapture(matcher, monkeypat
     assert [call.args[0].width for call in engine.recognize_image.call_args_list] == [638, 636, 638]
     assert engine.recognize_lines.call_args.args[0].size == (1306, 205)
     assert grab.call_count == captured.call_count == int(source == "f8")
+
+
+CUSTOM = tuple((x, .25, .2, .10) for x in (.1, .4, .7))
+
+
+def _textured_frame(regions=DEFAULT_CARD_TITLE_REGIONS, background=110, ink=195):
+    """实心亮块产生局部指纹，缺少暗底和密集笔画，必定落入低频探测。"""
+    frame = Image.new("L", (1920, 1080), background)
+    draw = ImageDraw.Draw(frame)
+    for x, y, w, h in regions:
+        cx, cy = round((x + w / 2) * frame.width), round((y + h / 2) * frame.height)
+        draw.rectangle((cx - 55, cy - 9, cx + 55, cy + 9), fill=ink)
+    return frame
+
+
+@pytest.fixture
+def scan_clock(monkeypatch):
+    clock = Mock(return_value=10.)
+    monkeypatch.setattr(game_scanner, "monotonic", clock)
+    return clock
+
+
+def test_bright_custom_calibration_probes_are_bounded_and_require_distinct_titles(matcher, scan_clock):
+    frame = _textured_frame(CUSTOM)
+    engine = Mock()
+    engine.recognize_cards_fast.side_effect = [
+        ["珠光护手", "珠光护手", "尖端发明冢"], ["", "", ""], ["珠光护手", "虚幻武器", "心灵净化"],
+    ]
+    scanner = GameAugmentScanner(engine, matcher, CUSTOM)
+    for step in range(20):
+        scan_clock.return_value = 10 + step / 10
+        assert not scanner.scan_frame(frame).active
+    assert engine.recognize_cards_fast.call_count == 2
+    scan_clock.return_value = 12.
+    result = scanner.scan_frame(frame)
+    assert result.active and [card.augment_id for card in result.cards] == [1048, 1029, None]
+    assert all(card.rect_ratio == CUSTOM[i] for i, card in enumerate(result.cards))
+    assert len(engine.recognize_cards_fast.call_args.args[0]) == 3
+    engine.recognize_lines.assert_not_called()
+
+
+def test_custom_calibration_skips_blank_and_flashing_frames_then_recovers(matcher, scan_clock):
+    engine = Mock(spec=["recognize_image"])
+    engine.recognize_image.side_effect = ["珠光护手", "虚幻武器", ""]
+    scanner = GameAugmentScanner(engine, matcher, CUSTOM)
+    blank = Image.new("L", (1920, 1080))
+    frame = _textured_frame(CUSTOM)
+    assert not scanner.scan_frame(blank).active
+    scan_clock.return_value += 2
+    assert not scanner.scan_frame(blank).active
+    assert not scanner.scan_frame(frame).active
+    engine.recognize_image.assert_not_called()
+    scan_clock.return_value += 1.1
+    assert scanner.scan_frame(frame).active
+    assert [call.args[0].size for call in engine.recognize_image.call_args_list] == [(960, 270)] * 3
+
+
+@pytest.mark.parametrize("label", ["？？？", "???", "？ ？ ？"])
+def test_missing_ping_needs_an_exact_title_and_a_second_card(label):
+    matcher = DataRepository(offline=True).snapshot.matcher
+    ping = matcher.match(label)
+    assert ping.known_untracked and ping.name == "？？？" and ping.score == 1
+    for noisy in ("？", "？？", "????", "!!!", "???！", "？\n？？", "造成伤害？？？", "说明\n???\n持续5秒"):
+        assert not matcher.match(noisy).recognized
+    engine = Mock()
+    engine.recognize_lines.return_value = _lines((label, "???"))
+    engine.recognize_cards_fast.return_value = ["", "", ""]
+    scanner = GameAugmentScanner(engine, matcher)
+    image = Image.new("L", (1920, 1080))
+    assert not scanner.scan_frame(image, force=True).active
+    engine.recognize_lines.return_value = _lines((label, "珠光护手", "虚幻武器"))
+    result = scanner.scan_frame(image, force=True)
+    assert result.active and result.cards[0].raw_text == "？？？"
+    assert result.cards[0].augment_id is None and result.cards[0].confidence == 1
+
+
+@pytest.mark.parametrize("tail", ["叠属性！", "叠属性！ 2"])
+def test_adjacent_wrapped_title_beats_its_prefix_and_covers_both_lines(matcher, tail):
+    engine = Mock()
+    first, second, third = _lines(("属性叠属性", "珠光护手", "虚幻武器"))
+    last = _lines((tail,), dy=24)[0]
+    engine.recognize_lines.return_value = [second, last, third, first]
+    hit = GameAugmentScanner(engine, matcher).scan_frame(Image.new("L", (1920, 1080)), force=True)
+    assert [card.augment_id for card in hit.cards] == [1402, 1048, 1029]
+    _, y, _, h = hit.cards[0].rect_ratio
+    assert (y * 1080, h * 1080) == pytest.approx((422, 44))
+    engine.recognize_cards_fast.assert_not_called()
+
+
+def test_whole_card_extends_exact_title_fragments_only_across_adjacent_lines(matcher):
+    assert matcher.match("属性叠属性\n叠属性！ 2").augment_id == 1402
+    assert matcher.match("属性叠属性\n叠属性！获得额外加成").augment_id == 1402
+    assert matcher.match("【棱彩】无限\n循环往复\n获得额外加成").name == "无限循环往复"
+    assert matcher.match("属性叠属性\n\n叠属性！获得额外加成").augment_id == 1403
+
+
+@pytest.mark.parametrize("slot,offset", [(0, 61), (1, 24)])
+def test_distant_or_different_column_text_cannot_extend_a_title(matcher, slot, offset):
+    engine = Mock()
+    lines = _lines(("属性叠属性", "珠光护手", "虚幻武器"))
+    engine.recognize_lines.return_value = [*lines, _lines(("叠属性！",) * 3, dy=offset)[slot]]
+    result = GameAugmentScanner(engine, matcher).scan_frame(Image.new("L", (1920, 1080)), force=True)
+    assert [card.augment_id for card in result.cards] == [1403, 1048, 1029]
+
+
+@pytest.mark.parametrize("body", ["", "\n获得额外加成"])
+def test_wide_single_prefix_cannot_overwrite_complete_crop(matcher, body):
+    engine = Mock()
+    engine.recognize_lines.return_value = _lines(("属性叠属性",))
+    engine.recognize_cards_fast.return_value = ["属性叠属性\n叠属性！" + body, "虚幻武器", "暴击律动"]
+    result = GameAugmentScanner(engine, matcher).scan_frame(Image.new("L", (1920, 1080)), force=True)
+    assert [card.augment_id for card in result.cards] == [1402, 1029, 1328]
+    assert result.cards[0].rect_ratio == DEFAULT_CARD_TITLE_REGIONS[0]
+
+
+@pytest.mark.parametrize("complete_in_card", [True, False])
+def test_manual_ocr_prefers_longer_wrapped_read_even_when_other_read_is_confident(
+        matcher, monkeypatch, complete_in_card):
+    card = "【棱彩】\n属性叠属性\n叠属性！\n获得额外属性"
+    assert matcher.match(card).augment_id == 1402
+    engine = Mock()
+    engine.recognize_image.side_effect = [
+        card if complete_in_card else "属性叠属性", "珠光护手", "" if complete_in_card else "虚幻武器",
+    ]
+    lines = _lines(("属性叠属性", "珠光护手", "虚幻武器"))
+    if not complete_in_card:
+        lines.append(_lines(("叠属性！",), dy=23)[0])
+    engine.recognize_lines.return_value = lines
+    monkeypatch.setattr(tasks, "capture_screen", lambda: Image.new("L", (1920, 1080)))
+    result = tasks.recognize_cards(engine, matcher, DEFAULT_OCR_REGIONS, None, Event(), lambda: None)
+    assert [m.augment_id for m in result] == [1402, 1048, 1029]
+
+
+@pytest.mark.parametrize("shift", [True, False])
+def test_unresolved_reroll_watches_full_title_and_retries_even_if_static(matcher, scan_clock, shift):
+    engine = Mock()
+    engine.recognize_lines.return_value = _lines(("珠光护手", "", "虚幻武器"))
+    engine.recognize_cards_fast.side_effect = [[""], ["暴击律动"]]
+    frame = _textured_frame()
+    scanner = GameAugmentScanner(engine, matcher)
+    hit = scanner.scan_frame(frame, force=True)
+    assert hit.active and hit.cards[1].confidence == 0
+    assert hit.cards[1].rect_ratio == DEFAULT_CARD_TITLE_REGIONS[1]
+    scan_clock.return_value += .1
+    assert scanner.scan_frame(frame).reused
+    if shift:
+        # 新字完全位于原先由邻卡推断的 20px 高度外。
+        ImageDraw.Draw(frame).rectangle((924, 388, 996, 405), fill=250)
+    else:
+        scan_clock.return_value += 1
+    result = scanner.scan_frame(frame)
+    assert [card.augment_id for card in result.cards] == [1048, 1328, 1029]
+    assert [call.args[0][0].height for call in engine.recognize_cards_fast.call_args_list] == [44, 92]
+    scan_clock.return_value += 5
+    assert scanner.scan_frame(frame).reused
+    assert engine.recognize_lines.call_count == 2
+
+
+@pytest.mark.parametrize("cy,top,bottom", [(495, 383, 517), (353, 335, 475)])
+def test_unresolved_reroll_watches_and_retries_shifted_band_with_default(matcher, scan_clock, cy, top, bottom):
+    frame = _textured_frame()
+    draw = ImageDraw.Draw(frame)
+    for cx in (605, 1315):
+        draw.rectangle((cx - 55, cy - 9, cx + 55, cy + 9), fill=195)
+    engine = Mock()
+    engine.recognize_lines.return_value = _lines(("珠光护手", "", "虚幻武器"), dy=cy - 432)
+    engine.recognize_cards_fast.side_effect = [[""], ["暴击律动"]]
+    scanner = GameAugmentScanner(engine, matcher)
+    first = scanner.scan_frame(frame, force=True)
+    assert first.active and not first.cards[1].confidence
+    _, y, _, h = first.cards[1].rect_ratio
+    assert (round(y * 1080), round((y + h) * 1080)) == (top, bottom)
+    scan_clock.return_value += .1
+    assert scanner.scan_frame(frame).reused
+
+    # 仅在偏移行重随，必须在定时重试前发现变化，且补识时仍包含原框。
+    draw.rectangle((920, cy - 9, 1000, cy + 9), fill=250)
+    assert scanner.scan_frame(frame).cards[1].augment_id == 1328
+    crop, = engine.recognize_cards_fast.call_args.args[0]
+    assert crop.height == bottom - top
+    assert crop.getpixel((crop.width // 2, cy - top)) == 250
+    assert crop.getpixel((crop.width // 2, 428 - top)) == 195
+
+
+def test_custom_unresolved_slot_gets_periodic_single_crop_retry(matcher, scan_clock):
+    engine = Mock()
+    engine.recognize_cards_fast.side_effect = [["珠光护手", "", "虚幻武器"], ["心灵净化"]]
+    scanner = GameAugmentScanner(engine, matcher, CUSTOM)
+    frame = _textured_frame(CUSTOM)
+    assert scanner.scan_frame(frame).active
+    scan_clock.return_value += 1.1
+    assert scanner.scan_frame(frame).cards[1].raw_text == "心灵净化"
+    assert [len(call.args[0]) for call in engine.recognize_cards_fast.call_args_list] == [3, 1]
+
+
+@pytest.mark.parametrize("regions", [DEFAULT_CARD_TITLE_REGIONS, CUSTOM])
+def test_corroborated_noisy_short_titles_and_supplemental_typo(regions):
+    matcher = DataRepository(offline=True).snapshot.matcher
+    engine = Mock()
+    names = ["口易损", "大力口", "灵巧口"]
+    scanner = GameAugmentScanner(engine, matcher, regions)
+    frame = _textured_frame(regions)
+    engine.recognize_lines.return_value = _lines(names)
+    engine.recognize_cards_fast.return_value = names
+    result = scanner.scan_frame(frame, force=True)
+    assert [card.augment_id for card in result.cards] == [1092, 1007, 1022]
+    assert all(.85 <= card.confidence < 1 for card in result.cards)
+    names = ["心灵净华", "珠光护手", "虚幻武器"]
+    engine.recognize_lines.return_value = _lines(names)
+    engine.recognize_cards_fast.return_value = names
+    hit = scanner.scan_frame(frame, force=True)
+    assert hit.cards[0].raw_text == "心灵净化" and hit.cards[0].augment_id is None
+    assert .85 <= hit.cards[0].confidence < 1
+
+
+def test_title_tolerance_is_not_used_for_card_descriptions_or_ambiguous_typos(matcher):
+    for value in ("口易损", "心灵净华", "你的力量提高", "获得额外属性", "大力口"):
+        assert matcher.match(value).low_confidence
+    ambiguous = AugmentMatcher([], ["心灵净化", "心灵净花", "星光剑"])
+    for value in ("心灵净华", "心魂净华", "星光箭"):
+        assert ambiguous.match_title(value).low_confidence
+    assert matcher.match_title("口易损\n额外加成").low_confidence
+
+
+def test_unique_supplemental_typo_does_not_lose_to_tracked_substring():
+    matcher = DataRepository(offline=True).snapshot.matcher
+    match = matcher.match_title("任物：钢化你心")
+    assert match.known_untracked and match.name == "任务：钢化你心" and not match.low_confidence
+    assert matcher.match_title("钢化你心").matched
+
+
+@pytest.mark.parametrize("regions", [DEFAULT_CARD_TITLE_REGIONS, CUSTOM])
+def test_fade_in_bypasses_only_the_previous_failed_frame(matcher, monkeypatch, scan_clock, regions):
+    monkeypatch.setattr(preprocess, "is_likely_augment_strip", lambda image: True)
+    engine = Mock()
+    engine.recognize_lines.return_value = []
+    engine.recognize_cards_fast.side_effect = [["", "", ""], ["珠光护手", "虚幻武器", "暴击律动"]]
+    scanner = GameAugmentScanner(engine, matcher, regions)
+    assert not scanner.scan_frame(_textured_frame(regions, ink=150)).active
+    scan_clock.return_value += .1
+    assert scanner.scan_frame(_textured_frame(regions, ink=153)).reused
+    scan_clock.return_value += .1
+    assert scanner.scan_frame(_textured_frame(regions, ink=235)).active
+    assert engine.recognize_cards_fast.call_count == 2
+
+
+def test_fade_in_crossing_the_dark_background_gate_can_probe_immediately(matcher, scan_clock):
+    def stripes(background, ink):
+        image = Image.new("L", (1920, 1080), background)
+        draw = ImageDraw.Draw(image)
+        for cx in (384, 960, 1536):
+            for x in range(cx - 50, cx + 50, 6):
+                draw.rectangle((x, 312, x + 2, 337), fill=ink)
+        return image
+
+    engine = Mock()
+    engine.recognize_cards_fast.side_effect = [["", "", ""], ["珠光护手", "虚幻武器", "暴击律动"]]
+    scanner = GameAugmentScanner(engine, matcher, CUSTOM)
+    assert not scanner.scan_frame(stripes(72, 121)).active
+    scan_clock.return_value += .15
+    assert scanner.scan_frame(stripes(85, 240)).active
+    assert engine.recognize_cards_fast.call_count == 2
+
+
+@pytest.mark.parametrize("regions", [DEFAULT_CARD_TITLE_REGIONS, CUSTOM])
+def test_two_changed_away_frames_clear_cards_during_probe_cooldown(matcher, scan_clock, regions):
+    engine = Mock()
+    engine.recognize_lines.return_value = _lines()
+    engine.recognize_cards_fast.return_value = ["心灵净化", "暴击律动", "虚幻武器"]
+    scanner = GameAugmentScanner(engine, matcher, regions)
+    assert scanner.scan_frame(_textured_frame(regions), force=True).active
+    engine.reset_mock()
+    battle = _textured_frame(regions, ink=145)
+    scan_clock.return_value += .1
+    assert scanner.scan_frame(battle).active
+    scan_clock.return_value += .1
+    gone = scanner.scan_frame(battle)
+    assert gone.cleared and not gone.active and not gone.cards
+    assert not scanner.scan_frame(battle).cleared
+    engine.recognize_lines.assert_not_called()
+    engine.recognize_cards_fast.assert_not_called()

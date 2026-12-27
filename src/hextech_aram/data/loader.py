@@ -235,22 +235,32 @@ class PreparedSnapshot:
     matcher: AugmentMatcher
 
 
-def _extra_augment_names(cherry: list[dict], tracked: dict[int, AugmentMeta]) -> Iterator[str]:
-    """新强化可能早于统计表上线。忽略其他模式的空名称和测试占位。"""
+def supplemental_augment_name(row: dict) -> str | None:
+    """在线词库和离线采样共用同一套静态名称筛选规则。"""
+    name = row.get("nameTRA")
+    if not isinstance(name, str):
+        return None
+    name = name.strip()
+    # 只有这张有正式 ID 和内部名的问号卡允许纯标点，匿名占位仍需剔除。
+    if (name in ("？？？", "???") and _id(row["id"]) == 1424
+            and row.get("augmentNameId") == "ARAM_MissingPingAugment"):
+        return name
+    if not name.isprintable() or not any(ch.isalpha() for ch in name):
+        return None
     placeholders = ("tft", "test", "placeholder", "测试", "占位")
+    if any(normalize_text(value).startswith(placeholders)
+           for value in (name, row.get("augmentNameId")) if isinstance(value, str)):
+        return None
+    return name
+
+
+def _extra_augment_names(cherry: list[dict], tracked: dict[int, AugmentMeta]) -> Iterator[str]:
+    """新强化可能早于统计表上线，只补充 OCR 词库。"""
     for row in cherry:
         if _id(row["id"]) in tracked:
             continue
-        name = row.get("nameTRA")
-        if not isinstance(name, str):
-            continue
-        name = name.strip()
-        if not name.isprintable() or not any(ch.isalpha() for ch in name):
-            continue
-        if any(normalize_text(value).startswith(placeholders)
-               for value in (name, row.get("augmentNameId")) if isinstance(value, str)):
-            continue
-        yield name
+        if name := supplemental_augment_name(row):
+            yield name
 
 
 def prepare_snapshot(docs: dict[str, Any], *, is_fallback: bool = False) -> PreparedSnapshot:

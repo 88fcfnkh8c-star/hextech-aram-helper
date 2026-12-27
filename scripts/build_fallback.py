@@ -20,7 +20,9 @@ from hextech_aram.config import (
     CACHE_DIR,
     FALLBACK_DIR,
 )
+from hextech_aram.data.loader import supplemental_augment_name
 from hextech_aram.data.metadata import parse_augments
+from hextech_aram.ocr.augment_matcher import normalize_text
 
 DEFAULT_SOURCE = CACHE_DIR / "aramhex" / "16.24" / "normal"
 
@@ -130,13 +132,23 @@ def build_fallback(source: Path = DEFAULT_SOURCE, output: Path = FALLBACK_DIR) -
         fields(row, "name", "apiName", "desc", "tooltip", "dataValues")
         for row in arena["augments"] if row["name"] in lookup
     ]}
-    files["static/cherry-augments.json"] = cherry_sample
     files["static/arena.json"] = arena_sample
     descriptions = sum(bool(row.description) for row in parse_augments(
         cherry_sample, arena_sample, names
     ).values())
     if len(selected) < 30 or descriptions < 60:
         raise ValueError("样本中英雄不足 30 个或带中文效果的海克斯不足 60 个")
+
+    # 与在线 OCR 一样按静态表原序保留每个补充名的首条记录，不扩充统计或效果表。
+    seen = {normalize_text(name) for name in names.values()}
+    for row in cherry:
+        if str(row["id"]) in augments or not (name := supplemental_augment_name(row)):
+            continue
+        key = normalize_text(name) or name
+        if key not in seen:
+            seen.add(key)
+            cherry_sample.append(fields(row, "id", "augmentNameId", "nameTRA"))
+    files["static/cherry-augments.json"] = cherry_sample
 
     meta["sample"] = {
         "source": ARAMHEX_SOURCE,

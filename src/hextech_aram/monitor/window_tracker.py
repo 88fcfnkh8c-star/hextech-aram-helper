@@ -1,6 +1,7 @@
 """只读查询英雄联盟窗口、按键和光标，不注册钩子或改变窗口状态。"""
 
 import ctypes
+import os
 import sys
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -72,6 +73,10 @@ def _client_rect(api, hwnd: int) -> WindowRect | None:
     return WindowRect(origin.x, origin.y, width, height)
 
 
+def _usable_game_rect(rect: WindowRect) -> bool:
+    return rect.width >= 320 and rect.height >= 180
+
+
 def _find_window(api, *, game: bool, kernel32=None) -> tuple[int, WindowRect, bool] | None:
     kernel = _kernel32() if kernel32 is None else kernel32
     if api is None or kernel is None:
@@ -107,9 +112,9 @@ def _find_window(api, *, game: bool, kernel32=None) -> tuple[int, WindowRect, bo
         if not image or image.name.casefold() not in names:
             return None
         rect = _client_rect(api, hwnd)
-        if not rect:
+        if not rect or (game and not _usable_game_rect(rect)):
             return None
-        return rect, pid, window_class == "riotwindowclass"
+        return rect, pid
 
     try:
         # 前台轮询最常见，命中后无需枚举其余应用。标题允许含版本号等附加信息。
@@ -120,7 +125,7 @@ def _find_window(api, *, game: bool, kernel32=None) -> tuple[int, WindowRect, bo
             root = get_ancestor(foreground, _GA_ROOTOWNER)
             if isinstance(root, int) and root and root != foreground:
                 owner = match(root)
-                if owner and owner[2]:
+                if owner:
                     return root, owner[0], True
         if foreground and (direct := match(foreground)):
             return foreground, direct[0], True
@@ -132,9 +137,9 @@ def _find_window(api, *, game: bool, kernel32=None) -> tuple[int, WindowRect, bo
             nonlocal result
             try:
                 if hwnd != foreground and (candidate := match(hwnd)):
-                    rect, pid, riot = candidate
+                    rect, pid = candidate
                     # 无属主的同进程输入窗也可能持有前台。不同实例不能互相借用前台状态。
-                    active = riot and pid == foreground_pid
+                    active = game and pid == foreground_pid
                     if result is None or active:
                         result = hwnd, rect, active
                     return bool(foreground_pid and not active)
@@ -153,12 +158,28 @@ def find_lol_game_window(user32=None, kernel32=None) -> tuple[int, WindowRect, b
     return _find_window(_user32() if user32 is None else user32, game=True, kernel32=kernel32)
 
 
-def is_game_foreground(window: tuple[int, WindowRect, bool] | None) -> bool:
+def is_usable_game_window(window: tuple[int, WindowRect, bool] | None) -> bool:
     """切屏恢复时客户区可能短暂缩成标题栏大小，此时不扫描或显示提示。"""
     if not window:
         return False
-    hwnd, rect, active = window
-    return bool(type(hwnd) is int and hwnd > 0 and active and rect and rect.width >= 320 and rect.height >= 180)
+    hwnd, rect, _ = window
+    return bool(type(hwnd) is int and hwnd > 0 and rect and _usable_game_rect(rect))
+
+
+def is_game_foreground(window: tuple[int, WindowRect, bool] | None) -> bool:
+    return is_usable_game_window(window) and bool(window[2])
+
+
+def is_assistant_foreground(user32=None) -> bool:
+    """原生托盘菜单等前台窗口未必有对应的 Qt 焦点窗口。"""
+    api = _user32() if user32 is None else user32
+    try:
+        hwnd = api.GetForegroundWindow() if api is not None else None
+        pid = wintypes.DWORD()
+        return bool(hwnd and api.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                    and pid.value == os.getpid())
+    except OSError:
+        return False
 
 
 def find_lol_client_window(user32=None, kernel32=None) -> tuple[int, WindowRect, bool] | None:

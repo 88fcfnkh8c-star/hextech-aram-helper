@@ -41,12 +41,19 @@ def integer(value: object, default: int = 0) -> int:
         return default
 
 
-def seconds(value: object) -> float:
+def optional_seconds(value: object) -> float | None:
+    """缺失或无效的计时与明确的零秒有不同含义。"""
+    if isinstance(value, bool):
+        return None
     try:
         number = float(value)
     except (ValueError, TypeError, OverflowError):
-        return 0.0
-    return number if math.isfinite(number) and number > 0 else 0.0
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
+def seconds(value: object) -> float:
+    return optional_seconds(value) or 0.0
 
 
 def read_ids(values: object, key: str) -> tuple[int, ...]:

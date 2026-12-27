@@ -10,6 +10,8 @@ from io import BytesIO
 from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
+from types import SimpleNamespace
+from unittest.mock import Mock
 from zipfile import ZipFile, ZipInfo
 
 import pytest
@@ -192,6 +194,62 @@ def test_github_asset_digest_avoids_blocked_sidecar():
         {"name": "win64.zip.sha256", "browser_download_url": ASSET + ".sha256"},
     ]}})
     assert AppUpdater(server).check_for_update("name/repo", "0.3.1").sha256 == "a" * 64
+    assert server.calls == [GITHUB]
+
+
+@pytest.mark.parametrize("version", ["1.1.4", "1.1.4-rc.2", "1.1.4+build.2"])
+def test_release_selects_only_exact_version_and_its_own_checksum(version):
+    assets = [
+        {"name": f"HextechAramHelper-v{old}-win64.zip", "url": URL + "/old"}
+        for old in ("1.1.3", "1.1.40", "1.1.4-rc.1", "1.1.4+build.1")
+    ]
+    assets.extend([{"name": "hextech-win64-v1.1.2.zip", "url": URL + "/old"},
+                   {"name": "hextech-aram-helper.zip", "url": URL + "/source"}])
+    doc = {"tag_name": "v" + version, "assets": assets}
+    server = Server({GITHUB: doc, URL + ".sha256": b"a" * 64})
+    service = AppUpdater(server)
+    with pytest.raises(UpdateError, match="Windows"):
+        service.check_for_update(GITHUB, "1.1.3")
+    name = f"HextechAramHelper-v{version}-win64.zip"
+    assets.extend([{"name": name, "url": URL}, {"name": name + ".sha256", "url": URL + ".sha256"}])
+    result = service.check_for_update(GITHUB, "1.1.3")
+    assert result.download_url == URL and result.sha256 == "a" * 64
+    assert server.calls == [GITHUB, GITHUB, URL + ".sha256"]
+
+
+@pytest.mark.parametrize("name", [
+    "HextechAramHelper-v1.1.4-win64.zip",
+    "HextechAramHelper-v1.1.4-windows-x86_64.zip",
+    "HextechAramHelper-windows-x86_64-v1.1.4.zip",
+    "HextechAramHelper_windows_x86_64_1.1.4_portable.zip",
+])
+def test_release_prefers_exact_version_over_higher_scoring_generic_zip(name):
+    generic = {"name": "portable-win64.zip", "url": URL, "digest": "sha256:" + "a" * 64}
+    exact = {"name": name, "url": URL + "/exact", "digest": "sha256:" + "b" * 64}
+    assets = [generic, {"name": name.replace("1.1.4", "1.1.3"), "url": URL + "/old"}]
+    service = AppUpdater(Server({GITHUB: {"tag_name": "v1.1.4", "assets": assets}}))
+    assert service.check_for_update(GITHUB, "1.1.3").download_url == URL
+    assets.append(exact)
+    release = service.check_for_update(GITHUB, "1.1.3")
+    assert (release.download_url, release.sha256) == (exact["url"], "b" * 64)
+
+
+def test_release_treats_x86_64_without_version_as_generic_zip():
+    asset = {"name": "HextechAramHelper-windows-x86_64.zip", "url": URL}
+    service = AppUpdater(Server({GITHUB: {"tag_name": "v1.1.4", "assets": [asset]}}))
+    assert service.check_for_update(GITHUB, "1.1.3").download_url == URL
+
+
+@pytest.mark.parametrize("names", [
+    ("first-win64.zip", "second-win64.zip"),
+    ("portable-v1.1.4-win64.zip", "portable-win64-v1.1.4.zip"),
+    ("win64.zip", "win64.zip"),
+])
+def test_release_rejects_ambiguous_best_windows_assets(names):
+    assets = [{"name": name, "url": URL + str(index)} for index, name in enumerate(names)]
+    server = Server({GITHUB: {"tag_name": "v1.1.4", "assets": {"links": assets}}})
+    with pytest.raises(UpdateError, match="多个"):
+        AppUpdater(server).check_for_update(GITHUB, "1.1.3")
     assert server.calls == [GITHUB]
 
 
@@ -436,14 +494,24 @@ def test_source_mode_and_recheck_before_stage(tmp_path, monkeypatch):
 
 def test_detached_updater_launch(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "frozen", True, raising=False)
-    started = []
-    monkeypatch.setattr(subprocess, "Popen", lambda args, **kw: started.append((args, kw)))
     script = tmp_path / "含空格 的目录" / "apply_update.ps1"
+    script.parent.mkdir()
+    ready = script.with_name("ready.ok")
+    process = Mock()
+    process.poll.return_value = None
+    started = Mock(return_value=process)
+    monkeypatch.setattr(subprocess, "Popen", started)
+    clock = SimpleNamespace(monotonic=Mock(side_effect=[0, .05, 3]), sleep=lambda _: ready.touch())
+    monkeypatch.setattr(updater, "time", clock)
     launch_updater_script(script)
-    args, options = started[0]
+    assert ready.is_file() and process.poll.call_count == 2
+    args, options = started.call_args.args[0], started.call_args.kwargs
     assert args[-2:] == ["-File", script]
     assert options["creationflags"] == subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS
     assert options["env"]["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+    with pytest.raises(UpdateError, match="已存在"):
+        launch_updater_script(script)
+    started.assert_called_once()
 
 
 def run_script(script):
@@ -515,6 +583,7 @@ def test_powershell_replaces_and_restarts_without_touching_user_files(
     assert script.name == "apply_update.ps1" and script.is_relative_to(app / "data/updates")
     result = run_script(script)
     assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert (script.parent / "ready.ok").is_file()
     assert (app / EXE).read_bytes() == executable and (app / "_internal/old.dll").read_bytes() == b"new"
     assert (app / "data/fallback/new.json").read_bytes() == b"{}"
     assert all((app / name).read_bytes() == b"keep" for name in protected)
@@ -551,6 +620,7 @@ def test_powershell_rejects_stale_health_marker(tmp_path, monkeypatch, portable_
     script = stage_and_apply_portable_update(package, app, 2147483647)
     (script.parent / "health.ok").write_bytes(b"OK")
     assert run_script(script).returncode != 0
+    assert not (script.parent / "ready.ok").exists()
     assert (app / EXE).read_bytes() == b"previous"
     assert "拒绝复用" in (script.parent / "update.log").read_text(encoding="utf-8")
 

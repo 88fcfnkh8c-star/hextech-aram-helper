@@ -20,8 +20,8 @@ from ..config import (
 )
 from .loader import PreparedSnapshot, prepare_snapshot
 from .snapshot import (
-    ALL_FILES, ARAMHEX_FILES, MANIFEST, STATIC_FILES, SnapshotError, check_hash, decode_files,
-    publish, read_cache, snapshot_dir,
+    ALL_FILES, ARAMHEX_FILES, DATA_ERRORS, MANIFEST, STATIC_FILES, SnapshotError, UnsafeSnapshotPath,
+    check_hash, decode_files, publish, read_cache, snapshot_dir, validate_manifest,
 )
 
 MIRRORS = {
@@ -35,8 +35,6 @@ CHERRY_URL = f"{CDRAGON}/plugins/rcp-be-lol-game-data/global/zh_cn/v1/cherry-aug
 ARENA_URL = f"{CDRAGON}/cdragon/arena/zh_cn.json"
 PACKAGE_FORMAT = "hextech_aram/1"
 ProgressCallback = Callable[[int, int, str], None]
-_DATA_ERRORS = (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError,
-                OverflowError, RecursionError)
 
 
 class SyncError(RuntimeError):
@@ -76,8 +74,7 @@ def _mirrors(mirror: DataMirror, custom: str) -> dict[str, str]:
 def _decode_manifest(raw: bytes) -> dict:
     # 代理偶尔以 HTTP 200 返回 HTML 错误页，也应尝试其他源。
     manifest = json.loads(raw)
-    if not isinstance(manifest, dict) or not {"patch", "mode", "path", "files"} <= manifest.keys():
-        raise SnapshotError("服务器未返回有效的统计清单")
+    validate_manifest(manifest)
     return manifest
 
 
@@ -138,9 +135,9 @@ class SyncService:
                 else:
                     raw = self._get(f"{base}/{relative}")
                 return validate(raw), source
-            except InterruptedError:
+            except (InterruptedError, UnsafeSnapshotPath):
                 raise
-            except (OSError, ValueError, KeyError) as exc:
+            except (OSError, ValueError, KeyError, RecursionError) as exc:
                 errors.append(f"{source}（{exc}）")
         raise SnapshotError(f"无法获取 {relative}，" + "、".join(errors))
 
@@ -156,7 +153,7 @@ class SyncService:
                 cached[name] = (root / name).read_bytes()
                 check_hash(name, cached[name], hashes[name])
             return cached
-        except _DATA_ERRORS:
+        except DATA_ERRORS:
             return None
 
     def _download_static(self, report: Callable[[str], None]) -> dict[str, bytes]:
@@ -225,7 +222,7 @@ class SyncService:
             if "static_sha256" not in manifest:
                 manifest["static_sha256"] = {n: sha256(raw).hexdigest() for n, raw in static.items()}
             result = self._install(manifest, files)
-        except _DATA_ERRORS as exc:
+        except DATA_ERRORS as exc:
             raise SyncError(f"同步失败，保留原有缓存。{exc}") from exc
         report("同步完成")
         return SyncResult(result, patch=manifest["patch"], seq=seq, source_used=",".join(used),
@@ -266,7 +263,7 @@ class SyncService:
             finally:
                 Path(temp.name).unlink(missing_ok=True)
             return path
-        except _DATA_ERRORS as exc:
+        except DATA_ERRORS as exc:
             raise SyncError(f"无法导出数据包。{exc}") from exc
 
     def import_bundle(self, path: Path) -> Path:
@@ -277,5 +274,5 @@ class SyncService:
                 raise SnapshotError("数据包版本或文件列表不符")
             files = {n: package["files"][n].encode("utf-8") for n in ALL_FILES}
             return self._install(package["manifest"], files)
-        except _DATA_ERRORS as exc:
+        except DATA_ERRORS as exc:
             raise SyncError(f"导入失败，保留原有缓存。{exc}") from exc

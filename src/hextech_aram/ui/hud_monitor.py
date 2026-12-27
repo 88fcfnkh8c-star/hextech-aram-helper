@@ -9,7 +9,7 @@ from ..engine import DemoSimulator
 from ..models import DetectedHudCard, LiveMatchState, LivePlayerState
 from ..monitor import window_tracker as tracker
 from ..ocr import GameAugmentScanner
-from ..ocr.augment_matcher import HIGH_CONFIDENCE
+from ..ocr.augment_matcher import HIGH_CONFIDENCE, AugmentMatch
 from ..ocr.game_scanner import title_regions_for
 from .game_hud import GameHud, _screen_for
 
@@ -26,6 +26,23 @@ def _in_corner(rect, position, cursor):
     screen = _screen_for(tracker.WindowRect(corner_x, rect.top, 1, 1)) or _screen_for(rect)
     side = round(48 * screen.devicePixelRatio()) if screen else 48
     return distance < side and y - rect.top < side
+
+
+def _merge_f8(cards, slots, previous):
+    # 只有三槽都可靠且本帧没有换卡证据时，才用 F8 补齐漏读的标题。
+    for old, new in zip(previous, slots):
+        if not old.recognized or old.low_confidence:
+            return cards, slots
+        if new.recognized and (new.augment_id or new.name) != (old.augment_id or old.name):
+            return cards, slots
+
+    merged = []
+    for card in cards:
+        if not slots[card.slot_index].recognized:
+            match = previous[card.slot_index]
+            card = replace(card, augment_id=match.augment_id, raw_text=match.name, confidence=match.score)
+        merged.append(card)
+    return tuple(merged), previous
 
 
 class HudMonitor(QObject):
@@ -58,6 +75,8 @@ class HudMonitor(QObject):
         c.settings_changed.connect(self._settings_changed)
         c.capturing.connect(self._capture)
         c.ocr_failed.connect(self._ocr_failed)
+        c.ocr_finished.connect(self._forget_frame)
+        c.offer_consumed.connect(self._forget_frame)
         self._schedule()
 
     def preview_hud(self, rect=None):
@@ -152,11 +171,19 @@ class HudMonitor(QObject):
 
     def _clear_candidates(self):
         c = self.controller
-        # 手工搜索、F8 或局内接口已经接管候选时，不清空玩家正在核对的结果。
-        if c._hud_candidates and not c.closed:
+        # 关闭扫描器、切换设置不代表 F8 识别的卡已经消失。
+        if c.candidate_origin in ("hud", "legacy") and not c.closed:
             c.set_candidates((), automatic=True)
         self._last_cards = ()
         self._unconfirmed_miss = False
+
+    def _forget_frame(self):
+        # 丢弃整个扫描器，不与仍在识别该帧的工作线程并发修改其缓存。
+        self._scanner = self._rendered = self._last_layout = None
+        self._last_cards = ()
+        self._unconfirmed_miss = False
+        if self._preview_rect is None:
+            self.hud.hide()
 
     def _suspend(self):
         # 失焦或数据重载会使排队中的帧失效，但不代表标题消失。保留候选及其所有权。
@@ -309,6 +336,7 @@ class HudMonitor(QObject):
             else:
                 self._suspend()
             self._context = context
+        self.hud.avoid_overlay(rect)
         if not c.ocr_busy:
             if self._last_cards and self._rendered is None and s.hud_auto_scan:
                 # 切回前台时马上恢复画面。只重画贴片，不能覆盖失焦期间玩家的输入。
@@ -376,27 +404,50 @@ class HudMonitor(QObject):
         c.tasks.submit("ocr", scan, done)
 
     def _display(self, rect, result):
+        c = self.controller
         if not result.active:
-            if self._last_cards or self.controller._hud_candidates:
+            if self._last_cards or c.hud_owned or c._consumed_offer:
                 # 新扫描器没有此前的命中记录，需补做两帧确认。正常扫描器已在 cleared 时确认。
                 if not result.cleared and not self._unconfirmed_miss:
                     self._unconfirmed_miss = True
                     return
-                self._clear_candidates()
+                c.scanned_offer_gone()
+                self._last_cards = ()
+                self._unconfirmed_miss = False
                 self.hud.update_cards(rect, (), [])
                 self._rendered = None
             return
-        self._last_cards = result.cards
-        self._last_layout = (rect.width, rect.height, tuple(self.controller.settings.card_title_regions))
+        cards = result.cards
+        slots = self._slots(cards)
+        if c.candidate_origin == "f8":
+            cards, slots = _merge_f8(cards, slots, c.candidate_slots)
         self._unconfirmed_miss = False
-        self._render(rect, result.cards, update_candidates=True)
+        if c.offer_was_consumed(slots):
+            # 选择动画未结束时，即使是新扫描器的高置信度结果也不能重新挂上贴片。
+            if self._last_cards:
+                self._forget_frame()
+            return
+        self._last_cards = cards
+        self._last_layout = (rect.width, rect.height, tuple(c.settings.card_title_regions))
+        if (c.candidate_origin is None or c.hud_owned) and slots != c.candidate_slots:
+            c.set_candidate_matches(slots, origin="hud")
+        self._render(rect, cards)
 
-    def _render(self, rect, cards, *, update_candidates=False):
+    def _slots(self, cards):
+        slots = [AugmentMatch()] * 3
+        for card in cards:
+            if card.confidence < HIGH_CONFIDENCE:
+                continue
+            if card.augment_id is None and card.raw_text:
+                slots[card.slot_index] = AugmentMatch(None, card.confidence, True, card.raw_text)
+            elif card.augment_id and (meta := self.controller.repo.get_augment(card.augment_id)):
+                slots[card.slot_index] = AugmentMatch(meta, card.confidence, matched_name=meta.name)
+        return tuple(slots)
+
+    def _render(self, rect, cards):
         c = self.controller
         s = c.settings
         ids = tuple(card.augment_id if card.confidence >= HIGH_CONFIDENCE else None for card in cards)
-        if update_candidates and ids != c.card_slots and (not c.candidate_ids or c._hud_candidates):
-            c.set_candidates(ids, automatic=True)
         state = (cards, c._candidate_generation, c.picked_ids, c.repo.band, s.strategy,
                  s.hud_overlay_enabled, s.hud_label_position, s.hud_background_mode)
         if state == self._rendered:

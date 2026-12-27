@@ -35,9 +35,10 @@ EXE = f"{NAME}.exe"
 ARCHIVE = f"{NAME}-v{APP_VERSION}-win64.zip"
 MANIFEST = "update-manifest.json"
 DEFAULT_NOTES = (
-    f"海克斯大乱斗助手 v{APP_VERSION} 修正国服三选一识别与直贴 HUD 定位。"
-    "WinRT 宽带识别会跟随标题移动，适配超宽屏，漏卡时自动补识。"
-    "升级自动迁移旧默认区域，保留手动校准。补充词库里的新海克斯会在贴片显示原名，胜率榜单不变。"
+    f"海克斯大乱斗助手 v{APP_VERSION} 优化三选一识别。F8 截图与区域校准对齐游戏窗口，"
+    "选定后立即收起旧候选，同局短暂断线后保留已选记录。暂无胜率的神秘卡也会显示原名。"
+    "高缩放下浮窗自动避开卡牌标题，720p 下也能查看出装。"
+    "程序更新会核对版本，确认更新脚本就绪后才退出。"
 )
 EXCLUDED_MODULES = (
     "pytest", "_pytest", "tkinter", "IPython", "jupyter", "matplotlib", "pandas",
@@ -359,8 +360,12 @@ def verify_distribution(dist: Path) -> None:
 
 def remove_previous_archive(dist: Path) -> None:
     """仅清理校验文件与内容匹配的旧版发布包，原有解压目录中可能含有用户数据。"""
-    for version in ("0.3.0", "0.3.1", "1.0.0"):
-        archive = dist / f"{NAME}-v{version}-win64.zip"
+    if _contains_link(dist):
+        return
+    for archive in dist.glob(f"{NAME}-v*-win64.zip"):
+        match = re.fullmatch(rf"{NAME}-v([0-9]+\.[0-9]+\.[0-9]+)-win64\.zip", archive.name)
+        if not match or match[1] == APP_VERSION:
+            continue
         checksum = archive.with_suffix(".zip.sha256")
         if not all(not _contains_link(p) and p.is_file() for p in (archive, checksum)):
             continue

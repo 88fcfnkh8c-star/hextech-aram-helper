@@ -4,7 +4,7 @@ import hashlib
 import os
 import sys
 import zipfile
-from threading import current_thread, main_thread
+from threading import Event, current_thread, main_thread
 from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -13,8 +13,10 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from hextech_aram import updater
 from hextech_aram.config import DEFAULT_UPDATE_SOURCE, AppSettings
 from hextech_aram.data.repository import DataRepository
 from hextech_aram.monitor import MatchSnapshot
@@ -150,7 +152,7 @@ def test_offline_portable_update_validates_before_launch(controller, tmp_path, m
         return verify(path)
 
     def launch(script):
-        assert current_thread() == main_thread()
+        assert current_thread() != main_thread()
         assert (script.parent / "stage/HextechAramHelper.exe").read_bytes() == b"test program"
         assert c.orchestrator._writes_paused
         events.append("启动")
@@ -182,9 +184,84 @@ def test_failed_installer_launch_resumes_match_writes(controller, monkeypatch, t
 
     monkeypatch.setattr(app_controller, "launch_updater_script", fail)
     c._prepare_update(lambda: tmp_path / "test.zip")
-    wait_for(lambda: bool(events))
+    wait_for(lambda: "无法启动" in c.update_status)
     assert events == [True] and not c.orchestrator._writes_paused
     assert "无法启动" in c.update_status and not c.closed
+
+
+def test_gui_processes_timer_while_updater_waits_for_ready(controller, monkeypatch, tmp_path):
+    c = controller
+    script = tmp_path / "apply_update.ps1"
+    process = Mock()
+    process.poll.return_value = None
+    waiting, release = Event(), Event()
+    events = []
+
+    def start(*args, **kwargs):
+        if current_thread() == main_thread():
+            raise OSError("主线程不能等待更新脚本")
+        assert c.orchestrator._writes_paused
+        return process
+
+    def wait_for_marker(_):
+        waiting.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(app_controller, "FROZEN", True)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(c.updater, "verify_local_update_zip", lambda path: path)
+    monkeypatch.setattr(c.updater, "stage_and_apply_portable_update", Mock(return_value=script))
+    monkeypatch.setattr(updater.subprocess, "Popen", start)
+    monkeypatch.setattr(updater, "time", SimpleNamespace(monotonic=lambda: 0, sleep=wait_for_marker))
+    monkeypatch.setattr(app_controller, "QCoreApplication", SimpleNamespace(quit=lambda: events.append("quit")))
+    c.quit_requested.connect(lambda: events.append(current_thread()))
+    c.notice.connect(events.append)
+    try:
+        c.install_local_update(tmp_path / "test.zip", confirm_unverified=lambda _: True)
+        wait_for(lambda: waiting.is_set() or events)
+        QTimer.singleShot(0, lambda: events.append("timer"))
+        wait_for(lambda: "timer" in events)
+        assert events == ["timer"] and c.update_busy and c.orchestrator._writes_paused
+    finally:
+        script.with_name("ready.ok").touch()
+        release.set()
+    wait_for(lambda: "quit" in events)
+    assert events == ["timer", main_thread(), "quit"] and c.orchestrator._writes_paused
+
+
+@pytest.mark.parametrize("exit_code", [0, 1, None])
+def test_updater_must_be_alive_and_ready_before_gui_quits(controller, monkeypatch, tmp_path, exit_code):
+    c = controller
+    script = tmp_path / "apply_update.ps1"
+    process = Mock()
+    process.poll.return_value = exit_code
+    notices, quits = [], []
+    c.notice.connect(notices.append)
+    c.quit_requested.connect(lambda: quits.append("requested"))
+    monkeypatch.setattr(app_controller, "QCoreApplication", SimpleNamespace(quit=lambda: quits.append("quit")))
+    monkeypatch.setattr(app_controller, "FROZEN", True)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(c.updater, "stage_and_apply_portable_update", Mock(return_value=script))
+    monkeypatch.setattr(updater, "time", SimpleNamespace(monotonic=Mock(side_effect=[0, 3])))
+
+    def start(*args, **kwargs):
+        assert c.orchestrator._writes_paused
+        if exit_code == 0:  # 进程已退出时，即使留下标记也不能继续。
+            script.with_name("ready.ok").touch()
+        return process
+
+    monkeypatch.setattr(updater.subprocess, "Popen", start)
+    c._prepare_update(lambda: tmp_path / "test.zip")
+    wait_for(lambda: bool(notices))
+    assert notices == [c.update_status] and not c.update_busy
+    assert not quits and not c.closed and not c.orchestrator._writes_paused
+    if exit_code is None:
+        assert "就绪超时" in c.update_status
+        process.terminate.assert_called_once()
+        process.wait.assert_called_once()
+    else:
+        assert f"提前退出，退出码 {exit_code}" in c.update_status
+        process.terminate.assert_not_called()
 
 
 @pytest.mark.parametrize("accept", [False, True])

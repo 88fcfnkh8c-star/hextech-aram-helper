@@ -1,4 +1,4 @@
-"""分别标定主屏整卡和游戏客户区标题带，保存前只编辑副本。"""
+"""在游戏客户区（无游戏时为主屏）标定整卡和标题带，保存前只编辑副本。"""
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen
@@ -24,28 +24,26 @@ class RegionCalibrator(QDialog):
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setMouseTracking(True)
         self.setWindowTitle("校准海克斯卡片")
-        area = QGuiApplication.primaryScreen().geometry()
+        window = window_tracker.find_lol_game_window()
+        client = _desktop_area(window[1])[0] if window_tracker.is_usable_game_window(window) else None
+        aligned = client is not None and client.isValid()
+        area = client if aligned else QGuiApplication.primaryScreen().geometry()
+        # 窗口几何用 Qt 逻辑坐标，超宽屏裁框计算则与实际截图共用物理宽高。
+        width, height = (window[1].width, window[1].height) if aligned else (area.width(), area.height())
         if titles:
-            window = window_tracker.find_lol_game_window()
-            client = _desktop_area(window[1])[0] if window else None
-            aligned = client is not None and client.isValid()
-            if aligned:
-                area = client
-            width, height = (window[1].width, window[1].height) if aligned else (area.width(), area.height())
             self.defaults = title_regions_for(width, height, DEFAULT_CARD_TITLE_REGIONS)
             self.regions = list(title_regions_for(width, height, controller.settings.card_title_regions))
         else:
-            self.defaults = card_regions_for(area.width(), area.height(), DEFAULT_OCR_REGIONS)
-            self.regions = list(card_regions_for(area.width(), area.height(), controller.settings.ocr_regions))
+            self.defaults = card_regions_for(width, height, DEFAULT_OCR_REGIONS)
+            self.regions = list(card_regions_for(width, height, controller.settings.ocr_regions))
         self.setGeometry(area)
         self.toolbar = card()
         self.toolbar.setParent(self)
         layout = QHBoxLayout(self.toolbar)
         hints = QVBoxLayout()
         hints.addWidget(label("框选三卡标题，拉动边角调整" if titles else "拖动卡片，拉动边或角调整大小", 14, GOLD, True))
-        if titles:
-            status = "已对齐 LOL 游戏窗口" if aligned else "未检测到游戏窗口，当前按主屏预览"
-            hints.addWidget(label(status, 12, CYAN if aligned else GOLD))
+        status = "已对齐 LOL 游戏窗口" if aligned else "未检测到游戏窗口，当前按主屏预览"
+        hints.addWidget(label(status, 12, CYAN if aligned else GOLD))
         layout.addLayout(hints)
         for text, callback, style in (("恢复默认", self.reset_regions, ""),
                                       ("取消  Esc", self.reject, ""), ("保存  回车", self.accept, "accent")):

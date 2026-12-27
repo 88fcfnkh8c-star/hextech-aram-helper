@@ -4,7 +4,7 @@ import requests
 
 from ..data.repository import DataRepository
 from ..models import LiveMatchState, LivePlayerState
-from ._local import get_json, integer, local_session, read_ids, rows, seconds
+from ._local import get_json, integer, local_session, optional_seconds, read_ids, rows, seconds
 
 
 def _name_key(value: str) -> str:
@@ -85,6 +85,7 @@ class LiveClientMonitor:
         self.repo = repo
         self.observed_mode = ""
         self.observed_game_id = ""
+        self.game_time_known = True
         self.received_data = False
         self._names: dict[str, int] = {}
         self._version = None
@@ -93,20 +94,21 @@ class LiveClientMonitor:
         champion_id = integer(row.get("championId"))
         if champion_id > 0:
             return champion_id
-        if self._version is not self.repo.bundle:
-            # 离线样本可能没有每名英雄的胜率，身份映射以完整静态资料为主。
-            champions = {hero.hero_id: hero for hero in self.repo.list_heroes("all")}
-            champions.update(self.repo.list_champions())
-            self._names = {
+        bundle = self.repo.bundle
+        if self._version is not bundle:
+            # 同步线程可随时切换快照。统计、完整静态资料与缓存标识必须来自同一份数据。
+            champions = bundle.bands["all"].heroes | bundle.champions
+            names = {
                 _name_key(name): hero_id
                 for hero_id, hero in champions.items()
                 for name in (hero.name, hero.title, hero.en_key) if name
             }
             for alias, internal in (("Wukong", "MonkeyKing"), ("Nunu & Willump", "Nunu"),
                                     ("Renata Glasc", "Renata")):
-                if (known := self._names.get(_name_key(internal))) is not None:
-                    self._names[_name_key(alias)] = known
-            self._version = self.repo.bundle
+                if (known := names.get(_name_key(internal))) is not None:
+                    names[_name_key(alias)] = known
+            self._names = names
+            self._version = bundle
         for key in ("rawChampionName", "championName"):
             name = row.get(key)
             if isinstance(name, str) and (hero_id := self._names.get(_name_key(name))):
@@ -146,8 +148,10 @@ class LiveClientMonitor:
         game = data.get("gameData")
         if not isinstance(game, dict):
             game = {}
+        elapsed = optional_seconds(game.get("gameTime"))
+        self.game_time_known = elapsed is not None
         return LiveMatchState(
-            player=player, elapsed_seconds=seconds(game.get("gameTime")),
+            player=player, elapsed_seconds=elapsed or 0.0,
             game_mode=game_mode(data), game_id=game_id(game) or game_id(data),
             allies=tuple(allies), enemies=tuple(enemies),
         )

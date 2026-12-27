@@ -36,7 +36,7 @@ def matcher():
 
 
 def test_visual_packages_and_settings(tmp_path):
-    assert mss.MSS and cv2.__version__ and APP_VERSION == "1.1.3"
+    assert mss.MSS and cv2.__version__ and APP_VERSION == "1.1.4"
     settings = AppSettings()
     assert settings.strategy == "balanced" and settings.hud_auto_scan and settings.hud_overlay_enabled
     assert settings.hud_label_position == "above" and settings.hud_background_mode == "translucent"
@@ -220,6 +220,15 @@ def test_binary_retry_selects_best_match_only(matcher, monkeypatch):
     with WinRtOcrEngine() as engine:
         monkeypatch.setattr(engine, "recognize_image", lambda image: next(results))
         assert engine.recognize_cards_fast([img] * 3, matcher) == ["尖端发明家", "珠光护手", "泰坦坚决"]
+
+
+def test_title_crop_retry_keeps_a_unique_supplemental_correction(matcher, monkeypatch):
+    img = Image.new("L", (318, 92), 80)
+    read = Mock(side_effect=["心灵净华", "", "口易损"])
+    with WinRtOcrEngine() as engine:
+        monkeypatch.setattr(engine, "recognize_image", read)
+        assert engine.recognize_cards_fast([img, img], matcher) == ["心灵净华", "口易损"]
+        assert read.call_count == 3
 
 
 def test_dim_short_titles_and_moving_battle_probe_budget(matcher, monkeypatch):

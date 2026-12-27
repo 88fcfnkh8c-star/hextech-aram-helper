@@ -8,12 +8,12 @@ from PySide6.QtWidgets import (
 
 from ...engine.recommender import all_reroll
 from ...models import AugmentRecommendation
-from ...ocr.augment_matcher import normalize_text
+from ...ocr.augment_matcher import AugmentMatch, normalize_text
 from ..augment_copy import NO_SAMPLE, action_key, confirm_text, tier_text
 from ..theme import (
     BORDER, CYAN, GOLD, MUTED, RARITY_COLORS, RARITY_NAMES, RED, TEXT, TIER_COLORS, IconLabel,
     augment_badge, augment_comment, augment_effect, badge, button, card, clear_layout, display_hero,
-    label, reroll_banner,
+    label, mystery_card, reroll_banner,
 )
 
 
@@ -73,7 +73,6 @@ class AugmentPickerView(QWidget):
     def __init__(self, controller, parent=None):
         super().__init__(parent)
         self.controller = controller
-        self._editing = False
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         self._wide = False
@@ -199,21 +198,24 @@ class AugmentPickerView(QWidget):
             self.controller.set_hero(hid)
 
     def _manual(self):
-        slots = tuple(field.augment_id() for field in self.inputs)
-        if slots != self.controller.card_slots:
-            self._editing = True
-            try:
-                self.controller.set_candidates(slots)
-            finally:
-                self._editing = False
+        c = self.controller
+        texts = tuple(field.text() for field in self.inputs)
+        slots = []
+        for field, previous, text in zip(self.inputs, c.candidate_slots, texts):
+            if text == previous.name:
+                slots.append(previous)
+            elif aid := field.augment_id():
+                slots.append(AugmentMatch(c.repo.get_augment(aid), 1.))
+            else:
+                slots.append(AugmentMatch())
+        c.set_candidate_matches(slots, origin="manual", texts=texts)
 
     def _show_cards(self):
         c = self.controller
-        if not self._editing:
-            for field, aid in zip(self.inputs, c.card_slots):
-                meta = c.repo.get_augment(aid) if aid else None
+        for field, text in zip(self.inputs, c.candidate_texts):
+            if field.text() != text:
                 with QSignalBlocker(field):
-                    field.setText(meta.name if meta else "")
+                    field.setText(text)
         clear_layout(self.cards)
         self.confirm_buttons.clear()
         self.reroll_hint.setVisible(all_reroll(c.recommendations))
@@ -224,6 +226,9 @@ class AugmentPickerView(QWidget):
         self.cards.setSpacing(gap)
         for rec in c.recommendations:
             self.cards.addWidget(self._choice(rec, compact), 1)
+        for index, match in enumerate(c.candidate_slots):
+            if match.known_untracked:
+                self.cards.addWidget(mystery_card("左中右"[index], match.name), 1)
 
     def _choice(self, rec: AugmentRecommendation, compact: bool):
         c = self.controller

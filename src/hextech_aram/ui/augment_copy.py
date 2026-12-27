@@ -3,6 +3,8 @@
 from ..models import AugmentRecommendation
 
 NO_SAMPLE = "本分段暂无数据"
+MYSTERY_BADGE = "？神秘卡"
+MYSTERY_NOTE = "卡名认出来啦，暂无统计，先当盲盒瞅瞅~"
 
 
 def action_key(rec: AugmentRecommendation | None) -> str:
@@ -26,7 +28,7 @@ def action_text(rec: AugmentRecommendation | None) -> str:
         return "★ 闭眼冲" if _jackpot(rec) else "★ 就选它"
     if action == "可选":
         return "✦ 不错哟" if round(rec.delta_win_rate, 10) >= .01 else "✦ 稳稳拿"
-    return "↻ 快换掉" if action == "建议重随" else "？神秘卡"
+    return "↻ 快换掉" if action == "建议重随" else MYSTERY_BADGE
 
 
 def tier_text(rec: AugmentRecommendation) -> str:

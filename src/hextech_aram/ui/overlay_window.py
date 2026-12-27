@@ -1,16 +1,18 @@
 """独立的可拖动游戏浮窗，推荐顺序与主窗口共用同一份结果。"""
 
-from PySide6.QtCore import QRectF, QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QRect, QRectF, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QLinearGradient, QPainter, QPen
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLayout, QSlider, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLayout, QScrollArea, QSlider, QVBoxLayout, QWidget
 
 from ..engine import hero_tier
 from ..engine.recommender import all_reroll
+from ..monitor import window_tracker as tracker
+from ..ocr.game_scanner import probe_regions_for
 from .augment_copy import NO_SAMPLE, action_key, confirm_text, recognition_feedback, tier_text
-from .game_hud import ensure_topmost, threat_tags
+from .game_hud import _free_regions, _logical_box, _physical_box, _title_rect, ensure_topmost, threat_tags
 from .theme import (
     AMBER, BAND_NAMES, CYAN, GOLD, MUTED, RED, TEXT, TIER_COLORS, IconLabel, TitleBar, badge, button, card,
-    augment_badge, augment_comment, clear_layout, display_hero, emblem, label, reroll_banner, swap_badge,
+    augment_badge, augment_comment, clear_layout, display_hero, emblem, label, mystery_card, reroll_banner, swap_badge,
 )
 
 
@@ -28,13 +30,20 @@ class OverlayWindow(QFrame):
         self.setStyleSheet("""
             QFrame#overlay { background: transparent; border: 1px solid transparent; border-radius: 14px; }
             QPushButton { min-height:18px; padding:2px 6px; font-size:12px; border-radius:9px; }
+            QScrollBar:vertical { width:5px; }
+            QScrollBar::handle:vertical { background:#496486; border-radius:2px; }
         """)
         self.collapsed = False
+        self._dragged = self._placing = False
+        self._game_rect, self._detected = None, ()
+        self._placement_timer = QTimer(self, singleShot=True, interval=0)
+        self._placement_timer.timeout.connect(self._avoid_game)
         layout = QVBoxLayout(self)
         layout.setSizeConstraints(QLayout.SetNoConstraint, QLayout.SetFixedSize)
         layout.setContentsMargins(8, 4, 8, 5)
         layout.setSpacing(4)
         self.bar = TitleBar()
+        self.bar.drag_finished.connect(self._mark_dragged)
         self.bar.setCursor(Qt.SizeAllCursor)
         self.bar.setFixedHeight(27)
         title = QHBoxLayout(self.bar)
@@ -67,6 +76,7 @@ class OverlayWindow(QFrame):
         self.ocr_feedback.hide()
         box.addWidget(self.ocr_feedback)
         controller.ocr_finished.connect(self._ocr_result)
+        controller.ocr_error.connect(self._ocr_error)
         controller.recommendations_changed.connect(self.ocr_feedback.hide)
         controller.phase_changed.connect(self.ocr_feedback.hide)
         self.content = QVBoxLayout()
@@ -91,7 +101,16 @@ class OverlayWindow(QFrame):
         self.percent = label("", 12, MUTED)
         opacity.addWidget(self.percent)
         box.addLayout(opacity)
-        layout.addWidget(self.body)
+        # 避让标题时只压缩可滚动的正文，保留拖动条、识别反馈和三张卡的操作入口。
+        self._scroll = QScrollArea()
+        self._scroll.setFrameShape(QFrame.NoFrame)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._scroll.setWidget(self.body)
+        self.body.installEventFilter(self)
+        self._body_height = 0
+        layout.addWidget(self._scroll)
         self.confirm_buttons = []
         self._last_content = None
         self._refresh_timer = QTimer(self, singleShot=True, interval=0)
@@ -104,6 +123,7 @@ class OverlayWindow(QFrame):
         controller.ocr_busy_changed.connect(self._settings)
         self._settings()
         self.refresh()
+        self._fit_content()
         area = QGuiApplication.primaryScreen().availableGeometry()
         self.move(area.right() - self.width() - 20, area.top() + 60)
 
@@ -125,6 +145,38 @@ class OverlayWindow(QFrame):
         feedback = recognition_feedback(matches, overlay=True)
         self.ocr_feedback.setText(feedback)
         self.ocr_feedback.setVisible(bool(feedback))
+        self._scroll.verticalScrollBar().setValue(0)
+
+    def _ocr_error(self, message):
+        self.refresh()
+        self.ocr_feedback.setText(message)
+        self.ocr_feedback.show()
+        if self.collapsed:
+            self.toggle_collapsed()
+        self._scroll.verticalScrollBar().setValue(0)
+
+    def eventFilter(self, obj, event):
+        if obj is self.body and event.type() == QEvent.LayoutRequest:
+            # 新插入的卡片在 Qt 投递布局事件时才可见，此时才能量出折行后的高度。
+            self._fit_content()
+        return super().eventFilter(obj, event)
+
+    def _fit_content(self):
+        self.body.layout().activate()
+        width = self.contentsRect().marginsRemoved(self.layout().contentsMargins()).width()
+        height = max(self.body.heightForWidth(width), self.body.sizeHint().height(),
+                     self.body.minimumSizeHint().height())
+        if self._body_height != height:
+            self._body_height = height
+            self._set_scroll_height(height)
+            if self.isVisible():
+                self._avoid_game()
+
+    def _set_scroll_height(self, height):
+        policy = Qt.ScrollBarAsNeeded if height < self._body_height else Qt.ScrollBarAlwaysOff
+        self._scroll.setVerticalScrollBarPolicy(policy)
+        self._scroll.setFixedHeight(height)
+        self.layout().activate()
 
     def paintEvent(self, event):
         # 透明顶层窗口由绘制器负责圆角、底色和细边，避免透出下层游戏画面。
@@ -144,8 +196,65 @@ class OverlayWindow(QFrame):
     def showEvent(self, event):
         self.refresh()
         super().showEvent(event)
+        self._avoid_game()
         self.ensure_topmost()
         self.visibility_changed.emit(True)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.isVisible() and not self._placing:
+            self._placement_timer.start()
+
+    def _mark_dragged(self):
+        self._dragged = True
+
+    def _avoid_game(self):
+        self._placement_timer.stop()
+        if self._dragged or self.bar.dragging or not self.isVisible():
+            return
+        window = tracker.find_lol_game_window()
+        if tracker.is_usable_game_window(window):
+            rect = window[1]
+            self.avoid_cards(rect, self._detected if rect == self._game_rect else ())
+        elif self._scroll.height() < self._body_height:
+            self._set_scroll_height(self._body_height)
+
+    def avoid_cards(self, rect, detected):
+        """浮窗和扫描器在同一物理坐标系内避让校准标题和实测卡位。"""
+        if self._dragged or self.bar.dragging or self._placing:
+            return
+        self._game_rect, self._detected = rect, tuple(detected)
+        game = QRect(rect.left, rect.top, rect.width, rect.height)
+        regions = probe_regions_for(rect.width, rect.height, self.controller.settings.card_title_regions)
+        blocked = [_title_rect(game, region) for region in regions] + list(detected)
+        screen = self.screen()
+        area = _physical_box(screen.availableGeometry(), screen)
+        current = _physical_box(self.frameGeometry(), screen)
+        if (area.contains(current) and not any(current.intersects(box) for box in blocked)
+                and (self.collapsed or self._scroll.height() == self._body_height)):
+            return
+        # 优先完整保留正文，其次尽量靠右上。为分数缩放的像素取整留出余量。
+        dpr = screen.devicePixelRatio()
+        chrome = self.layout().totalSizeHint().height() - (0 if self.collapsed else self._scroll.minimumHeight())
+        desired = chrome + (0 if self.collapsed else self._body_height)
+        best, target = (0, 0), None
+        for free in _free_regions(area, blocked):
+            free.adjust(3, 3, -3, -3)
+            height = min(desired, int(free.height() / dpr))
+            score = (height, free.right() - area.right() + area.top() - free.top())
+            if free.width() < current.width() or height < chrome or score <= best:
+                continue
+            best = score
+            target = QRect(free.right() + 1 - current.width(), free.top(), current.width(), round(height * dpr))
+        if target is None:
+            return
+        self._placing = True
+        try:
+            if not self.collapsed:
+                self._set_scroll_height(best[0] - chrome)
+            self.move(_logical_box(target, screen.geometry().topLeft(), dpr).topLeft())
+        finally:
+            self._placing = False
 
     def ensure_topmost(self):
         if self.isVisible():
@@ -157,7 +266,7 @@ class OverlayWindow(QFrame):
 
     def toggle_collapsed(self):
         self.collapsed = not self.collapsed
-        self.body.setVisible(not self.collapsed)
+        self._scroll.setVisible(not self.collapsed)
         self.collapse_button.setText("展开" if self.collapsed else "收起")
         self.adjustSize()
 
@@ -165,6 +274,7 @@ class OverlayWindow(QFrame):
         c = self.controller
         # 局内时间和选人倒计时不改变浮窗内容，避免轮询打断用户正在点击的按钮。
         key = (c.phase, c.game_mode, c.connection_text, c.hero_id, c.repo.band, id(c.repo.bundle), c.recommendations,
+               c.candidate_slots, c.identity_unconfirmed, c.is_loading,
                c.champ_select.hero_id if c.champ_select else None, c.champ_advice,
                c.build_advice, c.picked_ids, c.last_record)
         if self._last_content == key:
@@ -175,7 +285,8 @@ class OverlayWindow(QFrame):
         self.demo_button.setText("退出演练" if c.demo else "演练模式")
         if c.recording_disabled:
             self.content.addWidget(label(c.recording_disabled, 13, AMBER, wrap=True))
-        if c.recommendations:
+        if (not c.identity_unconfirmed and not c.is_loading
+                and (c.recommendations or any(slot.known_untracked for slot in c.candidate_slots))):
             title = "海克斯小军师"
             self._augments()
         elif c.phase == "EndOfGame":
@@ -208,7 +319,7 @@ class OverlayWindow(QFrame):
             text = "等待选人数据" if c.phase == "ChampSelect" else c.connection_text
             self.content.addWidget(label(text, 14, MUTED, wrap=True))
         self.heading.setText(f"{'演练 · ' if c.demo else ''}{title}")
-        self.adjustSize()
+        self._scroll.verticalScrollBar().setValue(0)
 
     def _augments(self):
         c = self.controller
@@ -248,6 +359,9 @@ class OverlayWindow(QFrame):
             box.addLayout(row)
             box.addLayout(augment_comment(c, rec))
             self.content.addWidget(panel)
+        for side, slot in zip("左中右", c.candidate_slots):
+            if slot.known_untracked:
+                self.content.addWidget(mystery_card(side, slot.name))
 
     def _selection(self):
         c = self.controller

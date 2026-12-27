@@ -60,7 +60,7 @@ def test_transparent_tag_has_no_gap_under_light_band(panel):
     (replace(REC, low_sample=True, smoothed_win_rate=1, delta_win_rate=1), "★ 闭眼冲", "开盲盒"),
     (replace(REC, linked_items=(LONG_ITEM,)), "★ 闭眼冲", "联动装"),
     (replace(UNKNOWN, linked_items=(LONG_ITEM,)), "？神秘卡", ""),
-    (UNKNOWN, "？神秘卡", "？神秘盲盒"),
+    (UNKNOWN, "？神秘卡", ""),
     (None, "…瞅瞅看", "…正在瞅卡"),
 ])
 def test_complete_text_without_overlap_at_every_hud_width(panel, monkeypatch, rec, badge, mood):
@@ -85,15 +85,26 @@ def test_complete_text_without_overlap_at_every_hud_width(panel, monkeypatch, re
         draws.clear()
         _render(panel, width)
         lines = [text for text, _ in draws]
-        if rec is None or (not rec.games and not rec.linked_items):
+        if rec is None:
             assert lines == [mood]
             continue
+        if not rec.games:
+            caption = f"联动·{LONG_ITEM.name}" if rec.linked_items else name
+            assert lines[0] == badge and "".join(lines[1:]) == caption
+            continue
         assert badge in lines
-        if rec.games:
-            assert {panel.tier, panel.rate, panel.delta} <= set(lines)
-            if width >= 166:
-                assert mood in lines
+        assert {panel.tier, panel.rate, panel.delta} <= set(lines)
+        if width >= 166:
+            assert mood in lines
         assert (LONG_ITEM.name if rec.linked_items else name) in "".join(lines)
+
+
+def test_zero_sample_tag_falls_back_to_placeholder_without_name_or_link(panel, monkeypatch):
+    panel.set_card(UNKNOWN, "")
+    draws = []
+    monkeypatch.setattr(panel, "_text", lambda p, rect, text, *args, **kwargs: draws.append(text))
+    _render(panel, 166)
+    assert draws == ["？神秘盲盒"]
 
 
 @pytest.mark.parametrize("name", ["弹跳蜜蜂", "战争交响乐", "嗡嗡怪兽"])
