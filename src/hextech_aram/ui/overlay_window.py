@@ -94,7 +94,8 @@ class OverlayWindow(QFrame):
         self._last_content = None
         self._refresh_timer = QTimer(self, singleShot=True, interval=0)
         self._refresh_timer.timeout.connect(self.refresh)
-        for signal in (controller.mode_changed, controller.phase_changed, controller.live_changed,
+        for signal in (controller.mode_changed, controller.phase_changed, controller.connection_changed,
+                       controller.live_changed,
                        controller.select_changed, controller.recommendations_changed):
             signal.connect(self._refresh_timer.start)
         controller.settings_changed.connect(self._settings)
@@ -159,7 +160,7 @@ class OverlayWindow(QFrame):
     def refresh(self):
         c = self.controller
         # 局内时间和选人倒计时不改变浮窗内容，避免轮询打断用户正在点击的按钮。
-        key = (c.phase, c.game_mode, c.demo, c.hero_id, c.repo.band, id(c.repo.bundle), c.recommendations,
+        key = (c.phase, c.game_mode, c.connection_text, c.hero_id, c.repo.band, id(c.repo.bundle), c.recommendations,
                c.champ_select.hero_id if c.champ_select else None, c.champ_advice,
                c.build_advice, c.picked_ids, c.last_record)
         if self._last_content == key:
@@ -199,10 +200,9 @@ class OverlayWindow(QFrame):
             play.clicked.connect(lambda: c.demo_live())
             self.content.addWidget(play)
         else:
-            title = "助手待机"
-            text = {"Lobby": "客户端已连接，等待英雄选择", "InProgress": "正在读取局内战况",
-                    "ChampSelect": "等待选人数据"}.get(c.phase, "等待 LOL 客户端")
-            self.content.addWidget(label(text, 14, MUTED))
+            title = "对局加载中" if c.is_loading else "助手待机"
+            text = "等待选人数据" if c.phase == "ChampSelect" else c.connection_text
+            self.content.addWidget(label(text, 14, MUTED, wrap=True))
         self.heading.setText(f"{'演练 · ' if c.demo else ''}{title}")
         self.adjustSize()
 

@@ -157,7 +157,9 @@ class AugmentPickerView(QWidget):
     def _show_draw(self):
         c = self.controller
         self.draw_panel.setVisible(c.demo and c.phase == "Augment")
-        self.hero_combo.setEnabled(c.live_match is None)
+        self.hero_combo.setEnabled(c.live_match is None and not c.identity_unconfirmed)
+        if c.identity_unconfirmed or self.hero_combo.currentIndex() < 0:
+            self._restore_hero()
 
     def _load_heroes(self):
         repo = self.controller.repo
@@ -174,6 +176,12 @@ class AugmentPickerView(QWidget):
     def _restore_hero(self):
         c = self.controller
         with QSignalBlocker(self.hero_combo):
+            if c.identity_unconfirmed:
+                self.hero_combo.setCurrentIndex(-1)
+                self.hero_combo.setEditText("身份未确认")
+                self.hero_combo.setToolTip(c.connection_text)
+                self.baseline.setText("已暂停推荐")
+                return
             self.hero_combo.setCurrentIndex(self.hero_combo.findData(c.hero_id))
             self.hero_combo.setToolTip(self.hero_combo.currentData(Qt.ItemDataRole.DisplayRole) or "")
             # 列表保留中文称号和英文名供检索，选中后只显示英雄名称。

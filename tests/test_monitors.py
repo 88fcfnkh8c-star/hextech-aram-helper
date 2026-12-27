@@ -355,9 +355,11 @@ def test_settlement_preserves_concurrent_import_then_applies_manual_edits(repo, 
         assert result.picked_augment_ids == (3081,)
         assert result.record.notes == "手工核对" and not result.record.won
 
-        updated = flow.replace_augments((3081, 1002), game_generation=result.game_generation)
+        updated = flow.replace_augments((3081, 1002), game_generation=result.game_generation,
+                                        match_id=result.match_id)
         assert updated == store.get_match("12") and updated.player.augment_ids == (3081, 1002)
-        assert flow.replace_augments(()) == store.get_match("12")
+        assert flow.replace_augments((), game_generation=result.game_generation,
+                                     match_id=result.match_id) == store.get_match("12")
         assert flow.poll_once().picked_augment_ids == ()
         assert store.get_match("12").notes == "手工核对"
 
@@ -378,6 +380,114 @@ def test_delayed_settlement_edit_only_updates_the_displayed_match(repo, clients)
         assert corrected == store.get_match("12") and corrected.player.augment_ids == (3081,)
         assert store.get_match("13") == current.record
         assert flow.poll_once() == current
+
+
+def test_settlement_requires_both_keys_and_disconnect_revokes_writes(repo, clients, monkeypatch):
+    lcu, live, session = clients
+    monkeypatch.setattr(window_tracker, "find_lol_game_window", lambda: None)
+    session.responses.update({PHASE: "EndOfGame", EOG: {
+        "gameId": 12, "gameMode": "KIWI", "championId": 22, "won": True, "augmentIds": [1002],
+    }})
+    with MatchStore(":memory:") as store:
+        flow = MatchOrchestrator(repo, store, lcu, live)
+        result = flow.poll_once()
+        assert result.match_id == "12"
+        for binding in ({}, {"match_id": "12"}, {"game_generation": result.game_generation},
+                        {"game_generation": result.game_generation, "match_id": "13"},
+                        {"game_generation": result.game_generation + 1, "match_id": "12"}):
+            assert flow.replace_augments((), **binding) is None
+        assert store.get_match("12") == result.record
+        session.responses[PHASE] = requests.Timeout()
+        lost = flow.poll_once()
+        assert lost.phase == "Disconnected" and not lost.record and not lost.match_id
+        assert lost.game_generation != result.game_generation
+        flow.record_augment(3081)
+        assert flow.replace_augments((), game_generation=result.game_generation, match_id="12") is None
+        assert store.get_match("12") == result.record
+
+
+def test_minimized_game_stays_live_through_weak_lcu_phase_and_ambiguous_player(
+        repo, clients, game, monkeypatch):
+    lcu, live, session = clients
+    monkeypatch.setattr(window_tracker, "find_lol_game_window", lambda: None)
+    flow = MatchOrchestrator(repo, None, lcu, live)
+    game["gameData"]["gameId"] = 888
+    session.responses.update({PHASE: "InProgress", LIVE: game})
+    initial = flow.poll_once()
+    flow.record_augment(1002)
+    session.responses[PHASE] = "None"
+    confirmed = flow.poll_once()
+    assert confirmed.live_match.player.hero_id == 22 and not confirmed.is_loading
+    game["activePlayer"] = {"summonerName": "同名"}
+    ambiguous = flow.poll_once()
+    assert ambiguous.identity_unconfirmed and not ambiguous.is_loading
+    assert not ambiguous.live_match and not ambiguous.live_stale
+    for state in confirmed, ambiguous:
+        assert state.phase == "InProgress" and state.game_generation == initial.game_generation
+        assert state.match_id == "888" and state.picked_augment_ids == (1002,)
+    assert [path for path, _, _ in session.calls].count(LIVE) == 3
+
+
+def test_loading_then_timeout_has_bounded_reuse_and_ambiguity_cancels_it(repo, clients, game, monkeypatch):
+    lcu, live, session = clients
+    now = [10.]
+    monkeypatch.setattr("hextech_aram.monitor.orchestrator.monotonic", lambda: now[0])
+    session.responses[PHASE] = "InProgress"
+    flow = MatchOrchestrator(repo, None, lcu, live)
+    loading = flow.poll_once()
+    assert loading.is_loading and not loading.identity_unconfirmed and not loading.live_stale
+    session.responses[LIVE] = game
+    ready = flow.poll_once()
+    assert ready.live_match and not ready.is_loading and not ready.live_stale and not ready.identity_unconfirmed
+    session.responses[LIVE] = requests.Timeout()
+    now[0] += 2
+    stale = flow.poll_once()
+    assert stale.live_stale and stale.live_match == ready.live_match and not stale.is_loading
+    now[0] += 6
+    expired = flow.poll_once()
+    assert expired.identity_unconfirmed and not expired.live_match and not expired.is_loading
+    session.responses[LIVE] = game
+    assert flow.poll_once().live_match == ready.live_match
+    game["activePlayer"] = {"summonerName": "同名"}
+    assert flow.poll_once().identity_unconfirmed
+    session.responses[LIVE] = requests.Timeout()
+    assert flow.poll_once().live_match is None
+
+
+def test_none_after_settlement_never_reuses_recent_live_hero(repo, clients, game, monkeypatch):
+    lcu, live, session = clients
+    monkeypatch.setattr(window_tracker, "find_lol_game_window", lambda: None)
+    session.responses.update({PHASE: "InProgress", LIVE: game})
+    flow = MatchOrchestrator(repo, None, lcu, live)
+    assert flow.poll_once().live_match
+    session.responses.update({PHASE: "EndOfGame", LIVE: requests.Timeout()})
+    assert flow.poll_once().phase == "EndOfGame"
+    session.responses[PHASE] = "None"
+    after = flow.poll_once()
+    assert after.phase == "Lobby" and not after.live_match
+
+
+def test_credentials_invalidate_loading_name_and_live_identity_replaces_lobby(repo, clients, game):
+    lcu, live, session = clients
+    session.responses.update({PHASE: "Lobby", SUMMONER: {"displayName": "前账号"}})
+    flow = MatchOrchestrator(repo, None, lcu, live)
+    assert flow.poll_once().summoner_name == "前账号"
+    generation = lcu.credential_generation
+    original = session.get
+    lcu.lockfile.write_text("LeagueClient:124:54321:next:https", encoding="utf-8")
+
+    def rotate(url, **kwargs):
+        if urlparse(url).path == PHASE:
+            session.responses[PHASE] = 401 if kwargs["auth"][1] == "test" else "InProgress"
+        return original(url, **kwargs)
+
+    session.get = rotate
+    loading = flow.poll_once()
+    assert lcu.credential_generation > generation and loading.is_loading and not loading.summoner_name
+    session.responses[LIVE] = game
+    assert flow.poll_once().summoner_name == "同名#我"
+    game["activePlayer"] = {"summonerName": "甲"}
+    assert flow.poll_once().summoner_name == "甲"
 
 
 @pytest.mark.parametrize("live_mode,summary,auto_save", [
@@ -488,6 +598,22 @@ class FakeUser32:
     foreground = 7
     enumerations = 0
 
+    def GetWindowThreadProcessId(self, hwnd, out):
+        ctypes.cast(out, wintypes.LPDWORD).contents.value = hwnd + 100
+        return 1
+
+    def OpenProcess(self, rights, inherit, pid):
+        assert rights == 0x1000 and not inherit
+        return pid + 1000
+
+    def QueryFullProcessImageNameW(self, handle, flags, path, size):
+        name = "League of Legends.exe" if handle - 1100 in (1, 3, 5, 7) else "LeagueClient.exe"
+        path.value = rf"C:\Riot\{name}"
+        return True
+
+    def CloseHandle(self, handle):
+        return True
+
     def EnumWindows(self, callback, param):
         self.enumerations += 1
         return all(callback(hwnd, param) for hwnd in self.windows)
@@ -529,8 +655,9 @@ class FakeUser32:
         return {0x70: -32768, 0x71: 1, 0x7A: 0x8001}[code]
 
 
-def test_game_and_client_window_detection():
+def test_game_and_client_window_detection(monkeypatch):
     api = FakeUser32()
+    monkeypatch.setattr(window_tracker, "_kernel32", lambda: api)
     rect = window_tracker.WindowRect(-1824, 76, 1600, 900)
     assert window_tracker.find_lol_game_window(api) == (7, rect, True)
     assert not api.enumerations
@@ -542,6 +669,37 @@ def test_game_and_client_window_detection():
     api.windows = {7: api.windows[7]}
     assert window_tracker.find_lol_client_window(api) is None
     assert window_tracker.find_lol_game_window(api) == (7, rect, False)
+
+
+@pytest.mark.parametrize("game,window", [(True, 5), (True, 7), (False, 6), (False, 8)])
+@pytest.mark.parametrize("failure", ["browser", "wrong_process", "denied", "query_error", "query_false"])
+def test_window_titles_and_classes_require_correct_executable(monkeypatch, game, window, failure):
+    api = FakeUser32()
+    api.foreground = window
+    api.windows = {window: api.windows[window]}
+    closed = []
+    handle = 0x123456789
+
+    def process(rights, inherit, pid):
+        assert rights == 0x1000 and not inherit and pid == window + 100
+        return None if failure == "denied" else handle
+
+    def query(opened, flags, path, size):
+        assert opened == handle and not flags
+        if failure == "query_error":
+            raise PermissionError()
+        if failure == "query_false":
+            return False
+        name = "LeagueClient.exe" if game else "League of Legends.exe"
+        path.value = r"C:\Browser\msedge.exe" if failure == "browser" else rf"C:\Riot\{name}"
+        return True
+
+    monkeypatch.setattr(api, "OpenProcess", process)
+    monkeypatch.setattr(api, "QueryFullProcessImageNameW", query)
+    monkeypatch.setattr(api, "CloseHandle", closed.append)
+    find = window_tracker.find_lol_game_window if game else window_tracker.find_lol_client_window
+    assert find(api, api) is None
+    assert closed == ([] if failure == "denied" else [handle])
 
 
 def test_peek_press_release_and_cursor():

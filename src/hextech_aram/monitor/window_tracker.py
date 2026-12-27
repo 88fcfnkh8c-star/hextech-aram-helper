@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from functools import cache
 
 from ..config import peek_key_code as peek_key_code
+from .lcu_client import _CLIENT_NAMES, _kernel32, _process_image
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +35,8 @@ def _user32():
         api.EnumWindows.argtypes = [_EnumProc, wintypes.LPARAM]
         api.GetForegroundWindow.argtypes = []
         api.GetForegroundWindow.restype = wintypes.HWND
+        api.GetWindowThreadProcessId.argtypes = [wintypes.HWND, wintypes.LPDWORD]
+        api.GetWindowThreadProcessId.restype = wintypes.DWORD
         for function in (api.IsWindowVisible, api.IsIconic):
             function.argtypes = [wintypes.HWND]
         for function in (api.GetClassNameW, api.GetWindowTextW):
@@ -60,8 +63,9 @@ def _client_rect(api, hwnd: int) -> WindowRect | None:
     return WindowRect(origin.x, origin.y, width, height)
 
 
-def _find_window(api, *, game: bool) -> tuple[int, WindowRect, bool] | None:
-    if api is None:
+def _find_window(api, *, game: bool, kernel32=None) -> tuple[int, WindowRect, bool] | None:
+    kernel = _kernel32() if kernel32 is None else kernel32
+    if api is None or kernel is None:
         return None
     name = ctypes.create_unicode_buffer(256)
     title = ctypes.create_unicode_buffer(512)
@@ -71,11 +75,23 @@ def _find_window(api, *, game: bool) -> tuple[int, WindowRect, bool] | None:
             return None
         window_class = name.value.casefold() if api.GetClassNameW(hwnd, name, len(name)) else ""
         if window_class == "riotwindowclass":
-            return _client_rect(api, hwnd) if game else None
-        caption = title.value.casefold() if api.GetWindowTextW(hwnd, title, len(title)) else ""
-        if ("league of legends (tm) client" in caption) != game:
+            if not game:
+                return None
+        else:
+            caption = title.value.strip().casefold() if api.GetWindowTextW(hwnd, title, len(title)) else ""
+            caption = caption.replace("™", " (tm)").replace("  ", " ")
+            game_title = "league of legends (tm) client" in caption or "英雄联盟 (tm) 客户端" in caption
+            if game_title != game:
+                return None
+            if not game and window_class != "rclient" and caption not in ("league of legends", "英雄联盟", "英雄联盟客户端"):
+                return None
+        # 标题和类名都只是预筛选。读不到进程映像时也不能允许自动截屏或吸附。
+        pid = wintypes.DWORD()
+        if not api.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)) or not pid.value:
             return None
-        if not game and window_class != "rclient" and caption != "league of legends":
+        image = _process_image(kernel, pid.value)
+        names = {"league of legends.exe"} if game else _CLIENT_NAMES
+        if not image or image.name.casefold() not in names:
             return None
         return _client_rect(api, hwnd)
 
@@ -103,14 +119,14 @@ def _find_window(api, *, game: bool) -> tuple[int, WindowRect, bool] | None:
         return None
 
 
-def find_lol_game_window(user32=None) -> tuple[int, WindowRect, bool] | None:
+def find_lol_game_window(user32=None, kernel32=None) -> tuple[int, WindowRect, bool] | None:
     """返回局内游戏的窗口句柄、客户区屏幕矩形及是否位于前台。"""
-    return _find_window(_user32() if user32 is None else user32, game=True)
+    return _find_window(_user32() if user32 is None else user32, game=True, kernel32=kernel32)
 
 
-def find_lol_client_window(user32=None) -> tuple[int, WindowRect, bool] | None:
+def find_lol_client_window(user32=None, kernel32=None) -> tuple[int, WindowRect, bool] | None:
     """返回大厅或选人窗口，始终排除局内游戏。"""
-    return _find_window(_user32() if user32 is None else user32, game=False)
+    return _find_window(_user32() if user32 is None else user32, game=False, kernel32=kernel32)
 
 
 def is_virtual_key_pressed(vk_code: int, user32=None) -> bool:

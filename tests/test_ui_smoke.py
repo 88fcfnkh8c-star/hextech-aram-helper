@@ -172,7 +172,11 @@ def test_update_preferences_and_local_zip_button(desktop, monkeypatch, tmp_path)
     paths = []
     selected = tmp_path / "绿色包.zip"
     monkeypatch.setattr(settings_view, "FROZEN", True)
-    monkeypatch.setattr(c, "install_local_update", paths.append)
+    def install(path, *, confirm_unverified):
+        assert confirm_unverified == view._confirm_unverified
+        paths.append(path)
+
+    monkeypatch.setattr(c, "install_local_update", install)
     for filename in ("", str(selected)):
         monkeypatch.setattr(settings_view.QFileDialog, "getOpenFileName", lambda *args: (filename, ""))
         click(view.local_update_button)
@@ -497,15 +501,15 @@ def test_navigation_render_overlay_and_settings(desktop):
 def test_compact_layout_all_pages(desktop, app, width, height):
     w = desktop
     w._resize_for_area(QRect(0, 0, 1920, 1080))
-    assert w.minimumSize() == QSize(356, 540)
-    w.resize(width, height)
+    assert w.minimumSize().shrunkBy(w.contentsMargins()) == QSize(356, 540)
+    w.resize(QSize(width, height).grownBy(w.contentsMargins()))
     for index, page in enumerate((w.match_view, w.match_view, *w.pages)):
         if index < 3:
             demo_scene(w, index)
         w.navigate(max(0, index - 2))
         for _ in range(3):
             app.processEvents()
-        assert w.size() == QSize(width, height)
+        assert w.centralWidget().size() == QSize(width, height)
         assert not w.grab().isNull() and not w.overlay.grab().isNull()
         assert w.overlay.width() == 304
         assert w.stack.currentWidget() is page
@@ -1002,10 +1006,11 @@ def test_damaged_database_main_window_still_works(app, tmp_path):
 
 def test_small_screen_and_settings_disclosure(desktop):
     w = desktop
-    w._resize_for_area(QRect(1280, 0, 720, 480))
+    area = QRect(1280, 0, 720, 480)
+    w._resize_for_area(area)
     QApplication.processEvents()
-    assert w.minimumWidth() <= 720 and w.minimumHeight() <= 480
-    assert w.width() <= 720 and w.height() <= 480
+    assert w.minimumSize().shrunkBy(w.contentsMargins()) == QSize(356, 480)
+    assert area.contains(w.frameGeometry().marginsRemoved(w.contentsMargins()))
     assert w.match_view.currentWidget().horizontalScrollBar().maximum() == 0
     settings_tab(w, 3)
     text = visible_text(w.settings_view)

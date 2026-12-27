@@ -84,6 +84,8 @@ class LiveClientMonitor:
         self.timeout = timeout
         self.repo = repo
         self.observed_mode = ""
+        self.observed_game_id = ""
+        self.received_data = False
         self._names: dict[str, int] = {}
         self._version = None
 
@@ -150,12 +152,24 @@ class LiveClientMonitor:
             allies=tuple(allies), enemies=tuple(enemies),
         )
 
-    def poll_once(self) -> LiveMatchState | None:
+    def _read_data(self) -> dict | None:
         _, data = get_json(self.session, 2999, "/liveclientdata/allgamedata", self.timeout)
-        if not isinstance(data, dict):
+        return data if isinstance(data, dict) else None
+
+    def is_connected(self) -> bool:
+        """即使尚未映射到本机英雄，也能独立诊断 2999 接口。"""
+        return self._read_data() is not None
+
+    def poll_once(self) -> LiveMatchState | None:
+        data = self._read_data()
+        self.received_data = data is not None
+        if data is None:
             self.observed_mode = ""
+            self.observed_game_id = ""
             return None
         live = self.parse_allgamedata(data)
         # 即使同名歧义导致无法定位玩家，仍保留明确的非大乱斗模式，供结算过滤。
         self.observed_mode = live.game_mode if live else game_mode(data)
+        game = data.get("gameData")
+        self.observed_game_id = (game_id(game) if isinstance(game, dict) else "") or game_id(data)
         return live

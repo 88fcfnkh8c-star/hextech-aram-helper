@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from PIL import Image
@@ -14,6 +15,8 @@ from .winrt_ocr import WinRtOcrEngine, capture_screen, region_boxes
 if TYPE_CHECKING:
     from ..monitor.window_tracker import WindowRect
 
+_MISS_TTL = 1.2
+
 
 @dataclass(frozen=True, slots=True)
 class HudScanResult:
@@ -21,6 +24,16 @@ class HudScanResult:
     cards: tuple[DetectedHudCard, ...] = ()
     cleared: bool = False  # 仅从显示转为隐藏的那一帧发出
     reused: bool = False
+
+
+def title_regions_for(width: int, height: int, regions: Sequence[OcrRegion]) -> tuple[OcrRegion, ...]:
+    """超宽屏的默认三卡布局居于 16:9 画幅内。手动校准值始终相对整个客户区。"""
+    regions = tuple(regions)
+    if regions != DEFAULT_CARD_TITLE_REGIONS or height <= 0 or width <= 1.85 * height:
+        return regions
+    scale = 16 * height / (9 * width)
+    offset = (1 - scale) / 2
+    return tuple((offset + x * scale, y, w * scale, h) for x, y, w, h in regions)
 
 
 def _crop_titles(source: "Image.Image | WindowRect", regions: Sequence[OcrRegion]) -> list[Image.Image]:
@@ -50,6 +63,7 @@ class GameAugmentScanner:
         self._signatures: tuple[bytes, ...] = ()
         self._cards: tuple[DetectedHudCard, ...] = ()
         self._misses = 0
+        self._miss_until = 0.
 
     @property
     def active(self) -> bool:
@@ -63,14 +77,18 @@ class GameAugmentScanner:
         cleared = self.active
         self.reset()
         self._signatures = signatures
+        self._miss_until = monotonic() + _MISS_TTL
         return HudScanResult(False, cleared=cleared)
 
     def scan_frame(self, image_or_rect: "Image.Image | WindowRect", force: bool = False) -> HudScanResult:
         from .preprocess import compute_frame_signature, is_likely_augment_strip, signature_changed
 
-        titles = _crop_titles(image_or_rect, self.regions)
+        regions = title_regions_for(image_or_rect.width, image_or_rect.height, self.regions)
+        titles = _crop_titles(image_or_rect, regions)
         signatures = tuple(map(compute_frame_signature, titles))
-        changed = [i for i, sig in enumerate(signatures) if force or not self._signatures
+        # 亮度缓慢越过预筛阈值时指纹仍可能相同。只让负缓存过期，复用帧不续期。
+        retry = not self.active and monotonic() >= self._miss_until
+        changed = [i for i, sig in enumerate(signatures) if force or retry or not self._signatures
                    or signature_changed(self._signatures[i], sig)]
         if not changed:
             self._misses = 0
@@ -93,7 +111,7 @@ class GameAugmentScanner:
         self._misses = 0
         self._signatures = signatures
         self._cards = tuple(
-            DetectedHudCard(i, match.augment_id, texts[i], match.score, self.regions[i])
+            DetectedHudCard(i, match.augment_id, texts[i], match.score, regions[i])
             for i, match in enumerate(matches)
         )
         return HudScanResult(True, self._cards)

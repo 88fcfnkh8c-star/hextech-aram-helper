@@ -9,7 +9,7 @@ from pathlib import Path
 if not getattr(sys, "frozen", False):
     sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
-from hextech_aram.config import load_settings
+from hextech_aram.config import AppSettings, load_settings
 from hextech_aram.data.repository import DataRepository
 from hextech_aram.data.sync_service import SyncError, SyncService
 
@@ -52,7 +52,7 @@ def _check_ocr_dependencies() -> None:
     print(f"mss {mss.__version__}  cv2 {cv2.__version__}  标题预处理通过")
 
 
-def main() -> int:
+def main(*, single_instance=False) -> int:
     if any(arg in {"--sync-only", "--sync", "--check", "--import", "--export", "--help", "-h"}
            for arg in sys.argv[1:]):
         _restore_cli_output()
@@ -66,9 +66,16 @@ def main() -> int:
     parser.add_argument("--demo", action="store_true", default=None, help="从选人演练开始")
     parser.add_argument("--overlay", action="store_true", help="启动时显示置顶浮窗")
     parser.add_argument("--check", action="store_true", help="打印数据概况并检查截图与图像处理依赖，不打开窗口")
+    parser.add_argument("--health-check-file", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--gui-self-test", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
-    settings = load_settings()
+    if args.gui_self_test:
+        if not (single_instance and args.offline and args.health_check_file and not args.check):
+            parser.error("离屏自检需使用桌面入口、离线样本和独立的健康标记")
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        args.demo = True
+    settings = AppSettings() if args.gui_self_test else load_settings()
     try:
         if args.sync:
             service = SyncService(mirror=settings.data_mirror,
@@ -89,8 +96,8 @@ def main() -> int:
         print(exc, file=sys.stderr)
         return 1
 
-    repo = DataRepository(band=settings.band, offline=args.offline)
     if args.check or args.sync or args.export or args.package:
+        repo = DataRepository(band=settings.band, offline=args.offline)
         source = "离线样本" if repo.using_fallback else "完整缓存"
         print(f"{source}  {repo.meta.patch} 常规  {len(repo.list_heroes())} 名英雄  "
               f"{len(repo.get_all_augments())} 个海克斯  {len(repo.bundle.items)} 件装备")
@@ -104,9 +111,32 @@ def main() -> int:
             return int(repo.using_fallback)
         return 0
 
-    from hextech_aram.ui.main_window import run_app
-    return run_app(repo, demo=args.demo, overlay=args.overlay)
+    # 只有桌面入口竞争实例。在加载数据、注册热键和打开个人战绩库之前唤醒旧窗口。
+    instance = None
+    if single_instance:
+        from PySide6.QtWidgets import QApplication
+        from hextech_aram.ui.single_instance import SingleInstance
+
+        app = QApplication.instance() or QApplication([])
+        if args.gui_self_test:
+            import hashlib
+
+            token = hashlib.sha256(os.fsencode(args.health_check_file.resolve())).hexdigest()[:24]
+            instance = SingleInstance(f"hextech-verify-{token}")
+        else:
+            instance = SingleInstance()
+        if not instance.start():
+            return 0
+        app.aboutToQuit.connect(instance.close)
+    try:
+        from hextech_aram.ui.main_window import run_app
+        repo = DataRepository(band=settings.band, offline=args.offline)
+        return run_app(repo, demo=args.demo, overlay=args.overlay, instance=instance,
+                       health_check_file=args.health_check_file, gui_self_test=args.gui_self_test)
+    finally:
+        if instance is not None:
+            instance.close()
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(single_instance=True))

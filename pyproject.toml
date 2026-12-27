@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hextech_aram"
-version = "1.0.0"
+version = "1.1.0"
 description = "海克斯大乱斗实时助手"
 requires-python = ">=3.12"
 dynamic = ["dependencies"]

@@ -8,14 +8,18 @@ import re
 import subprocess
 import sys
 import sysconfig
+import time
 import tomllib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from PIL import Image, ImageDraw, ImageOps
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
 from hextech_aram.config import (
@@ -24,15 +28,16 @@ from hextech_aram.config import (
 )
 from hextech_aram.data.snapshot import ALL_FILES
 from hextech_aram.updater import MAX_DOWNLOAD_BYTES, verify_local_update_zip
+from scripts.package_desktop import build_archive
 
 NAME = "HextechAramHelper"
 EXE = f"{NAME}.exe"
 ARCHIVE = f"{NAME}-v{APP_VERSION}-win64.zip"
 MANIFEST = "update-manifest.json"
 DEFAULT_NOTES = (
-    f"海克斯大乱斗助手 v{APP_VERSION} 采用极简竖版伴侣窗和三卡直贴 HUD。"
-    "按住 F1 或移入角落热区查看出装。局内没有候选卡时展示本英雄优选海克斯 Top 4。"
-    "优化贴片排版，修复数据同步后图标停留在占位字的问题。"
+    f"海克斯大乱斗助手 v{APP_VERSION} 启用透明双翼图标，支持四级游戏发现、连接诊断和单实例唤醒。"
+    "改善白雪背景下的贴片可读性和跨屏定位，修复战绩更正、自动识别与断连恢复问题。"
+    "绿色版更新增加启动健康检查，失败时自动回滚。"
 )
 EXCLUDED_MODULES = (
     "pytest", "_pytest", "tkinter", "IPython", "jupyter", "matplotlib", "pandas",
@@ -42,15 +47,19 @@ EXCLUDED_MODULES = (
 ASSETS = ROOT / "assets"
 ICON = ASSETS / "hextech_icon.ico"
 EMBLEM = ASSETS / "hextech_emblem.png"
-ICON_SIZES = (16, 24, 32, 48, 64, 128, 256)
+ICON_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 GUIDE = f"""海克斯大乱斗助手 v{APP_VERSION}  ·  Windows x64 绿色便携版
 
 请将整个压缩包解压到有写入权限的目录，保留 _internal 文件夹，双击 {EXE}。
 无需安装 Python。请勿直接在压缩包里运行或仅复制 exe。
+透明双翼图标可在任务栏和托盘辨认。单实例唤醒会在同一用户会话里恢复原窗口。
 
 极简竖版伴侣窗
 • 默认 384 × 630，可切换「对局 / 榜单 / 战绩」。在「设置 → 演练与声明」可
-  不开游戏体验选人、三选一和局内场景。实机前请关闭演练模式。
+  不开游戏体验选人、三选一和局内场景。点击「切回实机」或重启即可恢复监控。
+• 四级游戏发现依次查找运行目录、注册表与安装清单、常用路径、进程命令行。
+  「连接诊断」分别显示当前认证来源和候选文件，还可检查游戏窗口、2999 和中文 OCR。
+  进入对局后短暂超时会沿用本局英雄，身份未确认时暂停英雄推荐。
 • 首次使用内置样本，正常启动后自动同步统计。可在「设置 → 数据与更新」切换
   数据源或导入统计包。图标按需下载，同步后自动刷新。
 • 局内没有三选一候选时，可查看本英雄优选海克斯 Top 4、稀有度色点和平滑胜率。
@@ -60,6 +69,7 @@ GUIDE = f"""海克斯大乱斗助手 v{APP_VERSION}  ·  Windows x64 绿色便�
 • 建议使用无边框窗口。实机进游戏时默认收起主窗口和浮窗。游戏在前台时自动
   识别三张卡的标题，贴片显示首选、可选或重随、梯队和胜率。贴片可点击穿透，
   请核对名称后自行选择。可在「设置 → 游戏 HUD」预览或调整贴片。
+  透明贴片保留雾面底衬，方便在白雪背景上阅读。各贴片与出装抽屉分别适配所在屏幕。
 • 按住 F1 查看核心装备、下一件和针对出装，松开收起。也可将鼠标移入游戏
   右上角 48 × 48 的角落热区，移出 1.8 秒后收起。可在设置中切换到左上角。
 • F8 手动截屏识别，F9 切换浮窗，F10 隐藏全部或恢复。识别需 Windows
@@ -74,10 +84,13 @@ GUIDE = f"""海克斯大乱斗助手 v{APP_VERSION}  ·  Windows x64 绿色便�
   局内延至对局结束后提醒。点击托盘通知或双击托盘图标，打开主窗口后点击
   「立即更新」。更新后自动重启，保留设置、个人战绩和缓存。
 • 在「设置 → 数据与更新」可手动检查、调整间隔（5～1440 分钟）或停用自动检查。
-  演练和离线模式会暂停自动检查。清空发布源可关闭联网检查，已存的空值会保留，
+  演练和离线模式会暂停自动检查。清空发布源可关闭联网检查，旧版空值也会保留，
   需要重新启用时点击「恢复默认」。联网更新须通过 SHA-256 和压缩包完整性校验。
 • 联网更新不畅时，从可信发布者获取原版 ZIP 和同名 .zip.sha256 文件，放在
   同一目录。点击「本地包更新」直接选择 ZIP，无需解压。校验失败请重新下载。
+  未附带校验文件时须再次确认，仅限可信来源。结构残缺的便携包无法安装。
+• 更新后等待新版完成初始化。15 秒内未收到健康确认将自动回滚并重启旧版。
+  失败时保留备份，事务日志见 data/updates/apply-*/update.log。
   发布页  {DEFAULT_UPDATE_REPO_URL}/releases
 
 非官方社区项目，仅供学习与非商用，未经 Riot Games 认可或赞助。
@@ -141,21 +154,49 @@ def _fallback_emblem() -> Image.Image:
 def _brand_image(raw: Path) -> Image.Image:
     if not raw.exists():
         return _fallback_emblem()
-    # 裁去外围留白，四倍采样保留金属棱角和圆角边缘的透明度。
     with Image.open(raw) as source:
-        image = ImageOps.fit(ImageOps.exif_transpose(source), (1024, 1024),
-                             method=Image.Resampling.LANCZOS, bleed=0.09).convert("RGBA")
-    mask = Image.new("L", image.size)
-    ImageDraw.Draw(mask).rounded_rectangle((0, 0, 1023, 1023), radius=204, fill=255)
-    image.putalpha(mask)
-    return image
+        rgb = np.asarray(ImageOps.exif_transpose(source).convert("RGB"))
+    # 一圈虚拟背景将四边、四角的所有黑色入口连到同一个种子点。
+    dark = cv2.inRange(rgb, (0, 0, 0), (18, 18, 18))
+    exterior = np.pad(dark, 1, constant_values=255)
+    cv2.floodFill(exterior, None, (0, 0), 128, flags=4)
+    mask = (exterior[1:-1, 1:-1] != 128).astype(np.uint8) * 255
+    # 去掉 JPEG 振铃产生的孤立噪点，但保留与主体分离的翼片。
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+    mask[stats[labels, cv2.CC_STAT_AREA] < 5] = 0
+    if not mask.any():
+        raise ValueError("徽标原图没有可见前景")
+
+    # 羽化带从内侧一像素取样补色，避免黑底参与透明边缘的缩放混色。
+    alpha = cv2.GaussianBlur(mask, (5, 5), 1.1)
+    interior = cv2.erode(mask, np.ones((3, 3), np.uint8)).astype(np.float32) / 255
+    weight = cv2.GaussianBlur(interior, (9, 9), 1.6)
+    edge = (alpha > 0) & (interior == 0) & (weight > 0)
+    colors = cv2.GaussianBlur(rgb * interior[..., None], (9, 9), 1.6)
+    corrected = rgb.copy()
+    corrected[edge] = np.clip(colors[edge] / weight[edge, None], 0, 255).astype(np.uint8)
+    image = Image.fromarray(np.dstack((corrected, alpha)))
+    cropped = image.crop(image.getbbox())
+    side = round(max(cropped.size) / 0.92)
+    canvas = Image.new("RGBA", (side, side))
+    canvas.paste(cropped, ((side - cropped.width) // 2, (side - cropped.height) // 2))
+    return canvas
 
 
 def draw_icon(path: Path, image: Image.Image | None = None) -> None:
     path.parent.mkdir(exist_ok=True, parents=True)
     if image is None:
         image = _brand_image(ASSETS / "hextech_emblem_raw.jpg")
-    image.save(path, format="ICO", sizes=[(s, s) for s in ICON_SIZES])
+    frames = []
+    for size in ICON_SIZES:
+        frame = image.resize((size, size), Image.Resampling.LANCZOS)
+        if size <= 32:
+            alpha = frame.getchannel("A")
+            frame = frame.filter(ImageFilter.UnsharpMask(radius=0.7, percent=55, threshold=3))
+            frame.putalpha(alpha)
+        frames.append(frame)
+    frames[-1].save(path, format="ICO", sizes=[frame.size for frame in frames],
+                    append_images=frames[:-1])
 
 
 def prepare_brand_assets(assets_dir: Path = ASSETS) -> None:
@@ -184,7 +225,7 @@ def freeze(work: Path) -> Path:
         "--distpath", str(work / "out"), "--log-level", "WARN",
         "--version-file", str(version_file),
         "--hidden-import", "mss", "--hidden-import", "mss.windows.gdi",
-        "--hidden-import", "cv2",
+        "--hidden-import", "cv2", "--hidden-import", "hextech_aram.ui.single_instance",
         "--add-data", f"{ICON}:assets", "--add-data", f"{EMBLEM}:assets",
     ]
     for module in EXCLUDED_MODULES:
@@ -214,6 +255,33 @@ def verify_exe(app: Path) -> None:
             raise RuntimeError(f"运行 {' '.join(flags)} 失败（退出码 {result.returncode}）"
                                f"\n{result.stdout}\n{result.stderr}")
         print(" ".join(flags), result.stdout.strip())
+    for asset in (ICON, EMBLEM):
+        if (app / "_internal" / "assets" / asset.name).read_bytes() != asset.read_bytes():
+            raise RuntimeError(f"内置图标与本次构建资源不符。{asset.name}")
+    _verify_gui([app / EXE], app)
+
+
+def _verify_gui(command: list, app: Path) -> None:
+    """启动两个独立进程，复用正式 GUI、健康标记和管道，隔离个人数据及热键。"""
+    with TemporaryDirectory(prefix="助手 自检-", dir=app.parent) as folder:
+        marker = Path(folder) / "health.ok"
+        args = [*command, "--offline", "--gui-self-test", "--health-check-file", marker]
+        env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
+        with subprocess.Popen(args, cwd=app, env=env) as first:
+            try:
+                deadline = time.monotonic() + 30
+                while not marker.is_file() or marker.read_bytes() != b"OK":
+                    if first.poll() is not None or time.monotonic() >= deadline:
+                        raise RuntimeError(f"离屏 GUI 启动未通过健康检查，退出码 {first.returncode}")
+                    time.sleep(.05)
+                subprocess.run(args, cwd=app, env=env, check=True, timeout=20)
+                if first.wait(timeout=10) != 0:
+                    raise RuntimeError("主实例未能恢复隐藏的离屏窗口")
+            finally:
+                if first.poll() is None:
+                    first.kill()
+                    first.wait()
+    print("离屏 GUI、双翼图标、健康标记、双进程单实例唤醒及 OK 应答通过")
 
 
 def package(app: Path, download_url: str = "", notes: str = DEFAULT_NOTES, *,
@@ -291,7 +359,7 @@ def verify_distribution(dist: Path) -> None:
 
 def remove_previous_archive(dist: Path) -> None:
     """仅清理校验文件与内容匹配的旧版发布包，原有解压目录中可能含有用户数据。"""
-    for version in ("0.3.0", "0.3.1"):
+    for version in ("0.3.0", "0.3.1", "1.0.0"):
         archive = dist / f"{NAME}-v{version}-win64.zip"
         checksum = archive.with_suffix(".zip.sha256")
         if not all(not _contains_link(p) and p.is_file() for p in (archive, checksum)):
@@ -329,8 +397,10 @@ def main() -> None:
         package(app, args.download_url, args.notes, repo=args.repo)
         publish(app.parent, dist)
     verify_distribution(dist)
+    source = dist / "hextech-aram-helper.zip"
+    build_archive(source)
     remove_previous_archive(dist)
-    print(f"已生成 {dist / ARCHIVE}、校验文件及更新清单，并同步到 {ROOT / MANIFEST}")
+    print(f"已生成 {dist / ARCHIVE}、校验文件、更新清单及 {source}，并同步到 {ROOT / MANIFEST}")
 
 
 if __name__ == "__main__":

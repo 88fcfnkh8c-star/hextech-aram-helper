@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile
 from typing import Literal, Self, get_args
 from urllib.parse import urlsplit
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 DEFAULT_UPDATE_SOURCE = "88fcfnkh8c-star/hextech-aram-helper"
 DEFAULT_UPDATE_REPO_URL = f"https://github.com/{DEFAULT_UPDATE_SOURCE}"
 UPDATE_CHECK_MINUTES_RANGE = (5, 1440)
@@ -202,6 +202,7 @@ class AppSettings:
     last_data_sync_at: str = ""
     auto_check_app_update: bool = True
     update_source: str = DEFAULT_UPDATE_SOURCE
+    update_source_disabled: bool = False
     app_update_check_minutes: int = 30
     ignored_update_version: str = ""
     hide_hotkey: str = "F10"
@@ -266,7 +267,7 @@ class AppSettings:
         for key, choices in HUD_CHOICES.items():
             if raw.get(key) in choices:
                 setattr(settings, key, raw[key])
-        for key in ("auto_ocr", "demo_mode", "auto_sync_data", "auto_check_app_update",
+        for key in ("auto_ocr", "auto_sync_data", "auto_check_app_update",
                     *HUD_SWITCHES, *VISIBILITY_SETTINGS):
             if isinstance(raw.get(key), bool):
                 setattr(settings, key, raw[key])
@@ -276,9 +277,11 @@ class AppSettings:
         if raw.get("data_mirror") in get_args(DataMirror):
             settings.data_mirror = raw["data_mirror"]
         settings.custom_data_base_url = normalize_data_url(raw.get("custom_data_base_url"))
-        # 只有缺少该键时才沿用预置源，主动清空或不可信的地址均保持关闭。
-        if "update_source" in raw:
-            settings.update_source = normalize_update_source(raw["update_source"])
+        # v1.0 已允许通过清空发布源关闭联网检查。仅缺少该键时使用预置仓库。
+        source = raw.get("update_source", DEFAULT_UPDATE_SOURCE)
+        settings.update_source_disabled = (raw.get("update_source_disabled") is True
+                                           or isinstance(source, str) and not source.strip())
+        settings.update_source = "" if settings.update_source_disabled else normalize_update_source(source)
         minutes = raw.get("app_update_check_minutes")
         low, high = UPDATE_CHECK_MINUTES_RANGE
         if type(minutes) is int and low <= minutes <= high:
@@ -305,7 +308,11 @@ class AppSettings:
         temp = NamedTemporaryFile("w", encoding="utf-8", dir=target.parent, delete=False)
         try:
             with temp:
-                json.dump(asdict(self), temp, indent=2, ensure_ascii=False, allow_nan=False)
+                values = asdict(self)
+                values["demo_mode"] = False
+                # 直接清空发布源后调用 save() 也属于新版显式停用。
+                values["update_source_disabled"] = self.update_source_disabled or self.update_source == ""
+                json.dump(values, temp, indent=2, ensure_ascii=False, allow_nan=False)
                 temp.write("\n")
             Path(temp.name).replace(target)
         finally:

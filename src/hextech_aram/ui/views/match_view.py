@@ -117,7 +117,7 @@ class MatchView(QStackedWidget):
 
     def _standby(self):
         root = QVBoxLayout(self.idle)
-        root.setSpacing(8)
+        root.setSpacing(6)
         root.setContentsMargins(0, 0, 0, 0)
         self.search = QLineEdit()
         self.search.setPlaceholderText("搜索英雄或海克斯，即时查胜率与搭配…")

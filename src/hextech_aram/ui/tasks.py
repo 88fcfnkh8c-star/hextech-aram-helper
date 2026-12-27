@@ -8,6 +8,7 @@ from time import monotonic
 from PIL import Image
 from PySide6.QtCore import QCoreApplication, QEventLoop, QObject, QTimer, Qt, Signal, Slot
 
+from ..monitor import LcuClient, LiveClientMonitor, window_tracker
 from ..ocr import capture_screen_regions
 from ..ocr.winrt_ocr import crop_regions
 
@@ -19,10 +20,11 @@ class BackgroundTasks(QObject):
         super().__init__(parent)
         self.stopping = Event()
         # ThreadPoolExecutor 在解释器退出时会无期限 join，慢连接可能留下隐藏进程。
-        # 各组保持独立队列，尤其是轮询和手工更正必须按提交顺序串行执行。
+        # 各组保持独立队列。战绩更正独立同步提交，不进入慢速轮询队列。
         self.queues = {}
         self.workers = []
-        for group, count in (("poll", 1), ("ocr", 1), ("data", 1), ("update", 1), ("icons", 4)):
+        for group, count in (("poll", 1), ("ocr", 1), ("data", 1), ("update", 1),
+                             ("diagnostics", 3), ("icons", 6)):
             queue = self.queues[group] = SimpleQueue()
             for i in range(count):
                 thread = Thread(target=self._worker, args=(queue,), daemon=True,
@@ -37,7 +39,7 @@ class BackgroundTasks(QObject):
 
     def _worker(self, queue):
         while (task := queue.get()) is not None:
-            # 取消尚未开始的轮询和下载，已提交的手工更正仍按顺序落库。
+            # 取消尚未开始的轮询和下载。
             if not self.stopping.is_set() or task[2]:
                 self._run(task[0], task[1])
             del task
@@ -63,19 +65,23 @@ class BackgroundTasks(QObject):
         self.stopping.set()
         closer = Thread(target=close_ocr, name="hex-close-ocr", daemon=True)
         closer.start()
-        threads = [closer]
+        # 只给图标线程很短的时间清理临时文件。若仍在等待首字节，
+        # 守护线程会在收到数据时自行取消，不必等满网络超时。
+        icon_deadline = min(deadline, monotonic() + .05)
+        threads = [(closer, deadline)]
         for thread, queue in self.workers:
             queue.put(None)
-            threads.append(thread)
+            threads.append((thread, icon_deadline if queue is self.queues["icons"] else deadline))
         if QCoreApplication.instance() is None:
-            for thread in threads:
-                thread.join(timeout=max(0, deadline - monotonic()))
+            for thread, end in threads:
+                thread.join(timeout=max(0, end - monotonic()))
             return
 
         def waiting():
-            return monotonic() < deadline and any(t.is_alive() for t in threads)
+            now = monotonic()
+            return any(now < end and t.is_alive() for t, end in threads)
 
-        # 所有任务共用一个截止时间。等待期间继续响应重绘，超时不再阻塞退出。
+        # 所有任务共用一个总时限。等待期间继续响应重绘，超时不再阻塞退出。
         loop = QEventLoop()
         timer = QTimer()
         timer.timeout.connect(lambda: None if waiting() else loop.quit())
@@ -85,11 +91,69 @@ class BackgroundTasks(QObject):
         timer.stop()
 
 
-def recognize_cards(engine, matcher, regions, path: Path | None, stop, captured):
+def _diagnose_lcu():
+    lcu = LcuClient(timeout=.4)
+    with lcu.session:
+        info = lcu.diagnose()
+    paths = info["lockfiles"]
+    if info["connected"]:
+        status = True
+        detail = " · ".join(filter(None, ("已连接", info["summoner_name"], info["phase"])))
+    else:
+        status = False if paths else None
+        detail = info["error"] or "暂未连接"
+    empty = set(info.get("empty_lockfiles", ()))
+    candidates = [path + ("（空文件）" if path in empty else "") for path in paths]
+    source = info.get("auth_source") or "无"
+    return status, "\n".join([detail, f"当前认证来源：{source}", "发现的候选文件：", *(candidates or ["无"])])
+
+
+def _diagnose_ocr(ocr):
+    try:
+        # 走完整的中文引擎初始化与识别通路，无需截取桌面。
+        with Image.new("L", (96, 32), 255) as sample:
+            ocr.recognize_image(sample)
+    except (OSError, ValueError, RuntimeError, AttributeError) as exc:
+        return False, f"不可用 · {exc}"
+    return True, "已就绪"
+
+
+def diagnostic_checks(repo, ocr):
+    """每项独立投递，两个窗口优先，LCU、Live Client 和中文引擎并行检测。"""
+    def client():
+        return (True, "已检测到") if window_tracker.find_lol_client_window() else (None, "未发现可见窗口")
+
+    def game():
+        window = window_tracker.find_lol_game_window()
+        if window:
+            rect = window[1]
+            return True, f"已检测到 · {rect.width} × {rect.height}"
+        return None, "未发现可见窗口"
+
+    def live():
+        monitor = LiveClientMonitor(repo, timeout=.4)
+        with monitor.session:
+            return (True, "已连接") if monitor.is_connected() else (None, "等待进入对局")
+
+    return {"client": client, "game": game, "lcu": _diagnose_lcu, "ocr": lambda: _diagnose_ocr(ocr),
+            "live": live}
+
+
+def recognize_cards(engine, matcher, regions, path: Path | None, stop, captured, game_hwnd=None):
     """优先按三卡比例识别。也支持导入只含三行标题或紧密并排的测试图。"""
     if path is None:
         try:
-            cards = capture_screen_regions(regions)
+            if stop.is_set():
+                return None
+            if game_hwnd is None:
+                cards = capture_screen_regions(regions)  # F8 使用独立的主屏整卡校准。
+            else:
+                # 隐藏助手及等待工作队列期间，游戏可能已经移屏、失焦或重启。
+                window = window_tracker.find_lol_game_window()
+                if (not window or window[0] != game_hwnd or not window[2] or not window[1]
+                        or window[1].width <= 0 or window[1].height <= 0):
+                    return None
+                cards = capture_screen_regions(regions, rect=window[1])
         finally:
             captured()
     else:

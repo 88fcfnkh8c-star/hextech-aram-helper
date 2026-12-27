@@ -4,14 +4,21 @@ import ctypes
 import sys
 from ctypes import wintypes
 
-from PySide6.QtCore import QPointF, QRect, QRectF, Qt
-from PySide6.QtGui import QColor, QFontMetrics, QGuiApplication, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt
+from PySide6.QtGui import (
+    QColor, QFontMetrics, QGuiApplication, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QRegion,
+)
 from PySide6.QtWidgets import QWidget
 
 from ..config import DEFAULT_CARD_TITLE_REGIONS, DEFAULT_OCR_REGIONS, OcrRegion
 from ..models import AugmentRecommendation, DetectedHudCard
 from ..monitor.window_tracker import WindowRect
+from ..ocr.game_scanner import title_regions_for
 from .theme import BAND_NAMES, CYAN, GOLD, MUTED, PURPLE, RED, TEXT, TIER_COLORS, display_hero
+
+_DOCK_GAP = 2
+_TAG_HEIGHT, _TAG_GAP = 66, 6
+_DRAWER_WIDTH, _DRAWER_INSET = 308, 12
 
 
 def _screen_for(rect: WindowRect):
@@ -26,14 +33,30 @@ def _screen_for(rect: WindowRect):
     return selected
 
 
+def _logical_box(physical: QRect, origin: QPoint, dpr: float) -> QRect:
+    return QRect(origin + (physical.topLeft() - origin) / dpr, physical.size() / dpr)
+
+
+def _anchor_screen(rect: WindowRect, x: int, y: int, dx: float, dy: float) -> tuple[QPoint, float]:
+    # 物理锚点到小窗中心的距离以逻辑像素给出。锚点靠近拼接边时，中心可能落在另一屏。
+    def at_center(dpr):
+        return _screen_for(WindowRect(x + round(dx * dpr), y + round(dy * dpr), 1, 1))
+
+    screen = at_center(1) or _screen_for(rect)
+    if screen is None:
+        return QPoint(), 1.
+    if screen.devicePixelRatio() != 1:
+        screen = at_center(screen.devicePixelRatio()) or screen
+    return screen.geometry().topLeft(), screen.devicePixelRatio()
+
+
 def _desktop_area(rect: WindowRect) -> tuple[QRect, QRect]:
     screen = _screen_for(rect)
     if screen is None:
         return QRect(), QRect()
     physical = QRect(rect.left, rect.top, rect.width, rect.height)
-    area, scale = screen.geometry(), screen.devicePixelRatio()
-    origin = area.topLeft() + (physical.topLeft() - area.topLeft()) / scale
-    return QRect(origin, physical.size() / scale), screen.availableGeometry()
+    box = _logical_box(physical, screen.geometry().topLeft(), screen.devicePixelRatio())
+    return box, screen.availableGeometry()
 
 
 def _title_rect(game: QRect, region: OcrRegion) -> QRect:
@@ -62,7 +85,9 @@ def _tint(color, alpha):
 
 
 class _Panel(QWidget):
-    """独立小窗只占实际绘制面积。透明档仅保留彩条、图标及带描边文字。"""
+    """独立小窗只占实际绘制面积，贴片与出装抽屉各自处理透明档的文字。"""
+
+    frosted = False
 
     def __init__(self):
         super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
@@ -95,18 +120,22 @@ class _Panel(QWidget):
         font.setPixelSize(size)
         font.setBold(bold)
         p.setFont(font)
-        metrics = p.fontMetrics()
-        text = metrics.elidedText(text, Qt.ElideRight, rect.width())
+        text = p.fontMetrics().elidedText(text, Qt.ElideRight, rect.width())
+        flags = align | Qt.AlignVCenter
         if outline and self.mode == "transparent":
-            bounds = metrics.boundingRect(rect, align | Qt.AlignVCenter, text)
-            path = QPainterPath()
-            path.addText(QPointF(bounds.left(), bounds.top() + metrics.ascent()), font, text)
-            p.strokePath(path, QPen(_tint(color, 55), 5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-            p.strokePath(path, QPen(QColor("#010815"), 2.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-            p.fillPath(path, QColor(color))
+            self._transparent_text(p, rect, flags, text, color)
         else:
             p.setPen(QColor(color))
-            p.drawText(rect, align | Qt.AlignVCenter, text)
+            p.drawText(rect, flags, text)
+
+    def _transparent_text(self, p, rect, flags, text, color):
+        metrics = p.fontMetrics()
+        bounds = metrics.boundingRect(rect, flags, text)
+        path = QPainterPath()
+        path.addText(QPointF(bounds.left(), bounds.top() + metrics.ascent()), p.font(), text)
+        p.strokePath(path, QPen(_tint(color, 55), 5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.strokePath(path, QPen(QColor("#010815"), 2.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.fillPath(path, QColor(color))
 
     def _pill(self, p, rect, text, color, size=12):
         if self.mode != "transparent":
@@ -128,6 +157,11 @@ class _Panel(QWidget):
                 p.setBrush(surface)
                 p.setPen(QPen(_tint(self.accent, 120), 1))
                 p.drawRoundedRect(frame, 10, 10)
+            elif self.frosted:
+                # 与流光共用圆角边界，先画雾面再覆盖顶部 3px，避免边沿留缝。
+                p.setPen(QPen(QColor(159, 196, 230, 74), 1))
+                p.setBrush(QColor(3, 15, 34, 112))
+                p.drawRoundedRect(frame, 10, 10)
 
             edge = QLinearGradient(frame.topLeft(), frame.topRight())
             color = QColor(self.accent)
@@ -147,9 +181,14 @@ _ACTION = {"首选": ("★ 首选", "#FFD581"), "可选": ("可选", CYAN), "建
 
 
 class _CardTagPanel(_Panel):
+    frosted = True
+
     def set_card(self, rec, name):
         self.name = name
         self.rec = rec
+        item = rec.linked_items[0].name if rec and rec.linked_items else ""
+        self.item_name = item.strip() if isinstance(item, str) else ""
+        self.link = f"联动·{self.item_name}" if self.item_name else ""
         if rec and rec.games:
             action = rec.action_label or ("首选" if rec.is_best else "可选")
             self.action, self.accent = _ACTION.get(action, (action, MUTED))
@@ -160,11 +199,24 @@ class _CardTagPanel(_Panel):
         else:
             self.action, self.accent = ("暂无样本" if rec else "待识别"), MUTED
             self.rows = ((self.action, MUTED),)
+        if self.link:
+            self.rows += ((self.link, GOLD),)
+
+    def _transparent_text(self, p, rect, flags, text, color):
+        # 让 Qt 直接栅格化小字，保留汉字笔画之间的空隙。仅在下方落影一像素。
+        p.setPen(QColor(1, 7, 17, 190))
+        p.drawText(rect.translated(0, 1), flags, text)
+        p.setPen(QColor(TEXT if color == MUTED else color).lighter(133))
+        p.drawText(rect, flags, text)
 
     def _paint_content(self, p):
         w, rec = self.width(), self.rec
         if not rec or not rec.games:
-            self._text(p, self.rect(), self.action, 14, MUTED, align=Qt.AlignHCenter)
+            if self.link:
+                self._text(p, QRect(6, 8, w - 12, 23), self.action, 14, MUTED, align=Qt.AlignHCenter)
+                self._text(p, QRect(6, 32, w - 12, 30), self.link, 11, GOLD, bold=False, align=Qt.AlignRight)
+            else:
+                self._text(p, self.rect(), self.action, 14, MUTED, align=Qt.AlignHCenter)
             return
         if w < 138:
             left, gap = 4, 3
@@ -172,16 +224,11 @@ class _CardTagPanel(_Panel):
         elif w < 190:
             left, gap, pill_width, tier_width = 5, 3, 60, 46
         else:
-            left, gap, pill_width, tier_width = 9, 6, 72, 56
+            left, gap, pill_width, tier_width = 9, 4, 72, 56
         pill = QRect(left, 8, pill_width, 23)
         tier = QRect(w - tier_width - left, 8, tier_width, 23)
         self._pill(p, pill, self.action, self.accent, 11 if w < 138 else 13)
         self._pill(p, tier, self.tier, TIER_COLORS.get(rec.tier, TEXT), 11 if w < 138 else 12)
-        if rec.linked_items:
-            hint = QRect(pill.right() + 4, 8, tier.left() - pill.right() - 8, 23)
-            if hint.width() >= 33:
-                self._text(p, hint, "联动装", 11, GOLD, align=Qt.AlignHCenter)
-
         # 用两位数涨幅、五个全角字选择字号，避免三张贴片因涨幅不同而忽大忽小。
         font = p.font()
         font.setBold(True)
@@ -200,10 +247,23 @@ class _CardTagPanel(_Panel):
         self._text(p, QRect(left, 32, delta_x - left, 30), self.rate, rate_size, TEXT)
         self._text(p, QRect(delta_x, 32, name_x - delta_x, 30), self.delta, delta_size,
                    CYAN if rec.delta_win_rate >= 0 else RED)
+        font.setBold(False)
+        title, color = self.name, MUTED
+        if rec.linked_items:
+            hint = QRect(pill.right() + 4, 8, tier.left() - pill.right() - 8, 23)
+            hint_text, hint_color = "联动装", GOLD
+            if self.link and advance(self.link, 11) <= spare:
+                title, color, name_size = self.link, GOLD, 11
+                hint_text, hint_color = self.name, TEXT
+            elif self.item_name and advance(self.item_name, 11) <= spare and advance(hint_text, 11) <= hint.width():
+                # 窄卡将「联动装」与装备名分行，避免只露出半个装备名。
+                title, color, name_size = self.item_name, GOLD, 11
+            if advance(hint_text, 11) <= hint.width():
+                self._text(p, hint, hint_text, 11, hint_color, bold=False, align=Qt.AlignHCenter)
         if spare >= 2 * name_size:
-            if name_size > 11 and advance(self.name, name_size) > spare:
+            if name_size > 11 and advance(title, name_size) > spare:
                 name_size = 11
-            self._text(p, QRect(name_x, 32, spare, 30), self.name, name_size, MUTED, align=Qt.AlignRight)
+            self._text(p, QRect(name_x, 32, spare, 30), title, name_size, color, bold=False, align=Qt.AlignRight)
 
 
 def threat_tags(threats):
@@ -326,7 +386,7 @@ class _BuildPeekPanel(_Panel):
         if not self.advice:
             self._text(p, self.rect(), "暂无核心出装数据", 14, MUTED, align=Qt.AlignHCenter)
             return
-        p.scale(self.width() / 308, self.height() / self.panel_height)
+        p.scale(self.width() / _DRAWER_WIDTH, self.height() / self.panel_height)
         hero = self.advice.hero_id
         self._icon(p, "hero", hero, QRect(12, 11, 34, 34), CYAN)
         self._text(p, QRect(56, 7, 122, 21), self.names["hero", hero], 15, TEXT)
@@ -368,11 +428,15 @@ class GameHud:
         self.main_window = main_window
         self.labels = tuple(_CardTagPanel() for _ in range(3))
         self.drawer = _BuildPeekPanel(controller)
+        self._client_edge = None
+        self._label_boxes = []
 
     def update_cards(self, rect: WindowRect, cards: tuple[DetectedHudCard, ...],
                      recommendations: list[AugmentRecommendation], *, preview=False):
         settings = self.controller.settings
-        game, _ = _desktop_area(rect)
+        # 用同一套物理坐标判断边界和遮挡，选定位置后才转换为各小窗的 Qt 坐标。
+        game = QRect(rect.left, rect.top, rect.width, rect.height)
+        self._label_boxes.clear()
         slots = {card.slot_index: card for card in cards} if preview or settings.hud_overlay_enabled else {}
         titles = {i: _title_rect(game, card.rect_ratio) for i, card in slots.items()}
         by_id = {rec.augment_id: rec for rec in recommendations}
@@ -386,18 +450,22 @@ class GameHud:
             y = title.y() - round((DEFAULT_CARD_TITLE_REGIONS[i][1] - top) * game.height())
             # 标题可能只框了两三个字。用相邻卡片中心限制宽度，不按 OCR 字框压缩胜率。
             center = title.center().x()
-            gap = min((abs(t.center().x() - center) - 6 for j, t in titles.items() if i != j), default=240)
+            gap = min((abs(t.center().x() - center) for j, t in titles.items() if i != j), default=game.width())
             limit = 2 * min(center - game.left() + 1, game.right() - center)
-            box = QRect(0, 0, min(240, max(title.width(), 208), gap, limit), 66)
-            if box.width() < 90:
-                label.hide()
-                continue
-            box.moveCenter(title.center())
-            offset = box.height() + 6
-            positions = {"above": y - offset, "inside_top": y + 6, "below": y + round(height * game.height()) + 6}
+            positions = {"above": (y, True), "inside_top": (y, False),
+                         "below": (y + round(height * game.height()), False)}
             # 自定义标题带可能紧靠窗口边缘，回退位置仍需避开所有 OCR 区域。
-            for top in (positions[settings.hud_label_position], title.top() - offset, title.bottom() + 7):
-                box.moveTop(top)
+            dy = _TAG_GAP + _TAG_HEIGHT / 2
+            for edge, above in (positions[settings.hud_label_position], (title.top(), True),
+                                (title.bottom() + 1, False)):
+                origin, dpr = _anchor_screen(rect, center, edge, 0, -dy if above else dy)
+                pad = round(_TAG_GAP * dpr)
+                width = min(round(240 * dpr), max(title.width(), round(208 * dpr)), gap - pad, limit)
+                if width < round(90 * dpr):
+                    continue
+                box = QRect(0, 0, width, round(_TAG_HEIGHT * dpr))
+                box.moveCenter(title.center())
+                box.moveTop(edge - box.height() - pad if above else edge + pad)
                 if game.contains(box) and not any(box.intersects(t) for t in titles.values()):
                     break
             else:
@@ -406,7 +474,9 @@ class GameHud:
             rec = by_id.get(slots[i].augment_id)
             meta = self.controller.repo.get_augment(rec.augment_id) if rec else None
             label.set_card(rec, meta.name if meta else slots[i].raw_text)
-            label.present(box, settings.hud_background_mode)
+            label.present(_logical_box(box, origin, dpr), settings.hud_background_mode)
+            if label.isVisible():
+                self._label_boxes.append(box)
 
     def peek(self, rect: WindowRect, visible: bool, *, preview_match=None):
         panel = self.drawer
@@ -414,26 +484,58 @@ class GameHud:
             panel.hide()
             return
         c = self.controller
-        game, _ = _desktop_area(rect)
+        game = QRect(rect.left, rect.top, rect.width, rect.height)
         if preview_match is None:
             changed = panel.set_build(c.build_advice, c.picked_ids, False)
         else:
             advice = c.recommender.recommend_live_build(preview_match)
             changed = panel.set_build(advice, preview_match.player.augment_ids, True)
-        blocked = [_title_rect(game, region) for region in c.settings.card_title_regions]
-        blocked.extend(label.geometry() for label in self.labels if label.isVisible())
+        regions = title_regions_for(rect.width, rect.height, c.settings.card_title_regions)
+        blocked = [_title_rect(game, region) for region in regions]
+        blocked.extend(self._label_boxes)
+        right = c.settings.corner_position == "top_right"
+        x = game.right() if right else game.left()
         # 小屏或高缩放下，先换上下角，再等比收窄，避免盖住 OCR 标题或直贴推荐。
         for scale in (1., .9, .8, .75):
-            box = QRect(game.x() + 12, 0, round(308 * scale), round(panel.panel_height * scale))
-            if c.settings.corner_position == "top_right":
-                box.moveRight(game.right() - 12)
-            for top in (game.top() + 12, game.bottom() - box.height() - 11):
-                box.moveTop(top)
+            dx = _DRAWER_INSET + _DRAWER_WIDTH * scale / 2
+            dy = _DRAWER_INSET + panel.panel_height * scale / 2
+            for bottom in (False, True):
+                origin, dpr = _anchor_screen(rect, x, game.bottom() if bottom else game.top(),
+                                             -dx if right else dx, -dy if bottom else dy)
+                inset = round(_DRAWER_INSET * dpr)
+                box = QRect(game.left() + inset, game.top() + inset,
+                            round(_DRAWER_WIDTH * scale * dpr), round(panel.panel_height * scale * dpr))
+                if right:
+                    box.moveRight(game.right() - inset)
+                if bottom:
+                    box.moveBottom(game.bottom() - inset)
                 if game.contains(box) and not any(box.intersects(other) for other in blocked):
+                    box = _logical_box(box, origin, dpr)
                     if changed or panel.geometry() != box or panel.mode != c.settings.hud_background_mode:
                         panel.present(box, c.settings.hud_background_mode)
                     return
         panel.hide()
+
+    def undock(self):
+        if self._client_edge:
+            self.main_window.clearMask()
+            self._client_edge = None
+
+    def refresh_dock_mask(self):
+        # 裁掉朝向客户端的一侧投影和输入区域，保证可见面板外的 2px 完全透空。
+        if not self._client_edge:
+            return
+        window = self.main_window
+        frame = window.frameGeometry()
+        frame.moveTo(0, 0)
+        panel = frame.marginsRemoved(window.contentsMargins())
+        if self._client_edge == "left":
+            frame.setLeft(panel.left())
+        else:
+            frame.setRight(panel.right())
+        mask = QRegion(frame)
+        if window.mask() != mask:
+            window.setMask(mask)
 
     def dock(self, rect: WindowRect):
         window = self.main_window
@@ -441,16 +543,29 @@ class GameHud:
                 or window.isMinimized() or window.isMaximized() or window.isFullScreen()):
             return
         client, available = _desktop_area(rect)
-        frame = window.frameGeometry()
-        top = max(available.top(), min(client.top(), available.bottom() - frame.height() + 1))
-        target = QRect(client.right() + 9, top, frame.width(), frame.height())
-        if available.contains(target) and frame.topLeft() != target.topLeft():
-            window.move(target.topLeft())
+        # 客户区已经换算为 Qt 逻辑像素。只约束圆角面板，投影可以延伸到屏幕边缘。
+        margins = window.contentsMargins()
+        panel = window.frameGeometry().marginsRemoved(margins)
+        top = max(available.top(), min(client.top(), available.bottom() - panel.height() + 1))
+        target = QRect(client.right() + 1 + _DOCK_GAP, top, panel.width(), panel.height())
+        edge = "left"
+        if not available.contains(target):
+            target.moveRight(client.left() - 1 - _DOCK_GAP)
+            edge = "right"
+        # 两边都放不下则尊重原位置，不挤进游戏客户区或移到屏幕外。
+        if not available.contains(target):
+            self.undock()
+            return
+        self._client_edge = edge
+        self.refresh_dock_mask()
+        if panel.topLeft() != target.topLeft():
+            window.move(target.marginsAdded(margins).topLeft())
 
     def isVisible(self):
         return self.drawer.isVisible() or any(label.isVisible() for label in self.labels)
 
     def hide(self):
+        self._label_boxes.clear()
         for panel in (*self.labels, self.drawer):
             panel.hide()
 

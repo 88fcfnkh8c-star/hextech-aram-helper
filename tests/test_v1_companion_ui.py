@@ -8,10 +8,10 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPoint, QSize, Qt
+from PySide6.QtCore import QPoint, QRect, QSize, Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel, QScrollArea
+from PySide6.QtWidgets import QApplication, QFrame, QGraphicsDropShadowEffect, QLabel, QScrollArea
 
 from hextech_aram.config import (
     APP_VERSION, DEFAULT_CARD_TITLE_REGIONS, DEFAULT_OCR_REGIONS, DEFAULT_UPDATE_SOURCE,
@@ -117,7 +117,8 @@ def test_visible_icon_retries_after_sync_and_renders_cached_pixmap(app, tmp_path
 
 def test_frameless_companion_navigation_and_resize(window, app):
     w = window
-    assert w.size() == QSize(384, 630) and w.minimumSize() == QSize(356, 540)
+    assert w.centralWidget().size() == QSize(384, 630)
+    assert w.minimumSize().shrunkBy(w.contentsMargins()) == QSize(356, 540)
     assert w.windowFlags() & Qt.FramelessWindowHint and w.testAttribute(Qt.WA_TranslucentBackground)
     assert w.grab().toImage().pixelColor(0, 0).alpha() == 0
     assert [b.text() for b in w.nav_buttons] == ["对局", "榜单", "战绩"]
@@ -131,19 +132,107 @@ def test_frameless_companion_navigation_and_resize(window, app):
         app.processEvents()
         assert control.isChecked() and w.stack.currentWidget() is w.pages[w.nav_buttons.index(control)]
     w.expand_button.click()
-    assert w.wide and w.size() == QSize(760, 630)
+    assert w.wide and w.centralWidget().size() == QSize(760, 630)
     w.expand_button.click()
-    assert not w.wide and w.size() == QSize(384, 630)
+    assert not w.wide and w.centralWidget().size() == QSize(384, 630)
     origin = w.pos()
     _drag(w.bar, QPoint(4, 7))
     assert w.pos() == origin + QPoint(4, 7)
     _drag(w.bottom_grip, QPoint(0, 28))
     _drag(w.right_grip, QPoint(12, 0))
-    assert w.size() == QSize(396, 658)
+    assert w.centralWidget().size() == QSize(396, 658)
     w.band_actions["high"].trigger()
     w.strategy_button.click()
     assert "前 5%" in w.band_button.text() and w.strategy_button.text() == "追胡"
     assert w.controller.repo.band == "high" and w.settings_view.strategy.currentData() == "highroll"
+
+
+def test_shadow_fades_outside_panel_and_grips_follow_visible_edges(window, app):
+    window.settings_button.click()
+    app.processEvents()
+    for surface in (window, window.settings_dialog):
+        panel = surface.findChild(QFrame, "shell")
+        assert panel.geometry() == surface.contentsRect()
+        shadow = panel.graphicsEffect()
+        assert isinstance(shadow, QGraphicsDropShadowEffect) and shadow.isEnabled()
+        assert shadow.blurRadius() == 18 and shadow.offset() == QPoint(0, 3)
+        assert shadow.color().getRgb() == (2, 8, 18, 165)
+        image = surface.grab().toImage()
+        assert all(image.pixelColor(x, y).alpha() == 0 for x in (0, image.width() - 1)
+                   for y in (0, image.height() - 1))
+        bottom = panel.geometry().bottom()
+        fade = [image.pixelColor(image.width() // 2, y).alpha() for y in range(bottom, image.height())]
+        assert fade[0] == 255 and 0 < fade[1] < 255 and fade[-1] <= 3
+        assert fade == sorted(fade, reverse=True)
+    for wide in (False, True):
+        if wide:
+            window.toggle_wide()
+        panel = window.centralWidget().geometry()
+        assert window.right_grip.geometry().right() == panel.right()
+        assert window.bottom_grip.geometry().bottom() == panel.bottom()
+        assert window.corner_grip.geometry().bottomRight() == panel.bottomRight()
+        for grip in (window.right_grip, window.bottom_grip, window.corner_grip):
+            assert window.childAt(grip.geometry().center()) is grip
+
+
+def test_left_dock_survives_width_toggle_and_grip_resize_without_client_focus(window, monkeypatch):
+    w = window
+    desktop, client = QRect(0, 0, 1750, 790), QRect(762, 10, 900, 700)
+    rect = WindowRect(762, 10, 900, 700)
+    lookup = Mock(return_value=(1, rect, True))
+    monkeypatch.setattr(window_tracker, "find_lol_client_window", lookup)
+    monkeypatch.setattr("hextech_aram.ui.game_hud._desktop_area", lambda _: (client, desktop))
+    w.controller._apply_snapshot(MatchSnapshot("Lobby"))
+    w.hud_monitor.tick()
+
+    def panel():
+        return w.frameGeometry().marginsRemoved(w.contentsMargins())
+
+    assert panel() == QRect(376, 10, 384, 630)
+    assert w.mask().boundingRect().right() == w.contentsRect().right()
+    lookup.return_value = (1, rect, False)
+    w.expand_button.click()
+    assert panel() == QRect(0, 10, 760, 630)
+    w.expand_button.click()
+    assert panel() == QRect(376, 10, 384, 630)
+    _drag(w.right_grip, QPoint(12, 0))
+    assert panel() == QRect(364, 10, 396, 630)
+    assert w.mask().boundingRect().right() == w.contentsRect().right()
+    assert client.left() - 1 - panel().right() == 2
+    _drag(w.bar, QPoint(-28, 20))
+    assert w.mask().isEmpty()
+    position = w.pos()
+    w.toggle_wide()
+    w.toggle_wide()
+    assert w.pos().y() == position.y()  # 手动拖离后，调整宽度不会恢复吸附。
+
+
+def test_narrow_desktop_preserves_requested_panel_width(window, monkeypatch):
+    area = QRect(0, 0, 768, 800)
+    monkeypatch.setattr(window, "screen", lambda: Mock(availableGeometry=lambda: area))
+    window.toggle_wide()
+    window._resize_for_area(area)
+    panel = window.frameGeometry().marginsRemoved(window.contentsMargins())
+    assert panel.width() == 760 and area.contains(panel)
+
+
+def test_short_screen_adjusts_both_axes_on_change_toggle_and_restore(window, monkeypatch):
+    area = QRect(-1440, -280, 640, 460)
+    monkeypatch.setattr(window, "screen", lambda: Mock(availableGeometry=lambda: area))
+
+    def panel():
+        return window.frameGeometry().marginsRemoved(window.contentsMargins())
+
+    window.move(1200, 800)
+    window._resize_for_area(area)
+    assert panel() == QRect(-1184, -280, 384, 460)
+    window.move(-1700, -800)
+    window.toggle_wide()
+    assert panel() == area
+    window.hide()
+    window.move(1600, -800)
+    window.open_main()
+    assert panel() == area
 
 
 def test_search_rankings_filters_and_top_ten(window, app):
@@ -192,7 +281,8 @@ def test_settings_dialog_persists_hud_visibility_shortcuts_and_sources(window, a
     w.settings_button.click()
     app.processEvents()
     dialog = w.settings_dialog
-    assert isinstance(dialog, SettingsDialog) and dialog.isVisible() and dialog.size() == QSize(520, 600)
+    assert isinstance(dialog, SettingsDialog) and dialog.isVisible()
+    assert dialog.findChild(QFrame, "shell").size() == QSize(520, 600)
     assert dialog.windowFlags() & Qt.FramelessWindowHint
     assert dialog.testAttribute(Qt.WA_TranslucentBackground)
     origin = dialog.pos()
@@ -216,7 +306,7 @@ def test_settings_dialog_persists_hud_visibility_shortcuts_and_sources(window, a
         QTest.keyClick(field, Qt.Key_Return)
     saved = AppSettings.load(c.settings_path)
     assert (saved.peek_hotkey, saved.ocr_hotkey, saved.overlay_hotkey, saved.hide_hotkey) == ("F2", "F5", "F6", "F7")
-    monkeypatch.setattr("hextech_aram.ui.main_window.find_lol_game_window", lambda: None)
+    monkeypatch.setattr(window_tracker, "find_lol_game_window", lambda: None)
     view.calibrate_titles_button.click()
     assert w.calibrator.titles and not dialog.isVisible()
     w.calibrator.regions[0] = (.1, .45, .2, .09)
@@ -263,7 +353,8 @@ def test_hud_preview_action_badges_backgrounds_and_passthrough(window, app):
             assert panel.windowFlags() & Qt.WindowDoesNotAcceptFocus
             assert panel.testAttribute(Qt.WA_TransparentForMouseEvents) and panel.testAttribute(Qt.WA_ShowWithoutActivating)
             image = panel.grab().toImage()
-            assert image.pixelColor(12, 4).alpha() == alpha
+            expected = 112 if mode == "transparent" and panel in labels else alpha
+            assert image.pixelColor(12, 4).alpha() == expected
             assert image.pixelColor(20, 1) != image.pixelColor(70, 1)
     monitor.preview_timer.timeout.emit()
     assert not monitor.hud.isVisible() and not w.controller.candidate_ids

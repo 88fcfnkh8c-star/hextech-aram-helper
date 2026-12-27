@@ -57,6 +57,12 @@ def test_package_only_includes_whitelisted_fallback_files(tmp_path, monkeypatch)
         path.touch()
     scripts = tmp_path / "scripts"
     scripts.mkdir()
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "conftest.py").write_bytes(b"# portable_files")
+    guide = tmp_path / "dist" / "HextechAramHelper" / "使用说明.txt"
+    guide.parent.mkdir(parents=True)
+    guide.write_text(f"海克斯大乱斗助手 v{APP_VERSION}  ·  使用说明", encoding="utf-8")
     launcher = scripts / "package_desktop.py"
     shutil.copyfile(root / "scripts/package_desktop.py", launcher)
     target = tmp_path / "archive.zip"
@@ -73,3 +79,5 @@ def test_package_only_includes_whitelisted_fallback_files(tmp_path, monkeypatch)
     build_archive(target)
     with ZipFile(target) as archive:
         assert archive.read(manifest.name) == manifest.read_bytes()
+        assert archive.read(guide.name) == guide.read_bytes()
+        assert archive.read("tests/conftest.py") == b"# portable_files"

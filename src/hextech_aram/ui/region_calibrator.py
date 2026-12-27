@@ -2,9 +2,12 @@
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen
-from PySide6.QtWidgets import QDialog, QHBoxLayout
+from PySide6.QtWidgets import QDialog, QHBoxLayout, QVBoxLayout
 
 from ..config import DEFAULT_CARD_TITLE_REGIONS, DEFAULT_OCR_REGIONS
+from ..monitor import window_tracker
+from ..ocr.game_scanner import title_regions_for
+from .game_hud import _desktop_area
 from .theme import CYAN, GOLD, PURPLE, button, card, label
 
 
@@ -17,16 +20,33 @@ class RegionCalibrator(QDialog):
         self.controller = controller
         self.titles = titles
         self.setProperty("frameless", True)
-        self.regions = list(controller.settings.card_title_regions if titles else controller.settings.ocr_regions)
         self.drag = None
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setMouseTracking(True)
         self.setWindowTitle("校准海克斯卡片")
-        self.setGeometry(QGuiApplication.primaryScreen().geometry())
+        area = QGuiApplication.primaryScreen().geometry()
+        if titles:
+            window = window_tracker.find_lol_game_window()
+            client = _desktop_area(window[1])[0] if window else None
+            aligned = client is not None and client.isValid()
+            if aligned:
+                area = client
+            width, height = (window[1].width, window[1].height) if aligned else (area.width(), area.height())
+            self.defaults = title_regions_for(width, height, DEFAULT_CARD_TITLE_REGIONS)
+            self.regions = list(title_regions_for(width, height, controller.settings.card_title_regions))
+        else:
+            self.defaults = DEFAULT_OCR_REGIONS
+            self.regions = list(controller.settings.ocr_regions)
+        self.setGeometry(area)
         self.toolbar = card()
         self.toolbar.setParent(self)
         layout = QHBoxLayout(self.toolbar)
-        layout.addWidget(label("框选三卡标题，拉动边角调整" if titles else "拖动卡片，拉动边或角调整大小", 14, GOLD, True))
+        hints = QVBoxLayout()
+        hints.addWidget(label("框选三卡标题，拉动边角调整" if titles else "拖动卡片，拉动边或角调整大小", 14, GOLD, True))
+        if titles:
+            status = "已对齐 LOL 游戏窗口" if aligned else "未检测到游戏窗口，当前按主屏预览"
+            hints.addWidget(label(status, 12, CYAN if aligned else GOLD))
+        layout.addLayout(hints)
         for text, callback, style in (("恢复默认", self.reset_regions, ""),
                                       ("取消  Esc", self.reject, ""), ("保存  回车", self.accept, "accent")):
             item = button(text, style)
@@ -40,12 +60,14 @@ class RegionCalibrator(QDialog):
         super().resizeEvent(event)
 
     def reset_regions(self):
-        self.regions = list(DEFAULT_CARD_TITLE_REGIONS if self.titles else DEFAULT_OCR_REGIONS)
+        self.regions = list(self.defaults)
         self.update()
 
     def accept(self):
         if self.titles:
-            self.controller.set_title_regions(self.regions)
+            # 保存未调整的默认值时保留自适应能力，避免把当前超宽屏比例写死。
+            regions = DEFAULT_CARD_TITLE_REGIONS if tuple(self.regions) == self.defaults else self.regions
+            self.controller.set_title_regions(regions)
             self.controller.notice.emit("已保存自动扫卡的标题区域")
         else:
             self.controller.set_regions(self.regions)
@@ -66,6 +88,19 @@ class RegionCalibrator(QDialog):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.fillRect(self.rect(), QColor(3, 10, 25, 155))
+        if self.titles:
+            cell = min(self.width() / 16, self.height() / 9)
+            frame = QRectF(0, 0, 16 * cell, 9 * cell)
+            frame.moveCenter(QRectF(self.rect()).center())
+            p.setPen(QPen(QColor(121, 210, 247, 98), 1, Qt.DashLine))
+            p.drawRect(frame)
+            p.setPen(QPen(QColor(121, 210, 247, 42), 1))
+            for i in range(1, 16):
+                x = frame.x() + i * cell
+                p.drawLine(QPointF(x, frame.top()), QPointF(x, frame.bottom()))
+            for i in range(1, 9):
+                y = frame.y() + i * cell
+                p.drawLine(QPointF(frame.left(), y), QPointF(frame.right(), y))
         for i, color in enumerate(self.colors):
             rect = self.card_rect(i)
             p.setCompositionMode(QPainter.CompositionMode_Source)

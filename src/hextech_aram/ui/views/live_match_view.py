@@ -2,8 +2,10 @@
 
 from math import ceil
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QBoxLayout, QGridLayout, QHBoxLayout, QProgressBar, QVBoxLayout, QWidget
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import (
+    QBoxLayout, QGridLayout, QHBoxLayout, QLayout, QProgressBar, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
+)
 
 from ...models import LiveMatchState, LivePlayerState
 from ..theme import (
@@ -18,6 +20,31 @@ def _item_name(repo, iid):
     return item.name if item else f"装备 {iid}"
 
 
+_SLOTS, _ICON, _GAP = 6, 18, 1
+
+
+def _roster_columns(row, scores, inventory, status):
+    """表头与每位玩家共用列宽，仅英雄名随卡片宽度伸缩。"""
+    row.setSpacing(4)
+    # 三个数字分别居中，换成两位数或三位数时斜杠和相邻列都不跳动。
+    kda = QWidget()
+    stats = QHBoxLayout(kda)
+    stats.setContentsMargins(0, 0, 0, 0)
+    stats.setSpacing(0)
+    for i, value in enumerate(scores):
+        if i:
+            stats.addWidget(label("/", 11, MUTED))
+        value.setAlignment(Qt.AlignCenter)
+        stats.addWidget(value, 1)
+    kda.setToolTip("击杀 / 死亡 / 助攻")
+    kda.setFixedWidth(78)
+    inventory.setFixedWidth(_SLOTS * _ICON + (_SLOTS - 1) * _GAP)
+    status.setFixedWidth(28)
+    status.setAlignment(Qt.AlignCenter)
+    for widget in (kda, inventory, status):
+        row.addWidget(widget)
+
+
 class _PlayerRow(QWidget):
     """轮询只更新读数，购买新装备或换人时才会请求图标。"""
 
@@ -28,31 +55,34 @@ class _PlayerRow(QWidget):
         self._hero = None
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(5)
-        self.portrait = IconLabel(controller, "hero", player.hero_id, 30, border_color=CYAN if is_me else None)
+        self.portrait = IconLabel(controller, "hero", player.hero_id, 26, border_color=CYAN if is_me else None)
         row.addWidget(self.portrait)
         identity = QVBoxLayout()
         identity.setSpacing(0)
-        self.name = label("", 12, CYAN if is_me else TEXT, True, True)
+        self.name = label("", 12, CYAN if is_me else TEXT, True)
+        self.name.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.level = label("", 11, MUTED)
         identity.addWidget(self.name)
         identity.addWidget(self.level)
-        row.addLayout(identity, 2)
-        self.inventory = QGridLayout()
-        self.inventory.setSpacing(1)
-        self.inventory.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        row.addLayout(self.inventory, 3)
-        stats = QVBoxLayout()
-        stats.setSpacing(0)
-        self.kda = label("", 12, TEXT, True)
-        self.kda.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        stats.addWidget(self.kda)
+        row.addLayout(identity, 1)
+
+        self.kda = [label("", 12, TEXT, True) for _ in range(3)]
+        items = QWidget()
+        self.inventory = QHBoxLayout(items)
+        self.inventory.setContentsMargins(0, 0, 0, 0)
+        self.inventory.setSpacing(_GAP)
+        self.inventory.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.status = label("", 11, MUTED, True)
-        self.status.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        stats.addWidget(self.status)
-        row.addLayout(stats)
+        _roster_columns(row, self.kda, items, self.status)
         self.is_me = is_me
         self.refresh(player)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_name()
+
+    def _fit_name(self):
+        self.name.setText(self.name.fontMetrics().elidedText(self._full_name, Qt.ElideRight, self.name.width()))
 
     def refresh(self, player):
         c = self.controller
@@ -63,30 +93,31 @@ class _PlayerRow(QWidget):
                 self.portrait.set_icon(hid)
             self._hero = (version, hid)
             hero = display_hero(c.repo, hid)
-            self.name.setText(hero.name if hero else "未知英雄")
-            self.name.setToolTip(player.summoner_name)
-        self.level.setText(("我  ·  " if self.is_me else "") + f"{player.level} 级")
-        self.kda.setText(f"{player.kills}/{player.deaths}/{player.assists}")
-        self.kda.setMinimumWidth(max(60, self.kda.sizeHint().width()))
+            self._full_name = hero.name if hero else "未知英雄"
+            self._fit_name()
+        self.name.setToolTip(f"{self._full_name}\n{player.summoner_name}".strip())
+        self.level.setText(("我 · " if self.is_me else "") + f"{player.level} 级")
+        for value, number in zip(self.kda, (player.kills, player.deaths, player.assists)):
+            value.setText(str(number))
         remaining = ceil(player.respawn_timer)
-        status = (f"复活 {remaining} 秒" if remaining else "阵亡") if player.is_dead else "存活"
+        status = (f"{remaining}s" if remaining > 0 else "阵亡") if player.is_dead else "●"
         if self.status.text() != status:
             self.status.setText(status)
-            color = RED if player.is_dead else CYAN
-            self.status.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: bold")
+            self.status.setToolTip("等待复活" if player.is_dead else "存活")
+            color = RED if player.is_dead else "#68E6A4"
+            self.status.setStyleSheet(f"color:{color}; font-size:11px; font-weight:700")
         if self._items == (version, player.item_ids):
             return
         self._items = (version, player.item_ids)
         clear_layout(self.inventory)
         names = [_item_name(c.repo, iid) for iid in player.item_ids]
         self.setToolTip("  ·  ".join(names))
-        for i, (iid, name) in enumerate(zip(player.item_ids, names)):
-            icon = IconLabel(c, "item", iid, 18 if len(names) >= 6 else 21)
+        for iid, name in zip(player.item_ids[:_SLOTS], names):
+            icon = IconLabel(c, "item", iid, _ICON)
             icon.setToolTip(name)
-            self.inventory.addWidget(icon, i // 7, i % 7)
+            self.inventory.addWidget(icon)
         if not names:
-            self.inventory.addWidget(label("暂无装备", 12, MUTED), 0, 0)
-
+            self.inventory.addWidget(label("暂无装备", 11, MUTED))
 
 
 class LiveMatchView(QWidget):
@@ -95,6 +126,7 @@ class LiveMatchView(QWidget):
         self.controller = c = controller
         self._route = self._identity = self._top_key = None
         root = QVBoxLayout(self)
+        root.setSizeConstraint(QLayout.SetMinimumSize)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(6)
 
@@ -138,20 +170,24 @@ class LiveMatchView(QWidget):
         self.team_button.toggled.connect(self._toggle_teams)
         root.addWidget(self.team_button)
         self.boards = []
+        self.team_titles = []
         self.teams = QWidget()
         self.columns = QBoxLayout(QBoxLayout.TopToBottom, self.teams)
         self.columns.setContentsMargins(0, 0, 0, 0)
         for name, color in (("我方", CYAN), ("敌方", RED)):
             panel = card()
             col = QVBoxLayout(panel)
-            col.setContentsMargins(8, 7, 8, 7)
+            col.setContentsMargins(6, 6, 6, 6)
+            col.setSpacing(4)
             title = QHBoxLayout()
-            title.addWidget(label(name, 13, color, True))
-            title.addStretch()
-            title.addWidget(label("击杀 / 死亡 / 助攻", 11, MUTED))
+            heading = label(name, 13, color, True)
+            self.team_titles.append(heading)
+            title.addWidget(heading, 1)
+            kda = [label(key, 11, MUTED) for key in "KDA"]
+            _roster_columns(title, kda, label("装备", 11, MUTED), label("复活", 11, MUTED))
             col.addLayout(title)
             members = QVBoxLayout()
-            members.setSpacing(5)
+            members.setSpacing(4)
             col.addLayout(members)
             col.addStretch()
             self.boards.append(members)
@@ -213,6 +249,16 @@ class LiveMatchView(QWidget):
     def _toggle_teams(self, expanded):
         self.team_button.setText("敌我 10 人实时战况  " + ("▴" if expanded else "▾"))
         self.refresh()
+        if expanded:
+            # 等待滚动区完成重排，仅在展开时定位，轮询不打断用户滚动。
+            QTimer.singleShot(0, self, self._reveal_teams)
+
+    def _reveal_teams(self):
+        viewport = self.parentWidget()
+        scroll = viewport.parentWidget() if viewport else None
+        if isinstance(scroll, QScrollArea) and self.teams.isVisible():
+            scroll.ensureWidgetVisible(self.teams, 0, 5)
+            scroll.ensureWidgetVisible(self.team_button, 0, 0)
 
     def _threat_card(self):
         panel = card()
@@ -254,6 +300,8 @@ class LiveMatchView(QWidget):
     def refresh(self):
         c = self.controller
         live, advice = c.live_match, c.build_advice
+        if c.identity_unconfirmed or c.is_loading:
+            live, advice = None, None
         ended = c.phase == "EndOfGame" and not c.candidate_ids
         self.summary.setVisible(ended)
         self.header.setVisible(not ended)
@@ -267,7 +315,8 @@ class LiveMatchView(QWidget):
         elif c.phase in ("GameStart", "InProgress", "Augment") or c.candidate_ids:
             self._header(live)
             # 选人后直接演练三选一时尚无实战快照，仅展示该英雄的出装。
-            if advice is None and (c.phase == "Augment" or c.candidate_ids):
+            if (advice is None and not c.identity_unconfirmed and not c.is_loading
+                    and (c.phase == "Augment" or c.candidate_ids)):
                 player = LivePlayerState(c.hero_id, augment_ids=c.picked_ids)
                 advice = c.recommender.recommend_live_build(LiveMatchState(player))
         key = (id(c.repo.bundle), advice, c.picked_ids)
@@ -276,6 +325,8 @@ class LiveMatchView(QWidget):
             clear_layout(self.route)
             if advice:
                 self.route.addWidget(self._build_card(advice, c.picked_ids))
+        if live and self.team_button.isChecked():
+            self._teams(live)
         if not live or not advice:
             return
         threat = advice.threats
@@ -289,12 +340,10 @@ class LiveMatchView(QWidget):
         plan = " · ".join(s for s, n, limit in zip(plans, stats, (2, 2, 2, 1)) if n >= limit)
         self.strategy.setText(plan or ("按核心路线发育" if total else "等待敌方数据"))
         self.strategy.setToolTip(advice.threat_summary)
-        if self.team_button.isChecked():
-            self._teams(live)
 
     def _show_top_augments(self):
         c = self.controller
-        if c.candidate_ids or not c.live_match or c.phase == "EndOfGame":
+        if c.candidate_ids or not c.live_match or c.phase == "EndOfGame" or c.identity_unconfirmed or c.is_loading:
             self.top_augments.hide()
             return
 
@@ -337,6 +386,13 @@ class LiveMatchView(QWidget):
 
     def _header(self, live):
         c = self.controller
+        self.portrait.setVisible(not c.identity_unconfirmed)
+        if c.identity_unconfirmed:
+            self._identity = None
+            self.name.setText("身份未确认")
+            self.clock.setText("已暂停推荐")
+            self.score.clear()
+            return
         identity = (id(c.repo.bundle), c.hero_id)
         if self._identity != identity:
             self._identity = identity
@@ -351,7 +407,8 @@ class LiveMatchView(QWidget):
             self.score.setText(f"{left} : {right}")
             self.score.setToolTip("我方击杀 / 敌方击杀")
         else:
-            self.clock.setText("海克斯三选一" if c.candidate_ids or c.phase == "Augment" else "等待对局数据")
+            self.clock.setText("海克斯三选一" if c.candidate_ids or c.phase == "Augment"
+                               else "正在加载对局…" if c.is_loading else "等待对局数据")
             self.score.clear()
         self.quick_button.setText(f"快搜 · {len(c.picked_ids)}" if c.picked_ids else "快搜")
 
@@ -375,6 +432,7 @@ class LiveMatchView(QWidget):
         c = self.controller
         allies = (live.player, *live.allies)
         for side, (board, team) in enumerate(zip(self.boards, (allies, live.enemies))):
+            self.team_titles[side].setText(f"{'敌方' if side else '我方'} {len(team)} 人")
             if board.count() != len(team):
                 clear_layout(board)
                 for index, player in enumerate(team):

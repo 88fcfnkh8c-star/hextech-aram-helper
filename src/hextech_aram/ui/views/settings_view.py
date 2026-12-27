@@ -3,18 +3,21 @@
 import re
 from datetime import datetime
 from pathlib import Path
+from time import monotonic
 
-from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLineEdit,
-    QPushButton, QScrollArea, QSlider, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
+    QMessageBox, QPushButton, QScrollArea, QSlider, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from ...config import (
     APP_VERSION, ARAMHEX_LICENSE, ARAMHEX_LICENSE_URL, ARAMHEX_SOURCE,
     DEFAULT_UPDATE_SOURCE, FROZEN, UPDATE_CHECK_MINUTES_RANGE, normalize_update_source,
 )
-from ..theme import AMBER, CYAN, GOLD, MUTED, TEXT, TitleBar, badge, button, card, emblem, label, segments
+from ..theme import (
+    AMBER, CYAN, GOLD, MUTED, TEXT, TitleBar, badge, button, card, emblem, label, segments, window_shell,
+)
 
 
 def _local_time(timestamp):
@@ -53,7 +56,7 @@ class SettingsView(QWidget):
         layout.addWidget(self.tabs, 1)
         self.tab_group.idClicked.connect(self.tabs.setCurrentIndex)
         self.tabs.currentChanged.connect(lambda index: self.tab_group.button(index).setChecked(True))
-        for cards in ((self._hud(), self._visibility()),
+        for cards in ((self._hud(), self._diagnostics(), self._visibility()),
                       (self._preferences(), self._ocr()),
                       (self._sync_options(), self._data(), self._update_options()),
                       (self._demo(), self._source())):
@@ -69,6 +72,7 @@ class SettingsView(QWidget):
             scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
             scroll.setWidget(page)
             self.tabs.addWidget(scroll)
+        self.tabs.currentChanged.connect(self._auto_diagnostics)
         footer = QHBoxLayout()
         self.feedback = label("设置自动保存到本机", 12, MUTED, wrap=True)
         footer.addWidget(self.feedback, 1)
@@ -104,7 +108,8 @@ class SettingsView(QWidget):
         self.demo_button.toggled.connect(self.controller.set_demo)
         row.addWidget(self.demo_button)
         layout.addLayout(row)
-        layout.addWidget(label("演练期间暂停实机监控与自动同步，模拟结算需在战绩中手动保存。", 12, MUTED, wrap=True))
+        layout.addWidget(label("演练仅在本次运行生效，期间暂停实机监控与自动同步。模拟结算需手动保存。",
+                               12, MUTED, wrap=True))
         self.scene_controls = QWidget()
         grid = QGridLayout(self.scene_controls)
         grid.setContentsMargins(0, 6, 0, 0)
@@ -156,7 +161,7 @@ class SettingsView(QWidget):
             ("hud_auto_scan", "后台自动扫卡", "仅在游戏位于前台时扫描三张卡片的标题。"),
             ("hud_overlay_enabled", "三卡直贴 HUD", "把推荐直接贴在卡片旁，鼠标点击可穿透。"),
             ("corner_trigger_enabled", "悬停角落看出装", "鼠标移入指定角落时显示出装，移开 1.8 秒后收起。"),
-            ("dock_to_client", "吸附到客户端右侧", "在大厅和选人时让助手窗口跟随客户端。"),
+            ("dock_to_client", "吸附到客户端右侧", "右侧空间不足时贴左侧。手动拖动后暂停跟随。"),
         )):
             check = QCheckBox(title)
             check.setToolTip(tip)
@@ -196,6 +201,94 @@ class SettingsView(QWidget):
         self.preview_button.clicked.connect(self.preview_requested.emit)
         layout.addWidget(self.preview_button)
         return frame
+
+    def _diagnostics(self):
+        self.diagnostic_card = frame = card()
+        layout = _column(frame)
+        header = QHBoxLayout()
+        header.addWidget(label("连接诊断", 15, GOLD, True))
+        header.addStretch()
+        self.diagnostic_time = label("仅检测本机", 11, MUTED)
+        header.addWidget(self.diagnostic_time)
+        self.refresh_diagnostics = button("刷新诊断", "accent")
+        self.refresh_diagnostics.clicked.connect(self._refresh_diagnostics)
+        header.addWidget(self.refresh_diagnostics)
+        layout.addLayout(header)
+        self.diagnostic_rows = {}
+        grid = QGridLayout()
+        grid.setColumnStretch(1, 1)
+        grid.setVerticalSpacing(5)
+        for index, (key, title) in enumerate((
+            ("client", "LOL 客户端窗口"), ("lcu", "LCU 接口"), ("game", "LOL 局内游戏窗口"),
+            ("live", "Live Client 2999"), ("ocr", "WinRT 中文 OCR"),
+        )):
+            grid.addWidget(label(title, 12, TEXT), index, 0, Qt.AlignTop)
+            detail = label("●  检测中…", 12, MUTED, wrap=True)
+            detail.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            grid.addWidget(detail, index, 1)
+            self.diagnostic_rows[key] = detail
+        layout.addLayout(grid)
+        self._last_diagnostic = -float("inf")
+        self._diagnostic_results = {}
+        self._slow_checks = QTimer(self, interval=850, singleShot=True)
+        self._slow_checks.timeout.connect(self._show_slow_checks)
+        self.controller.diagnostics_progress.connect(self._show_diagnostics)
+        self.controller.diagnostics_ready.connect(self._diagnostics_ready)
+        return frame
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # 截图结束时只是恢复原窗口，避免与正在执行的识图争用 OCR 引擎。
+        if not self.window().testAttribute(Qt.WA_ShowWithoutActivating):
+            self._auto_diagnostics()
+
+    def open_diagnostics(self):
+        self.tabs.setCurrentIndex(0)
+        self.tabs.currentWidget().ensureWidgetVisible(self.diagnostic_card)
+        self._auto_diagnostics()
+
+    def _auto_diagnostics(self):
+        # 弹窗显示、切回首个标签和主窗定位卡片可能在同一次点击里发生。
+        if self.isVisible() and self.tabs.currentIndex() == 0 and monotonic() - self._last_diagnostic >= .5:
+            self._refresh_diagnostics()
+
+    def _refresh_diagnostics(self):
+        if self.controller.closed or self.controller.diagnostics_busy:
+            return
+        self._last_diagnostic = monotonic()
+        self._diagnostic_results.clear()
+        for widget in self.diagnostic_rows.values():
+            widget.setText("●  检测中…")
+            widget.setToolTip("")
+            widget.setStyleSheet(f"font-size:12px; color:{MUTED};")
+        self.refresh_diagnostics.setEnabled(False)
+        self.diagnostic_time.setText("正在检测…")
+        self._slow_checks.start()
+        self.controller.refresh_diagnostics()
+
+    def _show_slow_checks(self):
+        # 极慢的本机接口或 OCR 冷启动仍可稍后回填，不把超时误报为未连接。
+        self._show_diagnostics({key: (False, "响应较慢，仍在检测…")
+                                for key in self.diagnostic_rows if key not in self._diagnostic_results})
+
+    def _diagnostics_ready(self, rows):
+        self._slow_checks.stop()
+        self.refresh_diagnostics.setEnabled(True)
+        self.diagnostic_time.setText(datetime.now().strftime("%H:%M:%S"))
+        self._show_diagnostics(rows)
+
+    def _show_diagnostics(self, rows):
+        for key, (status, detail) in rows.items():
+            if self._diagnostic_results.get(key) == (status, detail):
+                continue
+            self._diagnostic_results[key] = status, detail
+            widget = self.diagnostic_rows[key]
+            color = {True: "#59E3A0", False: AMBER, None: MUTED}[status]
+            widget.setStyleSheet(f"font-size:12px; color:{color};")
+            lines = [line if widget.fontMetrics().horizontalAdvance(line) <= 300 else _feedback(line)
+                     for line in detail.splitlines()]
+            widget.setText("●  " + "\n".join(lines))
+            widget.setToolTip(detail)
 
     def _hud_hint(self, error=""):
         self.peek_hint.setText(error)
@@ -287,7 +380,7 @@ class SettingsView(QWidget):
         self.overlay_button.setCheckable(True)
         self.overlay_button.clicked.connect(self.controller.toggle_overlay.emit)
         layout.addWidget(self.overlay_button)
-        layout.addWidget(label("双击托盘图标可恢复主窗口。按住出装键时显示抽屉，角落热区为 48 × 48 像素，移出 1.8 秒后收起。",
+        layout.addWidget(label("双击托盘图标可恢复主窗口。按住出装键时显示抽屉，角落热区为 48 × 48 逻辑像素，移出 1.8 秒后收起。",
                                12, MUTED, wrap=True))
         return frame
 
@@ -516,7 +609,19 @@ class SettingsView(QWidget):
         path, _ = QFileDialog.getOpenFileName(
             self, "选择可信的绿色版更新包，校验通过后将自动安装并重启", "", "绿色版更新包 (*.zip)")
         if path:
-            self.controller.install_local_update(Path(path))
+            self.controller.install_local_update(Path(path), confirm_unverified=self._confirm_unverified)
+
+    def _confirm_unverified(self, path):
+        box = QMessageBox(QMessageBox.Warning, "本地更新缺少 SHA-256 校验文件",
+                          "未附带校验文件，仅限可信来源", parent=self)
+        box.setTextFormat(Qt.PlainText)
+        box.setInformativeText(f"无法核对发布者提供的摘要。安装会替换程序并重启。\n\n{path}")
+        proceed = box.addButton("我信任此来源，继续安装", QMessageBox.AcceptRole)
+        cancel = box.addButton("取消", QMessageBox.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        return box.clickedButton() is proceed
 
     def _save_update(self):
         source = self.update_source.text().strip()
@@ -659,16 +764,17 @@ class SettingsView(QWidget):
 class SettingsDialog(QDialog):
     """独立的非模态面板，允许预览过程中实时切换 HUD 选项。"""
 
+    def sizeHint(self):
+        return QSize(520, 600).grownBy(self.contentsMargins())
+
     def __init__(self, controller, parent=None):
         super().__init__(parent, Qt.Dialog | Qt.FramelessWindowHint)
         self.setProperty("frameless", True)
-        self.setAttribute(Qt.WA_TranslucentBackground)
+        shell = window_shell(self)
         self.setWindowTitle("海克斯助手 · 设置")
-        self.resize(QSize(520, 600).boundedTo(self.screen().availableGeometry().size()))
+        self.resize(self.sizeHint().boundedTo(self.screen().availableGeometry().size()))
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        shell = QFrame()
-        shell.setObjectName("shell")
         outer.addWidget(shell)
         layout = QVBoxLayout(shell)
         layout.setContentsMargins(14, 0, 14, 12)

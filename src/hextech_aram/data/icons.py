@@ -20,11 +20,30 @@ _HOSTS = {"ddragon.leagueoflegends.com", "raw.communitydragon.org", "game.gtimg.
 _MAX_BYTES = 4 * 1024 * 1024
 _MAX_EDGE = 2048
 _IMAGE_ERRORS = (OSError, ValueError, SyntaxError, Image.DecompressionBombError)
+_TEMP_PREFIX = ".hexicon-"
+_TEMP_LOCK = Lock()
+
+
+def _clean_temporary_icons(root: Path):
+    # 仅查看三个缓存目录的直接子文件。不递归、不跟随符号链接或 Windows 目录联接。
+    if root.is_symlink() or root.is_junction():
+        return
+    with _TEMP_LOCK:
+        for category in ("heroes", "items", "augments"):
+            directory = root / category
+            if directory.is_symlink() or directory.is_junction():
+                continue
+            for path in directory.glob(f"{_TEMP_PREFIX}*.tmp"):
+                try:
+                    if not path.is_symlink() and path.is_file():
+                        path.unlink()
+                except OSError:
+                    continue
 
 
 class IconCache:
     def __init__(self, cache_dir: Path = ICON_CACHE_DIR, session: requests.Session | None = None,
-                 timeout: float = 6, *, offline: bool = False, stopping: Event | None = None):
+                 timeout: float | None = None, *, offline: bool = False, stopping: Event | None = None):
         self.cache_dir = Path(cache_dir)
         self._local = local()
         self._lock = Lock()
@@ -32,8 +51,13 @@ class IconCache:
         self._initial = session
         self._closed = False
         self.stopping = stopping or Event()
-        self.timeout = timeout
+        self.timeout = 6 if timeout is None else timeout
+        self.augment_timeout = 10 if timeout is None else timeout
         self.offline = offline
+        try:
+            _clean_temporary_icons(self.cache_dir)
+        except OSError:
+            pass  # 缓存不可访问时仍能正常使用其它功能。
 
     def _session(self) -> requests.Session:
         with self._lock:
@@ -116,7 +140,7 @@ class IconCache:
                 return path
         return None
 
-    def _download(self, url: str) -> bytes | None:
+    def _download(self, url: str, timeout: float) -> bytes | None:
         # 本地导入包中的链接也必须逐跳校验，避免自动跟随到任意主机。
         for _ in range(4):
             parsed = urlsplit(url)
@@ -124,7 +148,7 @@ class IconCache:
                 return None
             with self._session().get(
                 url, headers={"User-Agent": USER_AGENT},
-                timeout=min(3, self.timeout) if "/champion/" in parsed.path else self.timeout,
+                timeout=min(3, timeout) if "/champion/" in parsed.path else timeout,
                 stream=True, allow_redirects=False,
             ) as response:
                 if response.is_redirect:
@@ -146,11 +170,14 @@ class IconCache:
             return None
         if self.valid(target):
             return target
+        timeout = self.augment_timeout if category == "augments" else self.timeout
         for source in sources or (url,):
             if self.offline or self.stopping.is_set() or self._closed:
                 return None
             try:
-                raw = self._download(source)
+                raw = self._download(source, timeout)
+                if self.stopping.is_set() or self._closed:
+                    return None
                 if not raw:
                     continue
                 with Image.open(BytesIO(raw), formats=("PNG", "JPEG", "WEBP")) as image:
@@ -164,15 +191,16 @@ class IconCache:
             return None
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            temp = NamedTemporaryFile(dir=target.parent, delete=False)
-            try:
-                with temp:
-                    pixels.save(temp, format="PNG")
-                if self.stopping.is_set() or self._closed:
-                    return None
-                Path(temp.name).replace(target)
-            finally:
-                Path(temp.name).unlink(missing_ok=True)
+            with _TEMP_LOCK:
+                temp = NamedTemporaryFile(dir=target.parent, prefix=_TEMP_PREFIX, suffix=".tmp", delete=False)
+                try:
+                    with temp:
+                        pixels.save(temp, format="PNG")
+                    if self.stopping.is_set() or self._closed:
+                        return None
+                    Path(temp.name).replace(target)
+                finally:
+                    Path(temp.name).unlink(missing_ok=True)
             return target
         except _IMAGE_ERRORS:
             return None

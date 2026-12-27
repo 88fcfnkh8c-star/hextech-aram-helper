@@ -2,7 +2,10 @@
 
 import ctypes
 import os
+from threading import current_thread, main_thread
+from time import monotonic
 from ctypes import wintypes
+from threading import Event, Thread
 from unittest.mock import Mock, call
 
 import pytest
@@ -15,7 +18,11 @@ from PySide6.QtWidgets import QApplication, QDialog, QLabel, QPushButton
 
 from hextech_aram.config import AppSettings, DEFAULT_OCR_REGIONS
 from hextech_aram.data.repository import DataRepository
+from hextech_aram.models import LiveMatchState, LivePlayerState
 from hextech_aram.monitor import MatchSnapshot
+from hextech_aram.monitor import window_tracker
+from hextech_aram.storage import MatchStore
+from hextech_aram.monitor.window_tracker import WindowRect
 from hextech_aram.ui import theme
 from hextech_aram.ui.app_controller import AppController
 from hextech_aram.ui.hotkeys import GlobalHotkeys, parse_hotkey
@@ -237,8 +244,8 @@ def test_three_hotkeys_dispatch_persist_swap_and_rollback(controller, monkeypatc
     assert len(set(new) | {first, second, third}) == 6
     api.UnregisterHotKey.assert_has_calls([call(None, new[0]), call(None, new[1])], any_order=True)
     assert _dispatch(manager, second) == (True, 0) and hide.call_count == 3
-    assert AppSettings.load(c.settings_path) == c.settings == AppSettings(
-        demo_mode=True, ocr_hotkey="F10", overlay_hotkey="F8", hide_hotkey="F9")
+    assert c.demo and AppSettings.load(c.settings_path) == c.settings == AppSettings(
+        demo_mode=False, ocr_hotkey="F10", overlay_hotkey="F8", hide_hotkey="F9")
 
     api.RegisterHotKey.side_effect = None
     assert c.set_hotkeys("Alt+Q", "Ctrl+Shift+A", "Ctrl+H") == ""
@@ -267,7 +274,7 @@ def test_visibility_settings_and_three_way_conflict_validation(controller):
     c.set_visibility_preference("restore_main_on_game_end", False)
     c.set_visibility_preference("close_to_tray", False)
     assert AppSettings.load(c.settings_path) == AppSettings(
-        demo_mode=True, hide_hotkey="Alt+H", hide_main_on_game_start=False,
+        demo_mode=False, hide_hotkey="Alt+H", hide_main_on_game_start=False,
         show_overlay_on_game_start=True, restore_main_on_game_end=False, close_to_tray=False)
 
 
@@ -391,6 +398,133 @@ def test_game_end_keeps_previously_hidden_main_window_hidden(controller, finish)
     assert changes == [True, True, False]
 
 
+@pytest.mark.parametrize("already_hidden", [True, False])
+def test_aborted_load_restores_only_auto_hidden_window_after_sustained_disconnect(controller, already_hidden):
+    c = controller
+    changes = []
+    c.game_visibility_changed.connect(changes.append)
+    c.main_window_hidden = already_hidden
+    c._apply_snapshot(MatchSnapshot("InProgress", is_loading=True))
+    c._apply_snapshot(MatchSnapshot("Disconnected"))
+    assert changes == [True] and c.in_game
+    c._apply_snapshot(MatchSnapshot("Disconnected"))
+    c._apply_snapshot(MatchSnapshot("Disconnected"))
+    assert changes == ([True] if already_hidden else [True, False])
+    assert not c.in_game and not c._auto_hidden
+
+
+def test_unconfirmed_identity_stops_recommendations_and_recovers_in_same_phase(controller, monkeypatch):
+    c = controller
+    live = LiveMatchState(LivePlayerState(22))
+    ready = MatchSnapshot("InProgress", live_match=live)
+    c._apply_snapshot(ready)
+    c.set_candidates([1002], automatic=True)
+    assert c.recommendations and c.build_advice
+    c._apply_snapshot(MatchSnapshot("InProgress", live_match=live, live_stale=True))
+    assert c.build_advice and c.recommendations and "沿用" in c.connection_text
+    c._apply_snapshot(MatchSnapshot("InProgress", game_mode="ARAM", identity_unconfirmed=True))
+    assert not c.recommendations and not c.candidate_ids and not c.build_advice and not c.live_match
+    assert "身份未确认" in c.connection_text and not c.is_loading
+    with monkeypatch.context() as m:
+        m.setattr(c.recommender, "recommend_augments", Mock(side_effect=AssertionError("身份未确认")))
+        c.set_candidates([1002])
+        assert not c.recommendations
+    c._apply_snapshot(ready)
+    assert c.recommendations and c.build_advice and not c.identity_unconfirmed
+
+
+def _settle_match(c, monkeypatch):
+    flow = c.orchestrator
+    monkeypatch.setattr(window_tracker, "find_lol_game_window", lambda: None)
+    monkeypatch.setattr(window_tracker, "find_lol_client_window", lambda: None)
+    monkeypatch.setattr(flow.lcu, "get_gameflow_phase", lambda: "EndOfGame")
+    monkeypatch.setattr(flow.lcu, "get_eog_stats", lambda: {
+        "gameId": 771, "won": True, "championId": 22, "augmentIds": [1002],
+    })
+    c._apply_snapshot(flow.poll_once())
+    assert c.last_record == c.store.get_match("771")
+    return flow
+
+
+def test_disconnected_manual_pick_remove_clear_never_touch_last_result(controller, monkeypatch):
+    c = controller
+    flow = _settle_match(c, monkeypatch)
+    saved = c.last_record
+    monkeypatch.setattr(flow.lcu, "get_gameflow_phase", lambda: None)
+    monkeypatch.setattr(flow.live, "poll_once", lambda: None)
+    c._apply_snapshot(flow.poll_once())
+    assert c.phase == "Disconnected" and not c.last_record
+    replace = Mock(wraps=flow.replace_augments)
+    monkeypatch.setattr(flow, "replace_augments", replace)
+    for aid in (1002, 1048):
+        c.set_candidates([aid])
+        c.confirm_pick(aid)
+    c.remove_pick(1002)
+    c.clear_picks()
+    assert not c.picked_ids and c.store.get_match("771") == saved
+    replace.assert_not_called()
+
+
+def test_manual_edits_commit_before_shutdown_while_poll_is_blocked(controller, monkeypatch):
+    c = controller
+    flow = _settle_match(c, monkeypatch)
+    started, release = Event(), Event()
+
+    def slow_discovery():
+        started.set()
+        release.wait(5)
+        return "EndOfGame"
+
+    monkeypatch.setattr(flow.lcu, "get_gameflow_phase", slow_discovery)
+    # 将网络工作线程的退出预算降为零，模拟 CIM 查询超过正常退出时限。
+    stop = c.tasks.stop
+    monkeypatch.setattr(c.tasks, "stop", lambda close: stop(close, timeout=0))
+    c._poll()
+    try:
+        assert started.wait(2)
+        c.clear_picks()
+        c.set_candidates([1048])
+        c.confirm_pick(1048)
+        assert c.store.get_match("771").player.augment_ids == (1048,)
+        c.shutdown()
+        with MatchStore(c.store.db_path) as reopened:
+            assert reopened.get_match("771").player.augment_ids == (1048,)
+    finally:
+        release.set()
+        for thread, queue in c.tasks.workers:
+            thread.join(1)
+
+
+def test_flush_joins_an_in_flight_settlement_before_freezing_writes(controller, monkeypatch):
+    c = controller
+    flow = _settle_match(c, monkeypatch)
+    monkeypatch.setattr(flow.lcu, "get_eog_stats", lambda: {
+        "gameId": 772, "championId": 22, "won": False,
+    })
+    started, release, flushed = Event(), Event(), Event()
+    insert = c.store.insert_if_absent
+
+    def slow_commit(record):
+        started.set()
+        release.wait(4)
+        return insert(record)
+
+    monkeypatch.setattr(c.store, "insert_if_absent", slow_commit)
+    writer = Thread(target=flow.poll_once)
+    flush = Thread(target=lambda: (flow.flush_writes(), flushed.set()))
+    writer.start()
+    try:
+        assert started.wait(2)
+        flush.start()
+        assert not flushed.wait(.05)
+    finally:
+        release.set()
+        writer.join(2)
+        if flush.ident:
+            flush.join(2)
+    assert flushed.is_set() and c.store.get_match("772") is not None
+
+
 def test_hidden_ocr_respects_manual_show_and_hide_while_busy(controller, monkeypatch):
     c = controller
     c._apply_snapshot(MatchSnapshot("InProgress"))
@@ -421,6 +555,51 @@ def test_hidden_ocr_respects_manual_show_and_hide_while_busy(controller, monkeyp
     c.request_ocr("手动.png")
     pending.pop()(c.matcher.match_card_texts(["", "", ""]), None)
     assert show.call_count == 2 and not c.recommendations
+
+
+@pytest.mark.parametrize("change", ["lost", "switched", "closed", "moved", "disabled", "invalid"])
+def test_auto_ocr_rechecks_foreground_and_uses_current_client_rect(controller, monkeypatch, change):
+    from PIL import Image
+    from hextech_aram.ui import app_controller, tasks
+
+    c = controller
+    c._apply_snapshot(MatchSnapshot("InProgress"))
+    c.settings.auto_ocr = True
+    monkeypatch.setattr(app_controller, "QGuiApplication", Mock(focusWindow=lambda: None))
+    first = (22, WindowRect(10, 40, 1280, 720), True)
+    moved = WindowRect(-1920, 10, 1600, 900)
+    second = {"lost": (22, moved, False), "switched": (33, moved, True), "closed": None,
+              "moved": (22, moved, True), "disabled": first, "invalid": (22, None, True)}[change]
+    monkeypatch.setattr(app_controller, "find_lol_game_window", lambda: first)
+    probes = []
+
+    def recheck():
+        probes.append(current_thread())
+        return second
+
+    monkeypatch.setattr(tasks.window_tracker, "find_lol_game_window", recheck)
+    capture = Mock(return_value=[Image.new("L", (80, 40)) for _ in range(3)])
+    monkeypatch.setattr(tasks, "capture_screen_regions", capture)
+    monkeypatch.setattr(c.ocr, "recognize_image", Mock(side_effect=["尖端发明家", "泰坦的坚决", "珠光护手"]))
+    states = []
+    c.capturing.connect(states.append)
+    c._auto_ocr()
+    assert states == [True] and c.ocr_busy
+    if change == "disabled":
+        c.settings.auto_ocr = False
+    deadline = monotonic() + 2.5
+    while c.ocr_busy or len(states) < 2:
+        assert monotonic() < deadline
+        QTest.qWait(10)
+    assert states == [True, False]
+    if change != "disabled":
+        assert len(probes) == 1 and probes[0] != main_thread()
+    if change == "moved":
+        capture.assert_called_once_with(tuple(c.settings.ocr_regions), rect=moved)
+        assert len(c.candidate_ids) == 3
+    else:
+        capture.assert_not_called()
+        assert not c.candidate_ids
 
 
 @pytest.fixture

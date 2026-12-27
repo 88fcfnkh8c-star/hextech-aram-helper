@@ -7,12 +7,13 @@ import zipfile
 from threading import current_thread, main_thread
 from time import monotonic, sleep
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from hextech_aram.config import DEFAULT_UPDATE_SOURCE, AppSettings
 from hextech_aram.data.repository import DataRepository
@@ -127,7 +128,8 @@ def test_local_update_in_source_mode_never_starts_installation(controller, tmp_p
 
 
 @pytest.mark.parametrize("valid", [True, False])
-def test_offline_portable_update_validates_before_launch(controller, tmp_path, monkeypatch, valid):
+def test_offline_portable_update_validates_before_launch(controller, tmp_path, monkeypatch, valid,
+                                                        portable_files):
     c = controller
     c.offline = True
     c.start(register_hotkeys=False)
@@ -135,6 +137,8 @@ def test_offline_portable_update_validates_before_launch(controller, tmp_path, m
     package = tmp_path / "本地包.zip"
     with zipfile.ZipFile(package, "w") as archive:
         archive.writestr("绿色版/HextechAramHelper.exe", b"test program")
+        for name, content in portable_files.items():
+            archive.writestr("绿色版/" + name, content)
     digest = hashlib.sha256(package.read_bytes()).hexdigest() if valid else "0" * 64
     package.with_suffix(".zip.sha256").write_text(digest, encoding="utf-8")
     events = []
@@ -148,6 +152,7 @@ def test_offline_portable_update_validates_before_launch(controller, tmp_path, m
     def launch(script):
         assert current_thread() == main_thread()
         assert (script.parent / "stage/HextechAramHelper.exe").read_bytes() == b"test program"
+        assert c.orchestrator._writes_paused
         events.append("启动")
 
     monkeypatch.setattr(c.updater, "verify_local_update_zip", verify_in_worker)
@@ -163,3 +168,63 @@ def test_offline_portable_update_validates_before_launch(controller, tmp_path, m
     else:
         assert events == ["校验"] and "SHA-256" in c.update_status
         assert not (tmp_path / "data/updates").exists()
+
+
+def test_failed_installer_launch_resumes_match_writes(controller, monkeypatch, tmp_path):
+    c = controller
+    monkeypatch.setattr(app_controller, "FROZEN", True)
+    monkeypatch.setattr(c.updater, "stage_and_apply_portable_update", Mock(return_value=tmp_path / "run.ps1"))
+    events = []
+
+    def fail(script):
+        events.append(c.orchestrator._writes_paused)
+        raise OSError("无法启动")
+
+    monkeypatch.setattr(app_controller, "launch_updater_script", fail)
+    c._prepare_update(lambda: tmp_path / "test.zip")
+    wait_for(lambda: bool(events))
+    assert events == [True] and not c.orchestrator._writes_paused
+    assert "无法启动" in c.update_status and not c.closed
+
+
+@pytest.mark.parametrize("accept", [False, True])
+def test_missing_checksum_warning_requires_explicit_consent(controller, tmp_path, monkeypatch, accept):
+    from hextech_aram.ui.views.settings_view import SettingsView
+
+    path = tmp_path / "无摘要.zip"
+    view = SettingsView(controller)
+    prepare = Mock()
+    monkeypatch.setattr(app_controller, "FROZEN", True)
+    monkeypatch.setattr(controller, "_prepare_update", prepare)
+    controller.install_local_update(path)
+    prepare.assert_not_called()
+
+    def answer(box):
+        assert box.icon() == QMessageBox.Warning and box.defaultButton().text() == "取消"
+        assert "未附带校验文件，仅限可信来源" in box.text()
+        assert str(path) in box.informativeText()
+        role = QMessageBox.AcceptRole if accept else QMessageBox.RejectRole
+        next(b for b in box.buttons() if box.buttonRole(b) == role).click()
+
+    monkeypatch.setattr(QMessageBox, "exec", answer)
+    controller.install_local_update(path, confirm_unverified=view._confirm_unverified)
+    assert prepare.call_count == int(accept) and controller.update_busy == accept
+    view.close()
+
+
+def test_selected_checksum_pinned_even_if_removed_before_install(controller, tmp_path, monkeypatch):
+    path = tmp_path / "本地.zip"
+    sidecar = path.with_suffix(".sha256")
+    deny = Mock(return_value=False)
+    prepare = Mock()
+    monkeypatch.setattr(app_controller, "FROZEN", True)
+    monkeypatch.setattr(controller, "_prepare_update", prepare)
+    sidecar.write_text("错误", encoding="utf-8")
+    controller.install_local_update(path, confirm_unverified=deny)
+    assert not controller.update_busy and "SHA-256" in controller.update_status
+    prepare.assert_not_called()
+    sidecar.write_text("a" * 64)
+    controller.install_local_update(path, confirm_unverified=deny)
+    sidecar.unlink()
+    deny.assert_not_called()
+    assert prepare.call_args.args[1] == "a" * 64

@@ -3,6 +3,7 @@
 import json
 import runpy
 import sys
+from dataclasses import replace
 from datetime import datetime
 from hashlib import sha256
 from io import BytesIO
@@ -41,7 +42,7 @@ def test_settings_round_trip_and_invalid_values(tmp_path):
     s.band, s.demo_mode, s.ocr_hotkey = "high", True, "Ctrl+F8"
     s.ocr_regions[0] = (0.1, 0.2, 0.25, 0.5)
     save_settings(s, path)
-    assert AppSettings.load(path) == s
+    assert s.demo_mode and AppSettings.load(path) == replace(s, demo_mode=False)
     path.write_text(json.dumps({"band": "bad", "overlay_opacity": 2, "ocr_regions": [[]],
                                 "auto_ocr": "false", "overlay_hotkey": "F10"}), encoding="utf-8")
     assert load_settings(path) == AppSettings(overlay_hotkey="F10", hide_hotkey="F9")

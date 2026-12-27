@@ -22,10 +22,21 @@ from urllib.parse import urljoin, urlsplit
 import requests
 
 from .config import APP_VERSION, UPDATES_DIR, USER_AGENT, is_safe_url
+from .data.snapshot import ALL_FILES
 
 MAX_DOWNLOAD_BYTES = 300 * 1024**2
 MAX_UNPACKED_BYTES = 1024**3
 _PORTABLE_EXE = "HextechAramHelper.exe"
+# 与构建脚本的 onedir 资源布局一致，Python DLL 的小版本可随发行版变化。
+_QT_MODULES = ("Core", "Gui", "Widgets", "Network")
+_REQUIRED_FILES = (
+    "_internal/base_library.zip",
+    "_internal/PySide6/plugins/platforms/qwindows.dll",
+    *(f"_internal/PySide6/Qt6{module}.dll" for module in _QT_MODULES),
+    *(f"_internal/PySide6/Qt{module}.pyd" for module in _QT_MODULES),
+    "_internal/assets/hextech_icon.ico", "_internal/assets/hextech_emblem.png",
+    *(f"_internal/data/fallback/{name}" for name in ALL_FILES),
+)
 _MAX_CHECKSUM_BYTES = 16384
 _VERSION = re.compile(
     r"[vV]?([0-9]+(?:\.[0-9]+)*)(?:-([a-zA-Z0-9.-]+)|([a-zA-Z][a-zA-Z0-9.-]*))?"
@@ -128,17 +139,25 @@ def _checksum_text(text: str) -> str:
     return hashes.pop()
 
 
-def _local_checksum(zip_path: Path) -> str:
+def local_update_checksum(zip_path: Path) -> str:
+    """两种同名校验文件均缺失才返回空串，供界面决定是否需要额外确认。"""
     expected = ""
     for sidecar in (zip_path.with_name(zip_path.name + ".sha256"), zip_path.with_suffix(".sha256")):
         try:
             with sidecar.open("rb") as file:
                 data = file.read(_MAX_CHECKSUM_BYTES + 1)
         except FileNotFoundError:
+            if sidecar.is_symlink():
+                raise UpdateError("无法读取 SHA-256 校验文件链接")
             continue
+        except OSError as exc:
+            raise UpdateError(f"无法读取 SHA-256 校验文件。{exc}") from exc
         if len(data) > _MAX_CHECKSUM_BYTES:
             raise UpdateError("SHA-256 校验文件过大")
-        digest = _checksum_text(data.decode("utf-8-sig"))
+        try:
+            digest = _checksum_text(data.decode("utf-8-sig"))
+        except UnicodeDecodeError as exc:
+            raise UpdateError("SHA-256 校验文件编码错误") from exc
         if expected and expected != digest:
             raise UpdateError("两个 SHA-256 校验文件的内容不一致")
         expected = digest
@@ -197,9 +216,15 @@ def _verify_archive(file, *, stage: Path | None = None, exe_name: str = _PORTABL
                 parent = parent.rpartition("/")[0]
         # 支持直接打包的程序文件，以及带单一顶层目录的绿色包。
         prefix = int(len({p[0] for p in paths}) == 1 and any(len(p) > 1 for p in paths))
-        if not any(p[prefix:] == [exe_name] and m.file_size and not m.is_dir()
-                   for m, p in zip(members, paths)):
+        files = {"/".join(p[prefix:]) for m, p in zip(members, paths)
+                 if m.file_size and not m.is_dir()}
+        if exe_name not in files:
             raise UpdateError(f"更新包缺少主程序 {exe_name}")
+        for required in _REQUIRED_FILES:
+            if required not in files:
+                raise UpdateError(f"绿色版结构不完整，缺少或为空：{required}")
+        if not any(re.fullmatch(r"_internal/python3[0-9]+t?\.dll", name) for name in files):
+            raise UpdateError("绿色版结构不完整，缺少 Python 运行库")
         for member, parts in zip(members, paths):
             _check_stop(stopping)
             if member.is_dir():
@@ -224,7 +249,13 @@ def _verify_portable_zip(zip_path: Path, *, stage: Path | None = None, exe_name:
     with zip_path.open("rb") as file:
         if os.fstat(file.fileno()).st_size > MAX_DOWNLOAD_BYTES:
             raise UpdateError("更新包超过体积限制")
-        digest = _check_hash(expected_sha256) if expected_sha256 else _local_checksum(zip_path)
+        # 固定用户确认时的摘要，同时检查此刻仍存在或新放入的同名校验文件。
+        digest = local_update_checksum(zip_path)
+        if expected_sha256:
+            expected = _check_hash(expected_sha256)
+            if digest and expected != digest:
+                raise UpdateError("SHA-256 校验文件与原摘要不一致")
+            digest = expected
         if digest and hashlib.file_digest(file, "sha256").hexdigest() != digest:
             raise UpdateError("更新包 SHA-256 校验失败，请重新获取")
         _verify_archive(file, stage=stage, exe_name=exe_name, stopping=stopping)
@@ -489,14 +520,28 @@ stage_and_apply_portable_update = AppUpdater.stage_and_apply_portable_update
 launch_updater_script = AppUpdater.launch_updater_script
 
 
-# 只移动独立临时目录中的已校验文件。替换前保留旧文件，复制或重启失败时按逆序回滚。
+# 仅在新版 GUI 写入健康标记后提交。回滚用复制恢复旧文件，失败现场留存原备份。
 _APPLY_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
 $app = [IO.Path]::GetFullPath([IO.Path]::Combine($PSScriptRoot, '..\..\..'))
 $stage = [IO.Path]::Combine($PSScriptRoot, 'stage')
 $backup = [IO.Path]::Combine($PSScriptRoot, 'backup')
+$health = [IO.Path]::Combine($PSScriptRoot, 'health.ok')
+$log = [IO.Path]::Combine($PSScriptRoot, 'update.log')
 $changes = [Collections.Stack]::new()
+$newDirs = [Collections.Stack]::new()
+$candidate = $null
+$canRestart = $false
 $protected = '^(settings\.json|logs|data\\(personal\.db[^\\]*|cache|icons|updates))(\\|$)'
+
+function Write-UpdateLog([string]$message) {
+    # 日志介质异常也不能阻止回滚。
+    try {
+        if ([IO.File]::Exists($log)) { Assert-RegularPath $log }
+        $line = [DateTime]::UtcNow.ToString('o') + ' ' + $message + [Environment]::NewLine
+        [IO.File]::AppendAllText($log, $line)
+    } catch {}
+}
 
 function Assert-RegularPath([string]$path) {
     if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) {
@@ -515,7 +560,10 @@ function Install-Files([string]$relative) {
             Assert-RegularPath $dst
         }
         if ([IO.Directory]::Exists($file)) {
-            [void][IO.Directory]::CreateDirectory($dst)
+            if (![IO.Directory]::Exists($dst)) {
+                [void][IO.Directory]::CreateDirectory($dst)
+                $newDirs.Push($dst)
+            }
             Install-Files $sub
         } else {
             $saved = $null
@@ -531,29 +579,101 @@ function Install-Files([string]$relative) {
     }
 }
 
-try {
-    $old = Get-Process -Id $oldPid -ErrorAction SilentlyContinue
-    if ($old -and !$old.WaitForExit(20000)) { throw '程序未能在 20 秒内退出' }
-    Assert-RegularPath $app
-    Assert-RegularPath $stage
-    if (![IO.File]::Exists([IO.Path]::Combine($stage, $exe))) { throw '更新文件缺失' }
-    Install-Files ''
-    # Start-Process 会把安装目录的方括号解释为通配符。
+function Start-Helper([bool]$checkHealth) {
+    # 参数在此单独构造，兼容中文、空格、方括号等安装路径。
     $start = [Diagnostics.ProcessStartInfo]::new([IO.Path]::Combine($app, $exe))
     $start.UseShellExecute = $false
     $start.WorkingDirectory = $app
     $start.CreateNoWindow = $true
-    [void][Diagnostics.Process]::Start($start)
-} catch {
-    $_ | Out-String | Set-Content -LiteralPath ([IO.Path]::Combine($PSScriptRoot, 'error.txt')) -Encoding UTF8 -ErrorAction SilentlyContinue
+    if ($checkHealth) { $start.Arguments = '--health-check-file "' + $health + '"' }
+    return [Diagnostics.Process]::Start($start)
+}
+
+function Wait-Healthy([Diagnostics.Process]$process) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while ($timer.ElapsedMilliseconds -lt 15000) {
+        if ($process.HasExited) { throw "新版启动后退出，退出码 $($process.ExitCode)" }
+        if ([IO.File]::Exists($health)) {
+            Assert-RegularPath $health
+            try {
+                if ([IO.File]::ReadAllText($health) -ceq 'OK' -and !$process.HasExited) { return }
+            } catch [IO.IOException] {}  # 文件可能正在创建
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    throw '新版启动健康检查超时（15 秒）'
+}
+
+function Restore-Files {
+    $failed = $false
     while ($changes.Count) {
         $change = $changes.Pop()
-        if ($change.Installed) { [IO.File]::Delete($change.Dst) }
-        if ($change.Saved) { [IO.File]::Move($change.Saved, $change.Dst) }
+        try {
+            if ($change.Installed) { [IO.File]::Delete($change.Dst) }
+            if ($change.Saved) { [IO.File]::Copy($change.Saved, $change.Dst) }
+        } catch {
+            $failed = $true
+            Write-UpdateLog "恢复失败 $($change.Dst) $_"
+        }
     }
-    throw
-} finally {
-    if ([IO.Directory]::Exists($stage)) { [IO.Directory]::Delete($stage, $true) }
+    while ($newDirs.Count) {
+        # 保留新版运行时产生的用户文件，仅移除本次安装创建的空目录。
+        try { [IO.Directory]::Delete($newDirs.Pop(), $false) } catch [IO.IOException] {}
+    }
+    if ($failed) { throw "部分文件恢复失败，备份位于 $backup" }
 }
-if ([IO.Directory]::Exists($backup)) { [IO.Directory]::Delete($backup, $true) }
+
+foreach ($path in @($app, [IO.Path]::Combine($app, 'data'),
+                     [IO.Path]::Combine($app, 'data\updates'), $PSScriptRoot, $stage)) {
+    Assert-RegularPath $path
+}
+if ([IO.Directory]::Exists($backup) -or [IO.File]::Exists($health)) {
+    Write-UpdateLog '更新目录已使用，拒绝复用上次的备份或健康标记'
+    throw '更新目录已使用，拒绝复用上次的备份或健康标记'
+}
+try {
+    Write-UpdateLog "等待原进程退出 $oldPid"
+    $old = Get-Process -Id $oldPid -ErrorAction SilentlyContinue
+    if ($old -and !$old.WaitForExit(20000)) { throw '程序未能在 20 秒内退出' }
+    $canRestart = $true
+    if (![IO.File]::Exists([IO.Path]::Combine($stage, $exe))) { throw '更新文件缺失' }
+    Write-UpdateLog "备份并安装 $backup"
+    Install-Files ''
+    Write-UpdateLog '启动新版'
+    $candidate = Start-Helper $true
+    Write-UpdateLog "等待健康标记 $($candidate.Id)"
+    Wait-Healthy $candidate
+    Write-UpdateLog '健康检查通过，提交更新'
+} catch {
+    $failure = $_
+    Write-UpdateLog "更新失败 $failure"
+    try {
+        $errorFile = [IO.Path]::Combine($PSScriptRoot, 'error.txt')
+        if (![IO.File]::Exists($errorFile)) { [IO.File]::WriteAllText($errorFile, ($failure | Out-String)) }
+    } catch {}
+    if ($canRestart) {
+        try {
+            if ($candidate -and !$candidate.HasExited) {
+                try { $candidate.Kill() } catch { if (!$candidate.HasExited) { throw } }
+                if (!$candidate.WaitForExit(5000)) { throw '新版进程未退出，保留备份' }
+            }
+            Write-UpdateLog '开始回滚'
+            Restore-Files
+            Write-UpdateLog '回滚完成，重启旧版'
+            $previous = Start-Helper $false
+            Write-UpdateLog "已重启旧版 $($previous.Id)"
+        } catch {
+            Write-UpdateLog "回滚或重启异常，保留备份 $backup $_"
+            throw
+        }
+    }
+    throw $failure
+} finally {
+    try { [IO.Directory]::Delete($stage, $true) } catch { Write-UpdateLog "清理暂存目录失败 $_" }
+}
+try {
+    if ([IO.Directory]::Exists($backup)) { [IO.Directory]::Delete($backup, $true) }
+    [IO.File]::Delete($health)
+    Write-UpdateLog '更新完成'
+} catch { Write-UpdateLog "更新已提交，清理异常 $_" }
 """

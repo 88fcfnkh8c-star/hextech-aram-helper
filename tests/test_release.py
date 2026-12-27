@@ -26,7 +26,18 @@ def release(monkeypatch):
     return SimpleNamespace(**runpy.run_path(str(ROOT / "scripts/build_release.py")))
 
 
-def test_release_uses_versioned_portable_layout_and_sample_allowlist(tmp_path, monkeypatch, release):
+def write_bundle(folder, portable_files, release):
+    for name, content in portable_files.items():
+        target = folder / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+    for asset in (release.ICON, release.EMBLEM):
+        (folder / "_internal/assets" / asset.name).write_bytes(asset.read_bytes())
+    (folder / release.EXE).write_bytes(b"EXE")
+
+
+def test_release_uses_versioned_portable_layout_and_sample_allowlist(tmp_path, monkeypatch, release,
+                                                                   portable_files):
     assert tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"] == APP_VERSION
     assert release.ARCHIVE == f"HextechAramHelper-v{APP_VERSION}-win64.zip"
     icon = tmp_path / "icon.ico"
@@ -37,7 +48,7 @@ def test_release_uses_versioned_portable_layout_and_sample_allowlist(tmp_path, m
     def fake_build(cmd, **kwargs):
         assert "--onedir" in cmd and "--windowed" in cmd and "pytest" in cmd and kwargs["check"]
         hidden = {cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--hidden-import"}
-        assert {"mss", "mss.windows.gdi", "cv2"} <= hidden
+        assert {"mss", "mss.windows.gdi", "cv2", "hextech_aram.ui.single_instance"} <= hidden
         excluded = {cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--exclude-module"}
         assert {"pytest", "torch", "matplotlib", "PySide6.QtWebEngineCore"} <= excluded
         data = {cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--add-data"}
@@ -49,20 +60,17 @@ def test_release_uses_versioned_portable_layout_and_sample_allowlist(tmp_path, m
         version = Path(cmd[cmd.index("--version-file") + 1]).read_text(encoding="utf-8")
         assert f"StringStruct('ProductVersion', '{APP_VERSION}')" in version
         folder = Path(cmd[cmd.index("--distpath") + 1]) / release.NAME
-        (folder / "_internal/assets").mkdir(parents=True)
+        write_bundle(folder, portable_files, release)
         (folder / "_internal/cv2").mkdir()
         (folder / "_internal/cv2/opencv_videoio_ffmpeg510_64.dll").write_bytes(b"video")
-        for asset in (release.ICON, release.EMBLEM):
-            (folder / "_internal/assets" / asset.name).write_bytes(asset.read_bytes())
-        (folder / release.EXE).write_bytes(b"EXE")
-        (folder / "_internal/example.dll").write_bytes(b"DLL")
 
     monkeypatch.setattr(subprocess, "run", fake_build)
     app = release.freeze(tmp_path)
     guide = (app / "使用说明.txt").read_text(encoding="utf-8")
     assert all(term in guide for term in (APP_VERSION, "竖版伴侣窗", "三卡直贴 HUD", "按住 F1", "角落热区",
                                           "Top 4", "F8", "F9", "F10", "托盘", "进游戏",
-                                          DEFAULT_UPDATE_SOURCE, "本地包更新", "30 分钟"))
+                                          DEFAULT_UPDATE_SOURCE, "本地包更新", "30 分钟", "透明双翼",
+                                          "四级游戏发现", "连接诊断", "单实例唤醒", "白雪", "15 秒", "回滚"))
     release.package(app, "", "测试说明")
     dist = tmp_path / "dist"
     # 以前运行过打包后的程序，重复构建时不能删除或分享本地的用户资料。
@@ -76,10 +84,7 @@ def test_release_uses_versioned_portable_layout_and_sample_allowlist(tmp_path, m
     archive = dist / release.ARCHIVE
     with ZipFile(archive) as bundle:
         assert set(bundle.namelist()) == {
-            f"{release.NAME}/{name}" for name in (
-                release.EXE, "_internal/example.dll", "使用说明.txt",
-                "_internal/assets/hextech_emblem.png", "_internal/assets/hextech_icon.ico",
-            )
+            f"{release.NAME}/{name}" for name in (release.EXE, "使用说明.txt", *portable_files)
         }
         assert bundle.testzip() is None
     root_manifest = tmp_path / "update-manifest.json"
@@ -103,13 +108,10 @@ def test_release_uses_versioned_portable_layout_and_sample_allowlist(tmp_path, m
         release.verify_distribution(dist)
 
 
-def test_release_cli_uses_custom_repo_and_notes(tmp_path, release, monkeypatch):
+def test_release_cli_uses_custom_repo_and_notes(tmp_path, release, monkeypatch, portable_files):
     def fake_freeze(work):
         app = work / "out" / release.NAME
-        (app / "_internal/assets").mkdir(parents=True)
-        for asset in (release.ICON, release.EMBLEM):
-            (app / "_internal/assets" / asset.name).write_bytes(asset.read_bytes())
-        (app / release.EXE).write_bytes(b"EXE")
+        write_bundle(app, portable_files, release)
         (app / "使用说明.txt").write_text(release.GUIDE, encoding="utf-8")
         return app
 
@@ -137,7 +139,7 @@ def test_release_cli_rejects_invalid_repo(release, monkeypatch, capsys):
     assert exc.value.code == 2 and "owner/repo" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("previous", ["0.3.0", "0.3.1"])
+@pytest.mark.parametrize("previous", ["0.3.0", "0.3.1", "1.0.0"])
 def test_remove_only_verified_previous_archive(tmp_path, release, previous):
     archive = tmp_path / f"HextechAramHelper-v{previous}-win64.zip"
     sha = archive.with_suffix(".zip.sha256")
@@ -163,6 +165,7 @@ def test_check_commands_and_published_manifest(release, tmp_path):
             assert manifest["sha256"] == hashlib.file_digest(stream, "sha256").hexdigest()
         release.verify_exe(dist / release.NAME)
     else:
+        release._verify_gui([sys.executable, ROOT / "run.py"], tmp_path)
         # 源码检出不含 dist，仍实际运行两条命令，打包流程及清单由上面的测试独立验证。
         for flags in (["--offline", "--check"], ["--check"]):
             result = subprocess.run([sys.executable, ROOT / "run.py", *flags], cwd=tmp_path,
@@ -171,10 +174,21 @@ def test_check_commands_and_published_manifest(release, tmp_path):
             assert all(name in result.stdout for name in ("英雄", "海克斯", "装备"))
 
 
+def test_health_marker_exclusive_and_cli_check_cannot_claim_healthy(tmp_path):
+    marker = tmp_path / "health.ok"
+    args = [sys.executable, ROOT / "run.py", "--offline", "--health-check-file", marker]
+    env = {**os.environ, "QT_QPA_PLATFORM": "offscreen", "PYTHONIOENCODING": "utf-8"}
+    subprocess.run([*args, "--check"], cwd=tmp_path, env=env, check=True, timeout=20)
+    assert not marker.exists()
+    marker.write_bytes(b"prior")
+    result = subprocess.run([*args, "--gui-self-test"], cwd=tmp_path, env=env, timeout=20)
+    assert result.returncode == 1 and marker.read_bytes() == b"prior"
+
+
 @pytest.mark.parametrize("with_image", [True, False])
 def test_prepare_brand_assets(tmp_path, release, with_image):
     if with_image:
-        # 非方形原图四周为红色，中心为青色，校验居中裁切与圆角抗锯齿。
+        # 非方形原图两侧为红色，中心为青色，等比缩放后保留两侧完整内容。
         raw = Image.new("RGB", (1024, 512), "red")
         raw.paste((0, 200, 190), (256, 0, 768, 512))
         raw.save(tmp_path / "hextech_emblem_raw.jpg")
@@ -184,9 +198,11 @@ def test_prepare_brand_assets(tmp_path, release, with_image):
         assert image.getpixel((0, 0))[3] == 0 and image.getpixel((128, 128))[3] == 255
         assert any(0 < x < 255 for x in image.getchannel("A").get_flattened_data())
         if with_image:
-            assert image.getpixel((8, 128))[1] >= 190
+            assert image.getpixel((128, 128))[1] >= 190
+            assert image.getpixel((16, 128))[0] >= 245
+            assert image.getpixel((128, 48))[3] == 0
     with Image.open(tmp_path / "hextech_icon.ico") as image:
-        assert image.ico.sizes() == {(s, s) for s in (16, 24, 32, 48, 64, 128, 256)}
+        assert image.ico.sizes() == {(s, s) for s in (16, 20, 24, 32, 40, 48, 64, 128, 256)}
 
 
 def test_windowed_check_prints_utf8_to_pipe(tmp_path):

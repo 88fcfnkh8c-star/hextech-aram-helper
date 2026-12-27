@@ -6,11 +6,13 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QRectF, Qt, QVariantAnimation
+from PySide6.QtCore import QEvent, QObject, QRectF, Qt, QVariantAnimation, Signal, Slot
 from PySide6.QtGui import QColor, QFontDatabase, QIcon, QPainter, QPainterPath, QPalette, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
+    QApplication, QButtonGroup, QDialog, QFrame, QGraphicsDropShadowEffect, QHBoxLayout, QLabel,
+    QPushButton, QSizePolicy,
 )
+from shiboken6 import isValid
 
 from ..config import ASSETS_DIR, BUNDLE_DIR
 from ..models import ChampSwapRecommendation
@@ -140,6 +142,18 @@ def emblem(size):
     return mark
 
 
+def window_shell(window):
+    """让窗口的 contentsRect 始终对应可见面板，四周留到投影接近全透明。"""
+    window.setAttribute(Qt.WA_TranslucentBackground)
+    window.setContentsMargins(16, 16, 16, 16)
+    shell = QFrame()
+    shell.setObjectName("shell")
+    shadow = QGraphicsDropShadowEffect(shell, blurRadius=18, color=QColor(2, 8, 18, 165))
+    shadow.setOffset(0, 3)
+    shell.setGraphicsEffect(shadow)
+    return shell
+
+
 def apply_windows_dark_titlebar(widget):
     """使用原生窗口边框。旧系统不支持的属性由 DWM 忽略。"""
     if sys.platform != "win32" or QApplication.platformName() != "windows":
@@ -253,11 +267,17 @@ def button(text, kind=""):
 class TitleBar(QFrame):
     """拖动空白区域或标题移动窗口，按钮照常接收点击。"""
 
+    drag_finished = Signal()
     _offset = None
+
+    @property
+    def dragging(self):
+        return self._offset is not None
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
-            self._offset = event.globalPosition().toPoint() - self.window().pos()
+            self._origin = self.window().pos()
+            self._offset = event.globalPosition().toPoint() - self._origin
         else:
             super().mousePressEvent(event)
 
@@ -266,7 +286,12 @@ class TitleBar(QFrame):
             self.window().move(event.globalPosition().toPoint() - self._offset)
 
     def mouseReleaseEvent(self, event):
-        self._offset = None
+        if self.dragging and event.button() == Qt.LeftButton:
+            self._offset = None
+            if self.window().pos() != self._origin:
+                self.drag_finished.emit()
+        else:
+            super().mouseReleaseEvent(event)
 
 
 def segments(titles, height=30):
@@ -331,8 +356,8 @@ class IconLabel(QLabel):
         self.setAlignment(Qt.AlignCenter)
         self.setTextFormat(Qt.PlainText)
         self.set_border_color(border_color)
-        controller.icon_ready.connect(self._ready)
-        controller.data_changed.connect(self._reload_visible)
+        self._connections = ()
+        self._disposing = False
         self.set_icon(ident)
 
     def set_border_color(self, color=None):
@@ -357,27 +382,55 @@ class IconLabel(QLabel):
         name = info.name if info else ""
         self.setToolTip(name)
         self.setText(name[:1] or "◇")
-        self._load()
+        if self.isVisible():
+            self._load()
+        elif ident and (path := self.controller.cached_icon(self.kind, ident)):
+            # 显式指定图标时允许同步使用已有缓存，隐藏控件不订阅下载结果。
+            self._set_pixmap(path)
 
     def showEvent(self, event):
         super().showEvent(event)
+        if self._disposing:
+            return
+        if not self._connections:
+            self._connections = (
+                self.controller.icon_ready.connect(self._ready),
+                self.controller.data_changed.connect(self._load),
+            )
         self._load()
 
-    def _reload_visible(self):
-        # 同步后旧一代下载的回调会被丢弃，已显示的控件不会再收到 showEvent。
-        if self.isVisible() and self.ident:
-            self._load()
+    def _disconnect_icons(self):
+        for connection in self._connections:
+            QObject.disconnect(connection)
+        self._connections = ()
 
+    def hideEvent(self, event):
+        self._disconnect_icons()
+        super().hideEvent(event)
+
+    def deleteLater(self):
+        self._disposing = True
+        self._disconnect_icons()
+        super().deleteLater()
+
+    def _active(self):
+        # disconnect 之前已排队的信号仍可能到达。
+        return isValid(self) and bool(self._connections) and self.isVisible()
+
+    @Slot()
     def _load(self):
-        if self.ident:
-            lookup = self.controller.request_icon if self.isVisible() else self.controller.cached_icon
-            path = lookup(self.kind, self.ident)
+        if self._active() and self.ident:
+            path = self.controller.request_icon(self.kind, self.ident)
             if path:
                 self._ready(self.kind, self.ident, path)
 
+    @Slot(str, int, str)
     def _ready(self, kind, ident, path):
-        if (kind, ident) != (self.kind, self.ident):
+        if not self._active() or (kind, ident) != (self.kind, self.ident):
             return
+        self._set_pixmap(path)
+
+    def _set_pixmap(self, path):
         pixmap = QPixmap(str(path))
         if not pixmap.isNull():
             size = self.width() - 2

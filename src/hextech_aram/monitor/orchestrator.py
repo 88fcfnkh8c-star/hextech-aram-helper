@@ -2,16 +2,22 @@
 
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from threading import RLock
+from time import monotonic
 from typing import Literal
 
 from ..data.repository import DataRepository
 from ..models import ChampSelectState, LiveMatchState, LivePlayerState, PersonalMatchRecord
 from ..storage.match_store import MatchStore
+from . import window_tracker
 from ._local import integer, read_ids, rows
-from .lcu_client import LcuClient
+from .lcu_client import LcuClient, summoner_name
 from .live_client import LiveClientMonitor, game_id, game_mode, is_other_mode
 
 Phase = Literal["Disconnected", "Lobby", "ChampSelect", "InProgress", "EndOfGame"]
+_GAME = ("GameStart", "InProgress", "Reconnect")
+_SETTLEMENT = ("WaitingForStats", "PreEndOfGame", "EndOfGame")
+_LIVE_GRACE_SECONDS = 6.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +29,13 @@ class MatchSnapshot:
     picked_augment_ids: tuple[int, ...] = ()
     game_mode: str = ""
     game_generation: int = 0
+    is_loading: bool = False
+    client_window_detected: bool = False
+    summoner_name: str = ""
+    lcu_connected: bool = False
+    match_id: str = ""
+    live_stale: bool = False
+    identity_unconfirmed: bool = False
 
     @property
     def is_other_mode(self) -> bool:
@@ -66,57 +79,104 @@ class MatchOrchestrator:
         self.live = live_client
         self._generation = -1
         self._phase = None
+        self._lcu_connected = False
+        self._summoner_name = ""
+        self._credential_generation = getattr(self.lcu, "credential_generation", 0)
+        self._writes = RLock()
+        self._writes_paused = False
+        self._last_settlement: tuple[int, str] | None = None
+        self._record: PersonalMatchRecord | None = None
         self._reset()
 
     def _reset(self) -> None:
+        if self._record:
+            self._last_settlement = self._generation, self._record.match_id
         self._generation += 1
         self._game_id = ""
+        self._pending_id = ""
         self._mode = ""
         self._picked: list[int] = []
         self._removed: set[int] = set()
         self._last_live: LiveMatchState | None = None
-        self._record: PersonalMatchRecord | None = None
+        self._record = None
+        self._live_at = 0.
+        self._unconfirmed = False
+
+    def flush_writes(self) -> None:
+        """与同步提交共用短锁。等待已有事务完成，阻止退出时仍在查网络的线程再写库。"""
+        with self._writes:
+            self._writes_paused = True
+
+    def resume_writes(self) -> None:
+        with self._writes:
+            self._writes_paused = False
+
+    def reconcile_picks(self, snapshot: MatchSnapshot) -> MatchSnapshot:
+        """工作线程生成快照后，主线程可能已提交了更新的选择。"""
+        with self._writes:
+            if snapshot.game_generation != self._generation or not snapshot.match_id:
+                return snapshot
+            return replace(snapshot, picked_augment_ids=tuple(self._picked), record=self._record)
 
     def record_augment(self, augment_id: int) -> None:
-        """手动选择和 OCR 确认共用此入口，不把尚未选择的候选项写入战绩。"""
+        """合并本局接口报告的选择，不允许隐式更正已保存的结算。"""
         if type(augment_id) is not int or augment_id <= 0:
             raise ValueError("海克斯 ID 必须为正整数")
-        if augment_id not in self._picked:
-            self.replace_augments((*self._picked, augment_id))
+        with self._writes:
+            if self._writes_paused or self._record or self._phase == "Disconnected":
+                return
+            if augment_id not in self._picked and augment_id not in self._removed:
+                self._picked.append(augment_id)
 
     def replace_augments(self, ids: tuple[int, ...], *, game_generation: int | None = None,
                          match_id: str | None = None) -> PersonalMatchRecord | None:
-        """轮询串行队列里的延迟更正只作用于操作时的对局。"""
+        """仅接受由活跃快照签发的局次和 ID。延迟结算更正不能改变新局。"""
         if any(type(ident) is not int or ident <= 0 for ident in ids):
             raise ValueError("海克斯 ID 必须为正整数")
-        stale = game_generation is not None and game_generation != self._generation
-        if stale and not match_id:
-            return None
-        current_id = self._record.match_id if self._record else None
-        if target := match_id or current_id:
-            if self.store is None or not self.store.update_match_augments(target, ids):
+        with self._writes:
+            if self._writes_paused or self._phase == "Disconnected" or not match_id or game_generation is None:
                 return None
-            updated = self.store.get_match(target)
-            # 用户点击时界面仍停留在上一局结算页，轮询可能已移至大厅或下一局。
-            if stale or target != current_id:
-                return updated
-            self._record = updated
-        self._removed.update(self._picked)
-        self._removed.difference_update(ids)
-        self._picked = list(dict.fromkeys(ids))
-        return self._record
+            stale = game_generation != self._generation
+            if stale:
+                if (game_generation, match_id) != self._last_settlement:
+                    return None
+            elif (self._phase not in _GAME + _SETTLEMENT
+                  or match_id not in (self._game_id, self._pending_id)):
+                return None
+            if stale or self._record:
+                target = match_id if stale else self._game_id
+                if self.store is None or not self.store.update_match_augments(target, ids):
+                    return None
+                updated = self.store.get_match(target)
+                if stale:
+                    return updated
+                self._record = updated
+            self._removed.update(self._picked)
+            self._removed.difference_update(ids)
+            self._picked = list(dict.fromkeys(ids))
+            return self._record
 
     def _snapshot(self, phase: Phase, **kwargs) -> MatchSnapshot:
-        return MatchSnapshot(phase, picked_augment_ids=tuple(self._picked),
-                             game_mode=self._mode, game_generation=self._generation, **kwargs)
+        match_id = ""
+        if phase in ("InProgress", "EndOfGame"):
+            # 旧版 Live 可能到结算才提供 gameId。临时 ID 只绑定当前局次，永不作为数据库键。
+            if not self._game_id:
+                self._pending_id = f"pending:{self._generation}"
+            match_id = self._game_id or self._pending_id
+        return MatchSnapshot(
+            phase, picked_augment_ids=tuple(self._picked), game_mode=self._mode,
+            game_generation=self._generation, lcu_connected=self._lcu_connected,
+            client_window_detected=self._client_window, match_id=match_id,
+            summoner_name=self._summoner_name, **kwargs,
+        )
 
-    def _changed_game(self, live: LiveMatchState | None, mode: str) -> bool:
+    def _changed_game(self, live: LiveMatchState | None, mode: str, ident: str) -> bool:
         if mode and self._mode and mode != self._mode:
+            return True
+        if ident and self._game_id and ident != self._game_id:
             return True
         if live is None:
             return False
-        if live.game_id and self._game_id and live.game_id != self._game_id:
-            return True
         old = self._last_live
         return old is not None and (
             live.player.hero_id != old.player.hero_id
@@ -124,47 +184,102 @@ class MatchOrchestrator:
         )
 
     def poll_once(self) -> MatchSnapshot:
-        phase = self.lcu.get_gameflow_phase()
-        previous_phase = self._phase
-        if phase is not None:
-            self._phase = phase
-        if phase == "ChampSelect":
-            if previous_phase != phase:
-                self._reset()
-            return self._snapshot("ChampSelect", champ_select=self.lcu.get_champ_select_session())
-        if phase in ("WaitingForStats", "PreEndOfGame", "EndOfGame"):
-            if phase == "EndOfGame":
-                if data := self.lcu.get_eog_stats():
-                    self._record = self._save_result(data)
-                    if self._record:
-                        self._picked = list(self._record.player.augment_ids)
-            return self._snapshot("EndOfGame", record=self._record)
-        if phase in ("InProgress", "GameStart", "Reconnect", None):
-            # LCU 重启或暂时不可用时，本机游戏进程仍可能提供有效的局内快照。
+        # 发现进程、读窗口、调用 LCU / 2999 都在锁外。手工更正不等待任何网络调用。
+        phase = self.lcu.get_gameflow_phase() or None
+        connected = phase is not None
+        self._client_window = window_tracker.find_lol_client_window() is not None
+        live = selection = data = summoner = None
+        mode = ident = ""
+        received = False
+        if phase in _GAME or phase in (None, "None"):
+            # 字符串 "None" 仅说明 LCU 暂未报告开局，最小化游戏仍有 2999 接口。
             live = self.live.poll_once()
             mode = live.game_mode if live else getattr(self.live, "observed_mode", "")
-            if phase is None and live is None and not mode:
+            ident = live.game_id if live else getattr(self.live, "observed_game_id", "")
+            received = bool(live or mode or getattr(self.live, "received_data", False))
+            if phase in (None, "None"):
+                if received or window_tracker.find_lol_game_window():
+                    phase = "InProgress"
+                elif phase == "None":
+                    recent_game = self._phase in _GAME and self._can_reuse_live()
+                    phase = "InProgress" if recent_game else "Lobby"
+                else:
+                    phase = "Disconnected"
+        if phase == "ChampSelect":
+            selection = self.lcu.get_champ_select_session()
+        if phase == "EndOfGame":
+            data = self.lcu.get_eog_stats()
+            if data and data.get("teams") and not data.get("localPlayer"):
+                summoner = self.lcu.get_current_summoner() or {}
+        if phase not in _GAME + _SETTLEMENT and phase != "Disconnected":
+            # 同一客户端可直接切号，保持同一阶段、同一套认证信息。以最新身份为准。
+            summoner = self.lcu.get_current_summoner() or {}
+        credentials = getattr(self.lcu, "credential_generation", 0)
+        with self._writes:
+            if self._writes_paused:
+                return MatchSnapshot("Disconnected", game_generation=self._generation)
+            self._lcu_connected = connected
+            if credentials != self._credential_generation or not connected:
+                self._credential_generation = credentials
+                self._summoner_name = ""
+            if summoner is not None:
+                self._summoner_name = summoner_name(summoner)
+            previous, self._phase = self._phase, phase
+            if phase == "Disconnected":
+                # 断线仅保留未结算的本局选择，撤销所有已结算对局的写入绑定。
+                if self._record:
+                    self._reset()
+                self._last_settlement = None
                 return self._snapshot("Disconnected")
-            if (previous_phase in ("Lobby", "ChampSelect", "WaitingForStats", "PreEndOfGame", "EndOfGame")
-                    or (phase == "GameStart" and previous_phase != phase)
-                    or self._changed_game(live, mode)):
+            if phase in _SETTLEMENT:
+                if data:
+                    self._record = self._save_result(data, summoner or {})
+                    if self._record:
+                        self._picked = list(self._record.player.augment_ids)
+                return self._snapshot("EndOfGame", record=self._record)
+            if phase in _GAME:
+                return self._advance_game(previous, phase, live, mode, ident, received)
+            if previous != phase:
                 self._reset()
-            self._phase = phase or "InProgress"
-            self._mode = mode or self._mode
-            if live:
-                self._game_id = live.game_id or self._game_id
-                for ident in live.player.augment_ids:
-                    if ident not in self._removed:
-                        self.record_augment(ident)
-                live = replace(live, game_mode=self._mode, game_id=self._game_id,
-                               player=replace(live.player, augment_ids=tuple(self._picked)))
-                self._last_live = live
-            return self._snapshot("InProgress", live_match=live)
-        if phase != previous_phase:
-            self._reset()
-        return self._snapshot("Lobby")
+            if phase == "ChampSelect":
+                return self._snapshot("ChampSelect", champ_select=selection)
+            return self._snapshot("Lobby")
 
-    def _save_result(self, data: dict) -> PersonalMatchRecord | None:
+    def _can_reuse_live(self) -> bool:
+        return (self._last_live is not None and not self._unconfirmed
+                and monotonic() - self._live_at <= _LIVE_GRACE_SECONDS)
+
+    def _advance_game(self, previous, phase, live, mode, ident, received) -> MatchSnapshot:
+        # 窗口先出现、随后 LCU 才报告 GameStart，仍属同一次加载。
+        already_loading = previous == "InProgress" and self._last_live is None and not self._mode
+        if (previous in ("Lobby", "ChampSelect", *_SETTLEMENT)
+                or (phase == "GameStart" and previous != phase and not already_loading)
+                or self._changed_game(live, mode, ident)):
+            self._reset()
+        self._mode = mode or self._mode
+        self._game_id = ident or self._game_id
+        if live:
+            self._unconfirmed = False
+            self._live_at = monotonic()
+            self._summoner_name = live.player.summoner_name or self._summoner_name
+            for aid in live.player.augment_ids:
+                self.record_augment(aid)
+            self._last_live = replace(live, game_mode=self._mode, game_id=self._game_id,
+                                      player=replace(live.player, augment_ids=tuple(self._picked)))
+            return self._snapshot("InProgress", live_match=self._last_live)
+        if not received and self._can_reuse_live():
+            # 短暂超时可沿用本局已确认英雄，但绝不重新推送旧候选。
+            cached = replace(self._last_live, offered_augments=(),
+                             player=replace(self._last_live.player, augment_ids=tuple(self._picked)))
+            return self._snapshot("InProgress", live_match=cached, live_stale=True)
+        # 已收到数据却无法唯一确认本机玩家，或数据已长期中断，均需重新确认身份。
+        self._unconfirmed = self._unconfirmed or received or self._last_live is not None
+        if self._unconfirmed:
+            self._summoner_name = ""
+        return self._snapshot("InProgress", is_loading=not self._unconfirmed,
+                              identity_unconfirmed=self._unconfirmed)
+
+    def _save_result(self, data: dict, summoner: dict) -> PersonalMatchRecord | None:
         match_id = game_id(data)
         if not match_id or (self._record and match_id == self._record.match_id):
             return self._record
@@ -180,9 +295,6 @@ class MatchOrchestrator:
         if self.store is None or is_other_mode(self._mode):
             return None
 
-        summoner = {}
-        if data.get("teams") and not data.get("localPlayer"):
-            summoner = self.lcu.get_current_summoner() or {}
         row, team = _local_result(data, summoner)
         stats = row.get("stats")
         if not isinstance(stats, dict):

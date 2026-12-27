@@ -8,16 +8,14 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from ..config import APP_VERSION, FROZEN, is_safe_url
-from ..monitor.window_tracker import find_lol_game_window
+from ..config import APP_VERSION, FROZEN, AppSettings, is_safe_url
 from .app_controller import AppController
-from .game_hud import _desktop_area
 from .hud_monitor import HudMonitor
 from .overlay_window import OverlayWindow
 from .region_calibrator import RegionCalibrator
 from .theme import (
     AMBER, BAND_NAMES, CYAN, GOLD, MUTED, PHASES, TEXT, TitleBar, apply_theme, brand_icon,
-    button, emblem, label, segments,
+    button, emblem, label, segments, window_shell,
 )
 from .views.history_view import HistoryView, MatchDialog
 from .views.match_view import MatchView
@@ -76,6 +74,8 @@ class _ResizeHandle(QWidget):
                                  self.original.height() + (delta.y() if self.vertical else 0))
 
     def mouseReleaseEvent(self, event):
+        if self.start is not None and self.window().size() != self.original:
+            self.window().hud_monitor.redock_after_resize()
         self.start = None
 
 
@@ -220,16 +220,18 @@ class UpdateBanner(QFrame):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, controller: AppController, overlay=None, *, register_hotkeys=True):
+    def __init__(self, controller: AppController, overlay=None, *, register_hotkeys=True, instance=None):
         super().__init__(None, Qt.Window | Qt.FramelessWindowHint)
-        self.setAttribute(Qt.WA_TranslucentBackground)
+        self._instance = instance
+        shell = window_shell(self)
+        self.setCentralWidget(shell)
         self.controller = c = controller
         self.setWindowTitle("海克斯大乱斗助手")
         icon = brand_icon()
         self.setWindowIcon(brand_icon("hextech_emblem.png") if icon.isNull() else icon)
         self._screen = None
         self.wide = False
-        self.resize(_NARROW, 630)
+        self.resize(QSize(_NARROW, 630).grownBy(self.contentsMargins()))
         self._resize_for_area(self.screen().availableGeometry())
         self.overlay = overlay or OverlayWindow(c)
         self.hud_monitor = HudMonitor(c, self)
@@ -239,13 +241,12 @@ class MainWindow(QMainWindow):
         self._pending_dialog = None
         self._quitting = self._tray_notified = False
         self._init_tray()
-        shell = QFrame()
-        shell.setObjectName("shell")
-        self.setCentralWidget(shell)
         layout = QVBoxLayout(shell)
         layout.setSpacing(0)
         layout.setContentsMargins(11, 0, 11, 1)
         self.bar = self._header()
+        self.bar.drag_finished.connect(self.hud_monitor.mark_manual_position)
+        self.bar.drag_finished.connect(lambda: self._resize_for_area(self.screen().availableGeometry()))
         layout.addWidget(self.bar)
         self.update_banner = UpdateBanner(c)
         layout.addWidget(self.update_banner)
@@ -255,7 +256,9 @@ class MainWindow(QMainWindow):
         self.nav_buttons = self.nav_group.buttons()
         self.nav_group.idClicked.connect(self.navigate)
         layout.addWidget(nav)
-        layout.addSpacing(9)
+        layout.addSpacing(4)
+        layout.addWidget(self._connection_bar())
+        layout.addSpacing(4)
         self.stack = QStackedWidget()
         self.stack.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         layout.addWidget(self.stack, 1)
@@ -268,7 +271,7 @@ class MainWindow(QMainWindow):
         self.match_view.hero_requested.connect(self._hero)
         self.match_view.augment_requested.connect(self._augment)
         self.match_view.preview_requested.connect(self.preview_hud)
-        layout.addSpacing(6)
+        layout.addSpacing(2)
         layout.addWidget(self._footer())
         self.settings_dialog = SettingsDialog(c, self)
         self.settings_view = self.settings_dialog.view
@@ -292,6 +295,7 @@ class MainWindow(QMainWindow):
         c.ocr_finished.connect(self._ocr_result)
         c.capturing.connect(self._capture)
         c.phase_changed.connect(self._status)
+        c.connection_changed.connect(self._status)
         c.mode_changed.connect(self._status)
         c.settings_changed.connect(self._settings)
         c.data_changed.connect(self._status)
@@ -315,6 +319,8 @@ class MainWindow(QMainWindow):
         if self._screen is None:
             self.windowHandle().screenChanged.connect(self._watch_screen)
             self._watch_screen(self.screen())
+        else:
+            self._resize_for_area(self.screen().availableGeometry())
 
     def hideEvent(self, event):
         super().hideEvent(event)
@@ -329,20 +335,31 @@ class MainWindow(QMainWindow):
             screen.availableGeometryChanged.connect(self._resize_for_area)
             self._resize_for_area(screen.availableGeometry())
 
-    def _resize_for_area(self, area):
-        available = area.size().expandedTo(QSize(1, 1))
-        self.setMinimumSize(_MINIMUM.boundedTo(available))
-        if not self.isMaximized():
-            self.resize(self.size().boundedTo(available))
+    def _resize_for_area(self, area, size=None):
+        if not area.isValid():
+            return
+        margins = self.contentsMargins()
+        # 对四边一视同仁，允许投影出屏，但整个可见面板必须在工作区内。
+        bounds = area.marginsAdded(margins)
+        self.setMinimumSize(_MINIMUM.grownBy(margins).boundedTo(bounds.size()))
+        if not self.isMaximized() and not self.isFullScreen():
+            self.resize((size or self.size()).boundedTo(bounds.size()))
+            x = max(bounds.left(), min(self.x(), bounds.right() + 1 - self.width()))
+            y = max(bounds.top(), min(self.y(), bounds.bottom() + 1 - self.height()))
+            if (x, y) != (self.x(), self.y()):
+                self.move(x, y)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if not hasattr(self, "corner_grip"):
             return
-        w, h = self.width(), self.height()
-        self.right_grip.setGeometry(w - 6, 10, 6, h - 24)
-        self.bottom_grip.setGeometry(10, h - 6, w - 24, 6)
-        self.corner_grip.setGeometry(w - 14, h - 14, 14, 14)
+        self.hud_monitor.hud.refresh_dock_mask()
+        panel = self.contentsRect()
+        w, h = panel.width(), panel.height()
+        self._fit_connection_text()
+        self.right_grip.setGeometry(panel.right() - 5, panel.top() + 10, 6, max(0, h - 24))
+        self.bottom_grip.setGeometry(panel.left() + 10, panel.bottom() - 5, max(0, w - 24), 6)
+        self.corner_grip.setGeometry(panel.right() - 13, panel.bottom() - 13, 14, 14)
         wide = w >= 700
         if self.wide != wide:
             self.wide = wide
@@ -356,8 +373,9 @@ class MainWindow(QMainWindow):
     def toggle_wide(self):
         area = self.screen().availableGeometry()
         target = _NARROW if self.wide else _WIDE
-        self.resize(min(area.width(), target), self.height())
-        self.move(max(area.left(), min(self.x(), area.right() + 1 - self.width())), self.y())
+        size = QSize(target, self.contentsRect().height()).grownBy(self.contentsMargins())
+        self._resize_for_area(area, size)
+        self.hud_monitor.redock_after_resize()
 
     def _header(self):
         c = self.controller
@@ -416,6 +434,35 @@ class MainWindow(QMainWindow):
         self.close_button = tool("close", "关闭", self.close)
         return bar
 
+    def _connection_bar(self):
+        frame = self.status_bar = QFrame()
+        frame.setObjectName("connectionBar")
+        frame.setFixedHeight(26)
+        row = QHBoxLayout(frame)
+        row.setContentsMargins(9, 2, 4, 2)
+        row.setSpacing(4)
+        self.connection_label = label("", 12, bold=True)
+        self.connection_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        row.addWidget(self.connection_label, 1)
+        self.connection_action = button("")
+        self.connection_action.setFixedSize(64, 21)
+        self.connection_action.clicked.connect(self._connection_action)
+        row.addWidget(self.connection_action)
+        return frame
+
+    def _connection_action(self):
+        if self.controller.demo:
+            self.controller.set_demo(False)
+        else:
+            self.open_settings()
+            self.settings_view.open_diagnostics()
+
+    def _fit_connection_text(self):
+        text = self.controller.connection_text
+        self.connection_label.setText(self.connection_label.fontMetrics().elidedText(
+            text, Qt.ElideRight, self.contentsRect().width() - 112))
+        self.connection_label.setToolTip(text)
+
     def _footer(self):
         frame = QFrame()
         frame.setObjectName("footer")
@@ -469,17 +516,29 @@ class MainWindow(QMainWindow):
         phase = "模拟结算" if c.demo and c.phase == "EndOfGame" else PHASES.get(c.phase, c.phase)
         if not c.demo and c.game_mode:
             phase += f" · {c.game_mode}" + (" · 不自动记录" if c.is_other_mode else "")
-        if c.demo:
-            state, color = "演练", AMBER
+        if c.demo or c.is_loading:
+            color = AMBER
         elif c.phase in ("InProgress", "GameStart", "Augment"):
-            state, color = "对局中", CYAN
-        elif c.phase == "Disconnected":
-            state, color = "未连接", "#73849D"
+            color = CYAN
+        elif c.phase == "Disconnected" and not c.lcu_connected:
+            color = AMBER if c.client_window_detected else MUTED
         else:
-            state, color = "已连接", "#59E3A0"
+            color = "#59E3A0"
+        state = c.connection_text
+        self.status_bar.setStyleSheet(
+            f"QFrame#connectionBar {{background:#{'392B1D' if c.demo else '101F34'};"
+            f"border:1px solid #60{color[1:]}; border-radius:7px;}}"
+            f"QPushButton {{background:#25{color[1:]}; color:{color}; border:0; border-radius:5px;"
+            "min-height:16px; padding:0; font-size:12px; font-weight:700;}"
+            f"QPushButton:hover {{background:#48{color[1:]};}}")
+        self.connection_label.setStyleSheet(f"font-size:12px; color:{color}; font-weight:700;")
+        self.connection_action.setText("切回实机" if c.demo else "连接诊断")
+        self._fit_connection_text()
         self.connection.setStyleSheet(f"background:{color}; border:2px solid #193048; border-radius:5px;")
         self.connection.setToolTip(f"{state} · {phase}\n海克斯助手 v{APP_VERSION} · 数据 {c.repo.meta.patch}")
         self.connection.setAccessibleName(state)
+        if self.tray:
+            self.tray.setToolTip(f"{self.windowTitle()}\n{state}")
         self._sync_state()
 
     def _settings(self):
@@ -505,7 +564,7 @@ class MainWindow(QMainWindow):
         dialog = self.settings_dialog
         if not dialog.isVisible():
             bounds = self.screen().availableGeometry()
-            dialog.resize(QSize(520, 600).boundedTo(bounds.size()))
+            dialog.resize(dialog.sizeHint().boundedTo(bounds.size()))
             pos = self.geometry().center() - dialog.rect().center()
             dialog.move(max(bounds.left(), min(pos.x(), bounds.right() - dialog.width() + 1)),
                         max(bounds.top(), min(pos.y(), bounds.bottom() - dialog.height() + 1)))
@@ -673,10 +732,14 @@ class MainWindow(QMainWindow):
             self.overlay.setVisible(not self.overlay.isVisible())
 
     def open_main(self):
+        if self._quitting or self.controller.closed:
+            return
         self._before_hide = None
         self.hud_monitor.pause(False)
         if self.isMinimized():
             self.showNormal()
+        elif self.isVisible():
+            self._resize_for_area(self.screen().availableGeometry())
         else:
             self.show()
         self.raise_()
@@ -708,10 +771,7 @@ class MainWindow(QMainWindow):
                     self.open_settings()
 
         self.calibrator.finished.connect(restore)
-        game = find_lol_game_window() if titles else None
-        if game:
-            geometry, _ = _desktop_area(game[1])
-            self.calibrator.setGeometry(geometry)
+        if titles:
             self.calibrator.show()
         else:
             self.calibrator.showFullScreen()
@@ -732,6 +792,9 @@ class MainWindow(QMainWindow):
                 self.tray.showMessage(self.windowTitle(), "助手仍在运行。双击托盘图标恢复，右键可退出程序。")
             return
         self._quitting = True
+        # shutdown 会在等待后台任务时处理 Qt 事件，先停止接收新的唤醒请求。
+        if self._instance is not None:
+            self._instance.close()
         if self.calibrator:
             self.calibrator.reject()
         if self.tray:
@@ -745,18 +808,51 @@ class MainWindow(QMainWindow):
             QApplication.exit(0)
 
 
-def run_app(repo, *, demo=None, overlay=False):
+def run_app(repo, *, demo=None, overlay=False, instance=None,
+            health_check_file=None, gui_self_test=False):
     app = QApplication.instance() or QApplication([])
     app.setApplicationName("海克斯大乱斗助手")
     app.setApplicationVersion(APP_VERSION)
     app.setWindowIcon(brand_icon())
     app.setQuitOnLastWindowClosed(False)
     apply_theme(app)
-    controller = AppController(repo, demo=demo)
-    window = MainWindow(controller)
+    options = {}
+    if gui_self_test:
+        work = health_check_file.parent
+        options = dict(settings=AppSettings(), settings_path=work / "settings.json",
+                       db_path=work / "test.db", icon_dir=work / "icons")
+    controller = AppController(repo, demo=demo, **options)
+    window = MainWindow(controller, register_hotkeys=not gui_self_test, instance=instance)
+    if instance is not None:
+        instance.activated.connect(window.open_main)
     window.show()
     if overlay:
         window.overlay.show()
+    if health_check_file is not None:
+        def ready():
+            if controller.closed or window._quitting:
+                return
+            if gui_self_test:
+                if (app.platformName() != "offscreen" or not window.isVisible() or controller.store_error
+                        or any(brand_icon(name).pixmap(64).isNull()
+                               for name in ("hextech_icon.ico", "hextech_emblem.png"))):
+                    app.exit(1)
+                    return
+                window._hide_main()
+                # 第二个真实进程必须通过管道唤醒刚隐藏的主窗。留出 ACK 送达时间。
+                def activated():
+                    QTimer.singleShot(100, window, lambda: app.exit(0 if window.isVisible() else 1))
+
+                instance.activated.connect(activated)
+                QTimer.singleShot(15000, window, lambda: app.exit(1))
+            try:
+                # 每个更新事务使用独立的新文件，禁止覆盖已有文件或链接。
+                with health_check_file.open("xb") as marker:
+                    marker.write(b"OK")
+            except OSError:
+                app.exit(1)
+
+        QTimer.singleShot(0, window, ready)
     try:
         return app.exec()
     finally:

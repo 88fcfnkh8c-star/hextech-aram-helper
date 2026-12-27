@@ -9,6 +9,7 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from threading import Event
+from time import monotonic, sleep
 from zipfile import ZipFile, ZipInfo
 
 import pytest
@@ -18,7 +19,8 @@ from hextech_aram import updater
 from hextech_aram.config import DEFAULT_UPDATE_REPO_URL, DEFAULT_UPDATE_SOURCE, AppSettings
 from hextech_aram.updater import (
     AppUpdater, ReleaseInfo, UpdateError, is_newer_version, launch_updater_script, parse_version,
-    resolve_update_endpoint, stage_and_apply_portable_update, verify_local_update_zip,
+    local_update_checksum, resolve_update_endpoint, stage_and_apply_portable_update,
+    verify_local_update_zip,
 )
 
 MANIFEST = "https://example.org/update-manifest.json"
@@ -208,8 +210,8 @@ def test_reject_oversized_release_before_display():
         AppUpdater(Server({MANIFEST: doc})).check_for_update(MANIFEST, "0.2.0")
 
 
-def test_stream_sha256_and_atomic_download(tmp_path):
-    data = archive({EXE: b"program", "data/fallback/meta.json": b"{}"})
+def test_stream_sha256_and_atomic_download(tmp_path, portable_files):
+    data = archive({EXE: b"program", **portable_files})
     server = Server({URL: data})
     events = []
     service = AppUpdater(server)
@@ -222,8 +224,8 @@ def test_stream_sha256_and_atomic_download(tmp_path):
     assert list(tmp_path.iterdir()) == [path] and path.read_bytes() == data
 
 
-def test_github_download_restarts_after_interrupted_stream(tmp_path, monkeypatch):
-    data = archive({EXE: b"program"})
+def test_github_download_restarts_after_interrupted_stream(tmp_path, monkeypatch, portable_files):
+    data = archive({EXE: b"program", **portable_files})
     info = ReleaseInfo("0.4.0", download_url=ASSET, sha256=sha256(data).hexdigest().upper())
     server = Server({ASSET: b"partial", PROXY: requests.Timeout(), GHFAST: data})
     original = requests.Response.iter_content
@@ -322,13 +324,16 @@ def test_reject_links_duplicates_crc_and_bad_zip(tmp_path):
 
 
 @pytest.mark.parametrize("suffix", [".zip.sha256", ".sha256"])
-def test_local_portable_sha256_verified_again_before_install(tmp_path, monkeypatch, suffix):
+def test_local_portable_sha256_verified_again_before_install(tmp_path, monkeypatch, suffix, portable_files):
     path = tmp_path / "本地更新.zip"
-    data = archive({"HextechAramHelper/" + EXE: b"program", "HextechAramHelper/_internal/x": b"x"})
+    files = {EXE: b"program", **portable_files}
+    data = archive({"HextechAramHelper/" + name: content for name, content in files.items()})
     path.write_bytes(data)
+    assert local_update_checksum(path) == ""
     assert verify_local_update_zip(path) == path
     sidecar = path.with_suffix(suffix)
     sidecar.write_text(f"{sha256(data).hexdigest().upper()}  {path.name}\n", encoding="utf-8-sig")
+    assert local_update_checksum(path) == sha256(data).hexdigest()
     assert AppUpdater().verify_local_update_zip(path) == path
     path.write_bytes(archive({EXE: b"changed"}))
     with pytest.raises(UpdateError, match="SHA-256"):
@@ -341,17 +346,71 @@ def test_local_portable_sha256_verified_again_before_install(tmp_path, monkeypat
         verify_local_update_zip(path)
 
 
-def test_local_zip_checks_portable_layout_paths_and_crc(tmp_path):
+def test_local_sha256_is_pinned_even_if_sidecar_changes_or_disappears(tmp_path, monkeypatch,
+                                                                    portable_files):
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    path = tmp_path / "本地更新.zip"
+    data = archive({EXE: b"program", **portable_files})
+    path.write_bytes(data)
+    sidecar = path.with_suffix(".zip.sha256")
+    sidecar.write_text(sha256(data).hexdigest(), encoding="ascii")
+    expected = local_update_checksum(path)
+    sidecar.write_text("0" * 64, encoding="ascii")
+    with pytest.raises(UpdateError, match="SHA-256"):
+        stage_and_apply_portable_update(path, tmp_path, 1, expected_sha256=expected)
+    sidecar.unlink()
+    path.write_bytes(archive({EXE: b"changed", **portable_files}))
+    with pytest.raises(UpdateError, match="SHA-256"):
+        stage_and_apply_portable_update(path, tmp_path, 1, expected_sha256=expected)
+    assert not list((tmp_path / "data/updates").iterdir())
+
+
+def test_local_checksum_rejects_invalid_or_inconsistent_files(tmp_path):
+    path = tmp_path / "本地更新.zip"
+    path.with_suffix(".zip.sha256").write_text("0" * 64, encoding="ascii")
+    for invalid in (b"\xff", b"", b"1" * 64, b"A" * 16385):
+        path.with_suffix(".sha256").write_bytes(invalid)
+        with pytest.raises(UpdateError, match="SHA-256"):
+            local_update_checksum(path)
+
+
+def test_local_zip_checks_portable_layout_paths_and_crc(tmp_path, portable_files):
     path = tmp_path / "update.zip"
-    path.write_bytes(archive({EXE: b"program"}))
+    data = archive({EXE: b"program", **portable_files})
+    path.write_bytes(data)
     assert verify_local_update_zip(path) == path
     for data in (archive({"other.exe": b"x"}), archive({EXE: b""}),
+                 archive({EXE: b"program"}), archive({EXE: b"program", "_internal/": b""}),
                  archive({EXE: b"p", "../settings.json": b"escape"}),
-                 archive({EXE: b"program"}).replace(b"program", b"damaged"), b"broken"):
+                 data.replace(b"program", b"damaged"), b"broken"):
         path.write_bytes(data)
         with pytest.raises(UpdateError):
             verify_local_update_zip(path)
     assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("member", [
+    "_internal/python315.dll", "_internal/base_library.zip", "_internal/PySide6/Qt6Core.dll",
+    "_internal/PySide6/Qt6Network.dll", "_internal/PySide6/QtNetwork.pyd",
+    "_internal/PySide6/plugins/platforms/qwindows.dll", "_internal/assets/hextech_icon.ico",
+    "_internal/data/fallback/meta.json", "_internal/data/fallback/heroes.json",
+    "_internal/data/fallback/augments.json",
+])
+def test_reject_incomplete_or_empty_runtime_files_before_install(tmp_path, monkeypatch,
+                                                               portable_files, member):
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    path = tmp_path / "update.zip"
+    files = {EXE: b"program", **portable_files}
+    del files[member]
+    for entries in (files, {**files, member: b""}):
+        data = archive(entries)
+        path.write_bytes(data)
+        path.with_suffix(".sha256").write_text(sha256(data).hexdigest(), encoding="ascii")
+        with pytest.raises(UpdateError, match="结构不完整"):
+            verify_local_update_zip(path)
+        with pytest.raises(UpdateError, match="结构不完整"):
+            stage_and_apply_portable_update(path, tmp_path, 1)
+    assert not list((tmp_path / "data/updates").iterdir())
 
 
 def test_source_mode_and_recheck_before_stage(tmp_path, monkeypatch):
@@ -394,7 +453,46 @@ def run_script(script):
     )
 
 
-def test_powershell_replaces_and_restarts_without_touching_user_files(tmp_path, monkeypatch):
+@pytest.fixture(scope="module")
+def update_executables(tmp_path_factory):
+    """用 Windows 自带 .NET Framework 编译两个短命进程，实际执行新版和回滚启动。"""
+    folder = tmp_path_factory.mktemp("health")
+    csc = Path(os.environ["SystemRoot"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+
+    def compile_app(name, code):
+        source = folder / (name + ".cs")
+        source.write_text(
+            "using System; using System.IO; using System.Threading;\n"
+            "class Program { static int Main(string[] args) {\n" + code + "\n} }", encoding="ascii")
+        subprocess.run([csc, "/nologo", source], cwd=folder, check=True, capture_output=True,
+                       creationflags=subprocess.CREATE_NO_WINDOW, timeout=15)
+        return (folder / (name + ".exe")).read_bytes()
+
+    old = compile_app("Previous", """
+        if (args.Length != 0) return 1;
+        File.WriteAllText("restarted.txt", "OK");
+        return 0;
+    """)
+    new = compile_app("Candidate", """
+        if (args.Length != 2 || args[0] != "--health-check-file") return 1;
+        string backup = Path.Combine(Path.GetDirectoryName(args[1]), "backup", "HextechAramHelper.exe");
+        if (!File.Exists(backup)) return 2;
+        if (File.Exists("crash")) return 3;
+        if (File.Exists("no-marker")) return 0;
+        if (File.Exists("hang")) {
+            File.WriteAllText(args[1], "NOT OK");
+            Thread.Sleep(30000);
+            return 4;
+        }
+        File.WriteAllText(args[1], "OK");
+        Thread.Sleep(750);
+        return 0;
+    """)
+    return old, new
+
+
+def test_powershell_replaces_and_restarts_without_touching_user_files(
+        tmp_path, monkeypatch, portable_files, update_executables):
     app = tmp_path / "便携版 [测试] ' A"
     protected = ["settings.json", "data/personal.db", "data/personal.db-wal", "data/personal.db-shm",
                  "data/cache/a/b.json", "data/icons/a.png", "data/updates/existing.zip", "logs/app.log"]
@@ -402,10 +500,10 @@ def test_powershell_replaces_and_restarts_without_touching_user_files(tmp_path, 
         target = app / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(b"keep")
-    # 用系统自带的短命令模拟新版主程序，不启动真实桌面程序。
-    executable = (Path(os.environ["SystemRoot"]) / "System32/whoami.exe").read_bytes()
+    previous, executable = update_executables
+    (app / EXE).write_bytes(previous)
     package = tmp_path / "update.zip"
-    files = {EXE: executable, "_internal/old.dll": b"new", "data/fallback/new.json": b"{}",
+    files = {EXE: executable, **portable_files, "_internal/old.dll": b"new", "data/fallback/new.json": b"{}",
              **{name.upper(): b"overwrite" for name in protected}}
     package.write_bytes(archive({"HextechAramHelper/" + k: v for k, v in files.items()}))
     process = subprocess.Popen([sys.executable, "-c", "pass"], creationflags=subprocess.CREATE_NO_WINDOW)
@@ -422,16 +520,71 @@ def test_powershell_replaces_and_restarts_without_touching_user_files(tmp_path, 
     assert all((app / name).read_bytes() == b"keep" for name in protected)
     assert not (script.parent / "stage").exists()
     assert not (script.parent / "backup").exists()
+    assert not (script.parent / "health.ok").exists()
+    assert not (app / "restarted.txt").exists()
+    assert "健康检查通过" in (script.parent / "update.log").read_text(encoding="utf-8")
 
 
-def test_powershell_rolls_back_after_copy_conflict(tmp_path, monkeypatch):
+def test_powershell_rolls_back_after_copy_conflict(tmp_path, monkeypatch, portable_files,
+                                                   update_executables):
     app = tmp_path / "app"
     (app / "z.txt").mkdir(parents=True)
-    (app / EXE).write_bytes(b"old")
+    (app / EXE).write_bytes(update_executables[0])
     package = tmp_path / "new.zip"
-    package.write_bytes(archive({EXE: b"new", "z.txt": b"conflict"}))
+    package.write_bytes(archive({EXE: b"new", "z.txt": b"conflict", **portable_files}))
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     script = stage_and_apply_portable_update(package, app, 2147483647)
     assert run_script(script).returncode != 0
-    assert (app / EXE).read_bytes() == b"old" and (app / "z.txt").is_dir()
+    assert (app / EXE).read_bytes() == update_executables[0] and (app / "z.txt").is_dir()
     assert (script.parent / "error.txt").is_file()
+    assert not (app / "_internal").exists()
+    assert "已重启旧版" in (script.parent / "update.log").read_text(encoding="utf-8")
+
+
+def test_powershell_rejects_stale_health_marker(tmp_path, monkeypatch, portable_files):
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / EXE).write_bytes(b"previous")
+    package = tmp_path / "new.zip"
+    package.write_bytes(archive({EXE: b"new", **portable_files}))
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    script = stage_and_apply_portable_update(package, app, 2147483647)
+    (script.parent / "health.ok").write_bytes(b"OK")
+    assert run_script(script).returncode != 0
+    assert (app / EXE).read_bytes() == b"previous"
+    assert "拒绝复用" in (script.parent / "update.log").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("case", ["invalid-exe", "crash", "no-marker", "hang"])
+def test_health_failure_restores_all_files_retains_backup_and_restarts_old(
+        tmp_path, monkeypatch, portable_files, update_executables, case):
+    app = tmp_path / "回滚 [A] ' 测试"
+    old, new = update_executables
+    (app / "_internal").mkdir(parents=True)
+    (app / EXE).write_bytes(old)
+    (app / "_internal/base_library.zip").write_bytes(b"previous")
+    (app / case).touch()
+    package = tmp_path / "new.zip"
+    package.write_bytes(archive({EXE: b"invalid" if case == "invalid-exe" else new,
+                                 **portable_files, "new/file.txt": b"new"}))
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    script = stage_and_apply_portable_update(package, app, 2147483647)
+    start = monotonic()
+    result = run_script(script)
+    assert result.returncode != 0
+    work = script.parent
+    log = (work / "update.log").read_text(encoding="utf-8")
+    assert "更新失败" in log and "已重启旧版" in log
+    if case == "hang":
+        assert monotonic() - start >= 15 and "健康检查超时" in log
+    if case in ("crash", "no-marker"):
+        assert "新版启动后退出" in log
+    deadline = monotonic() + 5
+    while not (app / "restarted.txt").exists() and monotonic() < deadline:
+        sleep(.02)
+    assert (app / "restarted.txt").read_bytes() == b"OK"
+    assert (app / EXE).read_bytes() == (work / "backup" / EXE).read_bytes() == old
+    assert (work / "backup/_internal/base_library.zip").read_bytes() == b"previous"
+    assert (app / "_internal/base_library.zip").read_bytes() == b"previous"
+    assert not (app / "new").exists() and not (work / "stage").exists()
+    assert list((app / "_internal").iterdir()) == [app / "_internal/base_library.zip"]

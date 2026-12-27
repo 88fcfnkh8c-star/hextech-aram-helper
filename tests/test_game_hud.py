@@ -8,7 +8,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPoint, QRect, Qt
+from PySide6.QtCore import QMargins, QPoint, QRect, Qt
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -66,7 +66,7 @@ def test_hud_passthrough_slot_order_and_label_settings(hud, app):
         for i, panel in enumerate(hud.labels):
             assert panel.isVisible() and panel.mode == mode
             alpha = panel.grab().toImage().pixelColor(12, 4).alpha()
-            assert alpha == {"transparent": 0, "translucent": 219, "solid": 250}[mode]
+            assert alpha == {"transparent": 112, "translucent": 219, "solid": 250}[mode]
             assert panel.windowFlags() & Qt.WindowTransparentForInput
             assert panel.windowFlags() & Qt.WindowDoesNotAcceptFocus
             assert panel.testAttribute(Qt.WA_ShowWithoutActivating)
@@ -163,13 +163,17 @@ def test_mixed_dpi_dock_only_when_frame_fits(hud, monkeypatch):
     monkeypatch.setattr(game_hud, "QGuiApplication", SimpleNamespace(screens=lambda: screens))
     rect = WindowRect(-3000, 400, 1400, 1200)
     assert game_hud._desktop_area(rect)[0] == QRect(-3100, 200, 700, 600)
-    frame = QRect(0, 0, 760, 700)
+    margins = QMargins(16, 16, 16, 16)
+    frame = QRect(0, 0, 760, 700).marginsAdded(margins)
     window = hud.main_window = Mock(frameGeometry=lambda: QRect(frame), move=Mock(side_effect=frame.moveTopLeft))
+    window.contentsMargins.return_value = margins
     window.isVisible.return_value = True
     window.isMinimized.return_value = window.isMaximized.return_value = window.isFullScreen.return_value = False
     hud.dock(rect)
     hud.dock(rect)
-    window.move.assert_called_once_with(QPoint(-2392, 160))
+    window.move.assert_called_once_with(QPoint(-2414, 144))
+    assert frame.marginsRemoved(margins) == QRect(-2398, 160, 760, 700)
+    assert window.setMask.call_args.args[0].boundingRect().left() == margins.left()
     hud.dock(WindowRect(-3000, 400, 2400, 1200))
     window.isVisible.return_value = False
     hud.dock(WindowRect(0, 0, 800, 600))
@@ -189,6 +193,58 @@ def test_corner_uses_dpi_of_the_trigger_screen(app, monkeypatch):
     assert _in_corner(rect, "top_right", (732, 147))
     assert not _in_corner(rect, "top_right", (731, 147))
     assert not _in_corner(rect, "top_right", (780, 100))
+
+
+def test_labels_and_drawer_use_their_own_monitor_origins_and_dpr(hud, monkeypatch):
+    screens = [
+        Mock(geometry=lambda: QRect(-2400, 0, 1600, 900), devicePixelRatio=lambda: 1.5),
+        Mock(geometry=lambda: QRect(0, 0, 1920, 1080), devicePixelRatio=lambda: 1.),
+    ]
+    monkeypatch.setattr(game_hud, "QGuiApplication",
+                        SimpleNamespace(screens=lambda: screens, platformName=lambda: "offscreen"))
+    settings = hud.controller.settings
+    rect = WindowRect(-760, 60, 1760, 960)
+    cards = tuple(DetectedHudCard(i, None, "", 0, region)
+                  for i, region in enumerate(settings.card_title_regions))
+    settings.hud_label_position = "above"
+    hud.update_cards(rect, cards, [])
+    for i, label in enumerate(hud.labels):
+        anchor = game_hud._title_rect(QRect(-760, 60, 1760, 960), cards[i].rect_ratio).center().x()
+        expected = -2400 + (anchor + 2400) / 1.5 if i == 0 else anchor
+        assert label.isVisible() and abs(label.geometry().center().x() - expected) <= 1
+        assert label.y() == (128 if i == 0 else 228)
+    settings.corner_position = "top_left"
+    hud.peek(rect, True)
+    assert hud.drawer.geometry() == QRect(-1295, 52, 308, 58)
+    settings.corner_position = "top_right"
+    hud.peek(rect, True)
+    assert hud.drawer.geometry() == QRect(680, 72, 308, 58)
+
+
+def test_vertical_monitor_split_uses_the_chosen_label_edge(hud, monkeypatch):
+    screens = [
+        Mock(geometry=lambda: QRect(0, -1620, 1280, 1080), devicePixelRatio=lambda: 1.5),
+        Mock(geometry=lambda: QRect(0, 0, 1920, 1080), devicePixelRatio=lambda: 1.),
+    ]
+    monkeypatch.setattr(game_hud, "QGuiApplication",
+                        SimpleNamespace(screens=lambda: screens, platformName=lambda: "offscreen"))
+    settings = hud.controller.settings
+    rect = WindowRect(0, -500, 1920, 1400)
+    card = DetectedHudCard(1, None, "", 0, settings.card_title_regions[1])
+    settings.hud_label_position = "above"
+    hud.update_cards(rect, (card,), [])
+    assert hud.labels[1].isVisible() and hud.labels[1].y() == -712
+    settings.hud_label_position = "below"
+    hud.update_cards(rect, (card,), [])
+    assert hud.labels[1].isVisible() and hud.labels[1].y() == 556
+    # 卡片上边缘在下屏 y=10，而贴片本身在上屏，应采用上屏缩放。
+    settings.hud_label_position = "above"
+    hud.update_cards(WindowRect(0, -340, 1920, 1400), (card,), [])
+    assert hud.labels[1].isVisible() and hud.labels[1].y() == -605
+    # 左上角在上屏，但抽屉中心仍在下屏。
+    settings.corner_position = "top_left"
+    hud.peek(WindowRect(0, -10, 1920, 1080), True)
+    assert hud.drawer.geometry() == QRect(12, 2, 308, 58)
 
 
 def test_native_passthrough_preserves_qt_flags(monkeypatch):

@@ -36,7 +36,7 @@ def matcher():
 
 
 def test_visual_packages_and_settings(tmp_path):
-    assert mss.MSS and cv2.__version__ and APP_VERSION == "1.0.0"
+    assert mss.MSS and cv2.__version__ and APP_VERSION == "1.1.0"
     settings = AppSettings()
     assert settings.strategy == "balanced" and settings.hud_auto_scan and settings.hud_overlay_enabled
     assert settings.hud_label_position == "above" and settings.hud_background_mode == "translucent"
@@ -220,7 +220,19 @@ def test_foreground_window_to_rankings(monkeypatch):
     api.GetClassNameW.side_effect = window_class
     api.GetClientRect.side_effect = client_rect
     api.ClientToScreen.side_effect = screen_origin
-    hwnd, rect, foreground = find_lol_game_window(api)
+
+    def owner(hwnd, out):
+        ctypes.cast(out, wintypes.LPDWORD).contents.value = 1042
+        return 1
+
+    def process_path(handle, flags, target, size):
+        target.value = r"C:\Riot\League of Legends.exe"
+        return True
+
+    api.GetWindowThreadProcessId.side_effect = owner
+    api.QueryFullProcessImageNameW.side_effect = process_path
+    hwnd, rect, foreground = find_lol_game_window(api, api)
+    api.CloseHandle.assert_called_once_with(api.OpenProcess.return_value)
     assert hwnd == 42 and foreground and rect == WindowRect(-1920, 10, 1920, 1080)
     assert peek_key_code(AppSettings().peek_hotkey) == 0x70
     frame = _popup(["尖端发明家", "泰坦的坚决", "珠光护手"])

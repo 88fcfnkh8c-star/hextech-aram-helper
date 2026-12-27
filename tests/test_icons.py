@@ -96,6 +96,33 @@ def test_failed_publish_preserves_old_icon(tmp_path, monkeypatch):
     assert list(old.parent.iterdir()) == [old]
 
 
+def test_only_owned_icon_temps_are_collected_and_writes_use_the_prefix(tmp_path, monkeypatch):
+    items = tmp_path / "items"
+    items.mkdir()
+    junction = tmp_path / "heroes"
+    junction.mkdir()
+    stale = items / ".hexicon-old123.tmp"
+    keep = (items / "user.tmp", items / ".hexicon-old.png", junction / stale.name, tmp_path / stale.name)
+    for path in (*keep, stale):
+        path.write_bytes(b"partial")
+    monkeypatch.setattr(Path, "is_junction", lambda self: self == junction)
+    session = Mock(spec=requests.Session)
+    session.get.return_value = _response()
+    cache = IconCache(tmp_path, session)
+    assert not stale.exists() and all(path.read_bytes() == b"partial" for path in keep)
+    replace = Path.replace
+    writes = []
+
+    def publish(temp, dest):
+        writes.append(temp)
+        return replace(temp, dest)
+
+    monkeypatch.setattr(Path, "replace", publish)
+    assert cache.get_item_icon(SimpleNamespace(item_id=1001, icon=ITEM_URL))
+    temp, = writes
+    assert temp.parent == items and temp.match(".hexicon-*.tmp") and not temp.exists()
+
+
 @pytest.mark.parametrize("primary", [requests.Timeout(), _response(404), _response(body=b"broken")])
 def test_dual_source_hero_and_repair_corrupt_cache(tmp_path, primary):
     session = Mock(spec=requests.Session)
