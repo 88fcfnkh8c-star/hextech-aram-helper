@@ -85,6 +85,13 @@ def test_manual_search(matcher):
     assert not matcher.search("  ") and not matcher.search("光", limit=0)
 
 
+@pytest.mark.parametrize("aid,name", [(3170, "重型"), (3171, "力量"), (3172, "鞭挞"), (3173, "厄运")])
+def test_event_choices_are_hidden_from_search_but_recognized_in_game(matcher, aid, name):
+    assert not any(meta.is_event_choice for meta in matcher.search(name))
+    assert matcher.search(name, include_event_choices=True)[0].augment_id == aid
+    assert matcher.match(name).augment_id == matcher.match_title(name).augment_id == aid
+
+
 def test_capture_three_regions_in_one_frame(monkeypatch):
     def unavailable():
         raise mss.ScreenShotError("模拟无法使用高速截图")

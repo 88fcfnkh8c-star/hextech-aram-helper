@@ -60,10 +60,12 @@ def build_fallback(source: Path = DEFAULT_SOURCE, output: Path = FALLBACK_DIR) -
     arena = read("static/arena.json")
     names = {int(key): row["name"] for key, row in augments.items()}
     enriched = parse_augments(cherry, arena, names)
-    # 有中文效果的强化至少保留一名代表英雄，按该组合的真实场次选取。
+    # 保留完整词典和真实场次，事件选项不占用普通池的效果与演练名额。
+    normal_rarities = {key: row["rarity"] for key, row in augments.items()
+                       if not enriched[int(key)].is_event_choice}
     overall = read("hero_augments.json")
     extra = {hid: list(refs.get(hid, {})) for hid in selected}
-    for aid in augments:
+    for aid in normal_rarities:
         if enriched[int(aid)].description:
             best = max(selected, key=lambda hid: overall[hid].get(aid, {}).get("games", 0))
             extra[best].append(aid)
@@ -101,8 +103,8 @@ def build_fallback(source: Path = DEFAULT_SOURCE, output: Path = FALLBACK_DIR) -
             rows.update(fields(choices[hid], *extra[hid]))
             # 确保每个英雄在各分段都能按稀有度演练三选一。
             for rarity in ("silver", "gold", "prismatic"):
-                if sum(augments[key]["rarity"] == rarity for key in rows) < 3:
-                    pool = {k: v for k, v in choices[hid].items() if augments[k]["rarity"] == rarity}
+                if sum(normal_rarities.get(key) == rarity for key in rows) < 3:
+                    pool = {k: v for k, v in choices[hid].items() if normal_rarities.get(k) == rarity}
                     rows.update(most_played(pool, 3))
             sample[hid] = rows
         files[prefix + "heroes.json"] = fields(stats, *selected)
@@ -135,7 +137,7 @@ def build_fallback(source: Path = DEFAULT_SOURCE, output: Path = FALLBACK_DIR) -
     files["static/arena.json"] = arena_sample
     descriptions = sum(bool(row.description) for row in parse_augments(
         cherry_sample, arena_sample, names
-    ).values())
+    ).values() if not row.is_event_choice)
     if len(selected) < 30 or descriptions < 60:
         raise ValueError("样本中英雄不足 30 个或带中文效果的海克斯不足 60 个")
 

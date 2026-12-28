@@ -195,14 +195,16 @@ class AugmentMatcher:
     def match_card_texts(self, card_texts: list[str]) -> list[AugmentMatch]:
         return deduplicate_matches([self.match(text) for text in card_texts])
 
-    def search(self, query: str, limit: int = 12) -> list[AugmentMeta]:
-        """手动检索允许只输入一两个字，完整名和连续子串优先。"""
+    def search(self, query: str, limit: int = 12, include_event_choices: bool = False) -> list[AugmentMeta]:
+        """手动检索默认只查普通池，完整名和连续子串优先。"""
         term = normalize_text(query)
         if not term or limit <= 0:
             return []
         ranked = []
         display = _display_form(query)
         for name, label, meta in self._entries:
+            if meta.is_event_choice and not include_event_choices:
+                continue
             if term in name:
                 score = 1 + len(term) / len(name)
             else:

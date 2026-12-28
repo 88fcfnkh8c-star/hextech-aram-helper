@@ -173,7 +173,7 @@ def _parse_bundle(docs: dict[str, Any], is_fallback: bool) -> DatasetBundle:
             augment_id=aug_id, name=row["name"], rarity=row["rarity"],
             small_icon_url=effect.small_icon_url, large_icon_url=effect.large_icon_url,
             tags=effect.tags, summary=effect.summary, description=effect.description,
-            tooltip=effect.tooltip,
+            tooltip=effect.tooltip, api_name=effect.api_name, is_event_choice=effect.is_event_choice,
         )
 
     bundle = DatasetBundle(

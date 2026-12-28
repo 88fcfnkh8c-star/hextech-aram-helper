@@ -142,7 +142,7 @@ def test_global_augment_aggregation_and_top_ten(repo, monkeypatch):
     engine = Recommender(repo)
     board = engine.list_global_augments()
     first = board[0]
-    assert len(board) == len(repo.get_all_augments())
+    assert len(board) == sum(not a.is_event_choice for a in repo.get_all_augments())
     assert first.augment_id == 1002 and first.name == "尖端发明家" and first.rarity == "gold"
     assert first.total_games == 8049
     assert first.weighted_win_rate == pytest.approx((330 + 210 + 3845 + 49) / 8049)
@@ -170,6 +170,35 @@ def test_global_cache_per_band_refreshes_on_new_snapshot(repo, monkeypatch):
     assert engine.list_global_augments("all")[0] is not first
     with pytest.raises(ValueError, match="分段"):
         engine.list_global_augments("unknown")
+
+
+def test_global_board_filters_events_without_losing_cached_stats(repo):
+    engine = Recommender(repo)
+    normal = engine.list_global_augments()
+    full = engine.list_global_augments(include_event_choices=True)
+    events = {3170, 3171, 3172, 3173}
+    assert len(full) == len(repo.bundle.augments) == 238
+    assert {row.augment_id for row in full} == set(repo.bundle.augments)
+    assert len(normal) == 234
+    assert normal == [row for row in full if row.augment_id not in events]
+    assert engine.list_global_augments()[0] is normal[0]
+    assert engine.list_global_augments(rarity="gold", query="厄运") == []
+    doom, = engine.list_global_augments(rarity="gold", query="3173", include_event_choices=True)
+    assert doom.name == "厄运"
+
+
+def test_demo_excludes_events_but_real_offers_keep_their_stats(repo, monkeypatch, event_gold_rows):
+    monkeypatch.setitem(repo.bundle.bands["all"].hero_augments, 1, event_gold_rows(1))
+    demo = DemoSimulator(repo, seed=42)
+    # 排除一张后仅剩三张普通金卡。若事件卡混入，高胜率组一定抽到事件卡。
+    assert set(demo.augment_choices(1, "gold", excluded=(1020,))) == {1002, 1005, 1013}
+    with pytest.raises(ValueError, match="不足三张"):
+        demo.augment_choices(1, "gold", excluded=(1020, 1013))
+    assert demo.live_match(1).player.augment_ids == (1002, 1005)
+
+    ranked = Recommender(repo).recommend_augments(1, [3170, 3171, 3172])
+    assert {r.augment_id for r in ranked} == {3170, 3171, 3172}
+    assert ranked[0].is_best and all(r.games == 9000 and r.score > 0 for r in ranked)
 
 
 def test_augments_band_links_picks_and_no_data(repo):
@@ -293,6 +322,7 @@ def test_demo_for_all_offline_heroes_and_rarities(repo, band, monkeypatch):
         for label, rarity in [("棱彩", "prismatic"), ("黄金", "gold"), ("白银", "silver"), ("随机", None)]:
             cards = demo.augment_choices(hero.hero_id, label)
             assert len(set(cards)) == 3
+            assert not any(repo.get_augment(aid).is_event_choice for aid in cards)
             kinds = {repo.get_augment(aid).rarity for aid in cards}
             assert len(kinds) == 1 and (not rarity or kinds == {rarity})
             ranked = engine.recommend_augments(hero.hero_id, cards)

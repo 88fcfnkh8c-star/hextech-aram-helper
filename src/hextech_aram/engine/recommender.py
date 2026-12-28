@@ -125,8 +125,9 @@ class Recommender:
 
     def list_global_augments(
         self, band: Band | None = None, rarity: Rarity | None = None, query: str = "",
+        include_event_choices: bool = False,
     ) -> list[GlobalAugmentStat]:
-        """同一数据快照按分段缓存全榜，筛选结果独立返回，无样本海克斯排在末尾。"""
+        """同一数据快照按分段缓存全榜，默认隐藏城邦事件选项，无样本海克斯排在末尾。"""
         band = self.repo.band if band is None else band
         bundle = self.repo.bundle
         if bundle is not self._global_source:
@@ -137,7 +138,8 @@ class Recommender:
         term = query.strip().casefold()
         return [
             row for row in self._global_cache[band]
-            if (rarity is None or row.rarity == rarity)
+            if (include_event_choices or not bundle.augments[row.augment_id].is_event_choice)
+            and (rarity is None or row.rarity == rarity)
             and (not term or term in row.name.casefold() or term in str(row.augment_id))
         ]
 

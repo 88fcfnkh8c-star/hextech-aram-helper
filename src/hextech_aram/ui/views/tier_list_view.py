@@ -388,7 +388,7 @@ class TierListView(QWidget):
         heading.addStretch()
         heading.addWidget(label("平滑胜率 / 梯队", 11, MUTED))
         self.details.addLayout(heading)
-        stats = repo.get_hero_augments(hid)
+        stats = repo.get_normal_hero_augments(hid)
         ranked = c.recommender.recommend_augments(
             hid, (s.augment_id for s in stats if s.games), strategy=c.settings.strategy)
         grid = QGridLayout()

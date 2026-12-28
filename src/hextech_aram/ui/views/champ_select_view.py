@@ -101,7 +101,7 @@ class ChampSelectView(QWidget):
         build.addWidget(skills, 1)
         layout.addLayout(build)
 
-        stats = repo.get_hero_augments(hero_id)
+        stats = repo.get_normal_hero_augments(hero_id)
         best = c.recommender.recommend_augments(
             hero_id, (e.augment_id for e in stats if e.games), strategy=c.settings.strategy,
         )[:3]

@@ -17,6 +17,7 @@ from hextech_aram.config import (
     APP_VERSION, DEFAULT_CARD_TITLE_REGIONS, DEFAULT_OCR_REGIONS, DEFAULT_UPDATE_SOURCE,
     HUD_CHOICES, HUD_SWITCHES, VISIBILITY_SETTINGS, AppSettings,
 )
+from hextech_aram.models import ChampSelectState, LiveMatchState, LivePlayerState
 from hextech_aram.monitor import MatchSnapshot, window_tracker
 from hextech_aram.monitor.window_tracker import WindowRect
 from hextech_aram.ui import hud_monitor
@@ -249,7 +250,9 @@ def test_search_rankings_filters_and_top_ten(window, app):
     assert ranks.detail_panel.isVisible() and ranks.simulate_button.isEnabled()
     ranks.back_button.click()
     ranks.augment_button.click()
-    assert ranks.table.rowCount() == 238
+    assert ranks.table.rowCount() == 234
+    ids = {ranks.table.item(i, 0).data(Qt.UserRole) for i in range(ranks.table.rowCount())}
+    assert ids == w.controller.repo.bundle.augments.keys() - {3170, 3171, 3172, 3173}
     stats = w.controller.recommender.list_global_augments()
     chosen = next(s for s in stats if len(s.top_heroes) == 10)
     ranks.rarity_combo.setCurrentIndex(ranks.rarity_combo.findData(chosen.rarity))
@@ -274,6 +277,70 @@ def test_search_rankings_filters_and_top_ten(window, app):
     query.setText(chosen.name)
     QTest.keyClick(query, Qt.Key_Return)
     assert ranks.selected_id == chosen.augment_id and ranks.detail_panel.isVisible()
+
+
+@pytest.fixture
+def event_hero(window, monkeypatch, event_gold_rows):
+    # HUD 预览固定取分段第一名。切换分段前注入高胜率城邦卡，让首页也按这组样本计算。
+    c = window.controller
+    hero = c.repo.list_heroes("high")[0].hero_id
+    monkeypatch.setitem(c.repo.bundle.bands["high"].hero_augments, hero, event_gold_rows(hero))
+    c.set_band("high")
+    return hero
+
+
+def _visible_augment_ids(panel):
+    return [icon.ident for icon in panel.findChildren(IconLabel) if icon.isVisible() and icon.kind == "augment"]
+
+
+def test_home_and_hero_rankings_exclude_event_choices(window, event_hero, app):
+    app.processEvents()
+    leaders = _visible_augment_ids(window.match_view.idle)
+    assert len(leaders) == 5 and {3170, 3171, 3172, 3173}.isdisjoint(leaders)
+    window.navigate(1)
+    window.tier_view.show_hero(event_hero)
+    app.processEvents()
+    assert _visible_augment_ids(window.tier_view.detail_panel) == [1002, 1005, 1013]
+
+
+def test_event_choices_are_hidden_from_search_but_render_after_ocr(window, app):
+    c, view = window.controller, window.match_view
+    field = view.picker_view.inputs[0]
+    for name in ("重型", "力量", "鞭挞", "厄运"):
+        view.search.setText(name)
+        assert f"黄金    {name}" not in view.options.stringList()
+        field.setText(name)
+        field.textEdited.emit(name)
+        assert name not in field.options.stringList() and not c.candidate_ids
+
+    matches = c.matcher.match_card_texts(["力量", "鞭挞", "厄运"])
+    c.set_candidate_matches(matches, origin="f8")
+    app.processEvents()
+    assert c.card_slots == (3171, 3172, 3173)
+    assert set(_visible_augment_ids(view.picker_view)) == {3171, 3172, 3173}
+
+
+def test_champ_select_and_live_rankings_exclude_event_choices(window, event_hero, app):
+    c = window.controller
+    c.set_demo(True)
+    c._apply_snapshot(MatchSnapshot("ChampSelect", champ_select=ChampSelectState(hero_id=event_hero)))
+    app.processEvents()
+    chips = [w.text() for w in window.match_view.champ_view.findChildren(QLabel)
+             if w.isVisible() and w.toolTip().startswith("优选海克斯")]
+    assert chips == [c.repo.get_augment(aid).name for aid in (1002, 1005, 1013)]
+    c._apply_snapshot(MatchSnapshot("InProgress", live_match=LiveMatchState(LivePlayerState(event_hero))))
+    app.processEvents()
+    assert _visible_augment_ids(window.match_view.live_view.top_augments) == [1002, 1005, 1013, 1020]
+
+
+def test_hud_preview_excludes_event_choices(window, event_hero, monkeypatch):
+    monitor = window.hud_monitor
+    update = Mock()
+    monkeypatch.setattr(monitor.hud, "update_cards", update)
+    monitor.preview_hud(WindowRect(0, 0, 1280, 720))
+    _, cards, pool = update.call_args.args
+    assert [rec.augment_id for rec in pool] == [1002, 1005, 1013, 1020]
+    assert len(cards) == 3 and {card.augment_id for card in cards} <= {1002, 1005, 1013, 1020}
 
 
 def test_settings_dialog_persists_hud_visibility_shortcuts_and_sources(window, app, monkeypatch):

@@ -76,6 +76,8 @@ class AugmentMeta:
     summary: str
     description: str
     tooltip: str
+    api_name: str = ""
+    is_event_choice: bool = False
 
 
 @dataclass(frozen=True, slots=True)

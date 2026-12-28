@@ -27,6 +27,8 @@ class AugmentInfo:
     summary: str
     description: str
     tooltip: str
+    api_name: str = ""
+    is_event_choice: bool = False
 
 
 def parse_champions(payload: dict[str, Any], version: str) -> dict[int, ChampionInfo]:
@@ -61,6 +63,7 @@ def _augment_icon(path: str | None) -> str:
 
 
 _SPELL_KEYS = {f"spell{index}keybind": key for index, key in enumerate("QWER", 1)}
+_PENTAKILL_SKILLS = {f"GoH_PentakillAug_{key}".casefold(): key for key in "QWER"}
 _KEYWORDS = {"Item_Keyword_OnHit": "攻击特效", "Item_Grievous_Wounds": "重伤"}
 
 
@@ -117,6 +120,12 @@ def parse_augments(
     result = {}
     for aug_id in by_id.keys() | names.keys():
         row = by_id.get(aug_id, {})
+        api_name = row.get("augmentNameId")
+        if not isinstance(api_name, str):
+            api_name = ""
+        api_key = api_name.casefold()
+        # 五杀乐队等城邦选项在静态表中也可能被标为 kGold。
+        is_event_choice = api_key.startswith("goh") or row.get("rarity") == "kEventChoice"
         cherry_name = row.get("nameTRA") or ""
         name = names.get(aug_id) or cherry_name
         effect = by_name.get(name) or by_name.get(cherry_name, {})
@@ -128,13 +137,21 @@ def parse_augments(
             r"\{\{\s*Cherry_\w+_Summary\s*\}\}", lambda _: description, effect.get("tooltip") or "",
         )
         tooltip = clean_description(tooltip_text, values)
+        description = description or tooltip or summary
+        if not description and (skill := _PENTAKILL_SKILLS.get(api_key)):
+            description = (
+                f"强化你的 {skill} 技能，+20 技能急速、+10% 额外伤害与治疗/护盾效果。"
+                "五杀乐队主题局专属强化，非普通海克斯池。"
+            )
         result[aug_id] = AugmentInfo(
             name=name,
             small_icon_url=_augment_icon(row.get("augmentSmallIconPath")),
             large_icon_url=_augment_icon(row.get("augmentLargeIconPath")),
             tags=tuple(row.get("augmentDisplayTags") or ()),
             summary=summary,
-            description=description or tooltip or summary,
+            description=description,
             tooltip=tooltip,
+            api_name=api_name,
+            is_event_choice=is_event_choice,
         )
     return result

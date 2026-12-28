@@ -102,8 +102,9 @@ class HudMonitor(QObject):
         c = self.controller
         # 从当前分段的真实样本中选高、中、低三张。独立种子不消耗演练的随机序列。
         hero = c.repo.list_heroes()[0].hero_id
+        stats = c.repo.get_normal_hero_augments(hero)
         pool = c.recommender.recommend_augments(
-            hero, [row.augment_id for row in c.repo.get_hero_augments(hero)], strategy=c.settings.strategy)
+            hero, (s.augment_id for s in stats), strategy=c.settings.strategy)
         sample = pool
         if len(pool) >= 3:
             middle = min(pool[1:-1], key=lambda r: (r.action_label != "可选", bool(r.linked_items),

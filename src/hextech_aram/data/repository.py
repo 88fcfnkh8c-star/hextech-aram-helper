@@ -105,6 +105,11 @@ class DataRepository:
         rows = self._stats(band).hero_augments.get(int(hero_id), [])
         return sorted(rows, key=attrgetter("games"), reverse=True)
 
+    def get_normal_hero_augments(self, hero_id: int, band: Band | None = None) -> list[HeroAugmentStat]:
+        """普通池用于优选榜、演练和预览。实战指定候选仍查完整统计。"""
+        return [row for row in self.get_hero_augments(hero_id, band)
+                if not self.bundle.augments[row.augment_id].is_event_choice]
+
     def get_core_builds(self, hero_id: int) -> list[CoreBuild]:
         return list(self.bundle.core_builds.get(int(hero_id), []))
 

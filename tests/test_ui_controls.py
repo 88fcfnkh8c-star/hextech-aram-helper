@@ -181,7 +181,7 @@ def test_live_top_augments_follow_rankings_and_yield_to_choices(controller, app,
         labels = [widget for widget in panel.findChildren(QLabel) if widget.isVisible()]
         texts = {widget.text() for widget in labels}
         assert {"本英雄优选海克斯 Top 4", "平滑胜率"} <= texts
-        stats = c.repo.get_hero_augments(c.hero_id)
+        stats = c.repo.get_normal_hero_augments(c.hero_id)
         expected = c.recommender.recommend_augments(
             c.hero_id, [s.augment_id for s in stats if s.games], c.picked_ids, strategy=c.settings.strategy,
         )[:4]

@@ -354,7 +354,7 @@ class LiveMatchView(QWidget):
             return
         self._top_key = key
         clear_layout(self.top_rows)
-        stats = c.repo.get_hero_augments(c.hero_id)
+        stats = c.repo.get_normal_hero_augments(c.hero_id)
         best = c.recommender.recommend_augments(
             c.hero_id, (s.augment_id for s in stats if s.games), c.picked_ids, strategy=c.settings.strategy,
         )[:4]

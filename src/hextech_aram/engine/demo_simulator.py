@@ -66,7 +66,7 @@ class DemoSimulator:
         hero = self.repo.get_hero(hero_id)
         if not hero:
             raise ValueError("当前分段暂无该英雄的海克斯统计")
-        available = [s for s in self.repo.get_hero_augments(hero_id)
+        available = [s for s in self.repo.get_normal_hero_augments(hero_id)
                      if s.games and s.augment_id not in excluded]
         if rarity in (None, "随机", "random"):
             options = [key for key in _RARITIES.values()
@@ -115,7 +115,7 @@ class DemoSimulator:
             pool.remove(hero)
 
         def player(hid: int, index: int) -> LivePlayerState:
-            picked = tuple(a.augment_id for a in self.repo.get_hero_augments(hid)[:2])
+            picked = tuple(a.augment_id for a in self.repo.get_normal_hero_augments(hid)[:2])
             if index == 0 and augment_ids:
                 picked = tuple(dict.fromkeys(augment_ids))
             if not index:
