@@ -100,7 +100,8 @@ def test_untracked_cards_keep_overlay_in_offer_mode_with_no_fake_confirmation(hu
         panel = labels[slot.name].parentWidget()
         if slot.known_untracked:
             assert not panel.findChildren(QPushButton)
-            assert {"？神秘卡", MYSTERY_NOTE} <= {w.text() for w in panel.findChildren(QLabel)}
+            assert {"神秘卡", MYSTERY_NOTE} <= {w.text() for w in panel.findChildren(QLabel)}
+            assert panel.findChild(QLabel, "actionIcon").property("kind") == "mystery"
             assert labels[slot.name].x() - labels[side].geometry().right() - 1 == 5
     # 三个 ID 均为空时，名称变化也应触发浮窗刷新。
     slots[0] = AugmentMatch(None, 1., True, "新补充卡")
@@ -129,7 +130,7 @@ def test_overlay_only_scrolls_while_avoiding_cards_at_reduced_height(hud, monkey
         assert not bar.isVisible() and not bar.maximum()
         assert scroll.height() == overlay._body_height == max(
             body.heightForWidth(scroll.width()), body.sizeHint().height(), body.minimumSizeHint().height())
-        badges = [w for w in body.findChildren(QLabel) if w.text() == "？神秘卡" and w.isVisible()]
+        badges = [w for w in body.findChildren(QLabel) if w.text() == "神秘卡" and w.isVisible()]
         assert len(badges) == 3
         for label in (overlay.percent, *badges):
             assert label.width() >= label.sizeHint().width()

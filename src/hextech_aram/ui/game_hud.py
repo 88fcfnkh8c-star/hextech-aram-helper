@@ -15,12 +15,14 @@ from ..config import DEFAULT_CARD_TITLE_REGIONS, DEFAULT_OCR_REGIONS, OcrRegion
 from ..models import AugmentRecommendation, DetectedHudCard
 from ..monitor.window_tracker import WindowRect
 from ..ocr.augment_matcher import HIGH_CONFIDENCE
-from ..ocr.game_scanner import title_regions_for
-from .augment_copy import MYSTERY_BADGE, action_key, action_text, hud_mood, hud_placeholder, tier_text
+from ..ocr.game_scanner import card_regions_for, probe_regions_for, title_regions_for
+from .augment_copy import MYSTERY_BADGE, action_icon, action_key, action_text, hud_mood, hud_placeholder, tier_text
+from .build_routes import route_items
+from .cute_icons import paint_cute_icon
 from .theme import BAND_NAMES, CYAN, GOLD, MUTED, PURPLE, RED, TEXT, TIER_COLORS, display_hero
 
 _DOCK_GAP = 2
-_TAG_HEIGHT, _TAG_GAP = 66, 6
+_TAG_HEIGHT, _TAG_GAP = 68, 6
 _DRAWER_WIDTH, _DRAWER_INSET = 308, 12
 _TITLE_CENTER_Y = .400  # 1440p 标题实际中心 576px，略低于默认裁框中心。
 _REROLL_TOP, _REROLL_BOTTOM = .675, .713
@@ -66,7 +68,7 @@ def _free_regions(bounds: QRect, blocked: list[QRect]):
                 yield QRect(left, top, right - left + 1, bounds.bottom() - top + 1)
 
 
-def _anchor_screen(rect: WindowRect, x: int, y: int, dx: float, dy: float) -> tuple[QPoint, float]:
+def _anchor_screen(rect: WindowRect, x: int, y: int, dx: float = 0, dy: float = 0) -> tuple[QPoint, float]:
     # 物理锚点到小窗中心的距离以逻辑像素给出。锚点靠近拼接边时，中心可能落在另一屏。
     def at_center(dpr):
         return _screen_for(WindowRect(x + round(dx * dpr), y + round(dy * dpr), 1, 1))
@@ -74,9 +76,30 @@ def _anchor_screen(rect: WindowRect, x: int, y: int, dx: float, dy: float) -> tu
     screen = at_center(1) or _screen_for(rect)
     if screen is None:
         return QPoint(), 1.
-    if screen.devicePixelRatio() != 1:
+    if (dx or dy) and screen.devicePixelRatio() != 1:
         screen = at_center(screen.devicePixelRatio()) or screen
     return screen.geometry().topLeft(), screen.devicePixelRatio()
+
+
+def _footer_box(rect: WindowRect, center: int, footer: int, max_width: int, max_height: int, gap: int):
+    """卡底没有外间距。按安全区裁切后，用贴片的实际物理中心选屏。"""
+    def fit(dpr):
+        available = min(max_width, gap - round(_TAG_GAP * dpr))
+        width = round(min(232, int(available / dpr)) * dpr)
+        height = min(round(_TAG_HEIGHT * dpr), max_height)
+        box = QRect(0, 0, width, height)
+        box.moveCenter(QPoint(center, 0))
+        box.moveBottom(footer)
+        return box
+
+    box = fit(1.)
+    point = box.center()
+    origin, dpr = _anchor_screen(rect, point.x(), point.y())
+    if dpr != 1:
+        box = fit(dpr)
+        if box.center() != point:
+            origin, dpr = _anchor_screen(rect, box.center().x(), box.center().y())
+    return box, origin, dpr
 
 
 def _desktop_area(rect: WindowRect) -> tuple[QRect, QRect]:
@@ -185,30 +208,27 @@ class _Panel(QWidget):
             self.show()
         return ensure_topmost(self)
 
-    def _text(self, p, rect, text, size, color, *, bold=True, align=Qt.AlignLeft, outline=True):
+    def _text(self, p, rect, text, size, color, *, bold=True, align=Qt.AlignLeft, backdrop=True):
         font = p.font()
         font.setPixelSize(size)
         font.setBold(bold)
         p.setFont(font)
         text = p.fontMetrics().elidedText(text, Qt.ElideRight, rect.width())
         flags = align | Qt.AlignVCenter
-        if outline and self.mode == "transparent":
-            self._transparent_text(p, rect, flags, text, color)
-        else:
-            p.setPen(QColor(color))
-            p.drawText(rect, flags, text)
-
-    def _transparent_text(self, p, rect, flags, text, color):
-        metrics = p.fontMetrics()
-        bounds = metrics.boundingRect(rect, flags, text)
-        path = QPainterPath()
-        path.addText(QPointF(bounds.left(), bounds.top() + metrics.ascent()), p.font(), text)
-        p.strokePath(path, QPen(_tint(color, 55), 5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.strokePath(path, QPen(QColor("#010815"), 2.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.fillPath(path, QColor(color))
+        if backdrop and self.mode == "transparent":
+            # 抽屉仅在文字后铺底，保留其余透明区。贴片已有整块雾面底衬。
+            if not self.frosted:
+                bounds = p.fontMetrics().boundingRect(rect, flags, text)
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(6, 17, 33, 188))
+                p.drawRoundedRect(QRectF(bounds).adjusted(-3, -1, 3, 1), 5, 5)
+            p.setPen(QColor(1, 7, 17, 190))
+            p.drawText(rect.translated(0, 1), flags, text)
+        p.setPen(QColor(color))
+        p.drawText(rect, flags, text)
 
     def _pill(self, p, rect, text, color, size=12):
-        if self.mode != "transparent":
+        if self.mode != "transparent" or self.frosted:
             p.setPen(QPen(_tint(color, 118), 1))
             p.setBrush(_tint(color, 35))
             p.drawRoundedRect(QRectF(rect).adjusted(.5, .5, -.5, -.5), 9, 9)
@@ -229,8 +249,8 @@ class _Panel(QWidget):
                 p.drawRoundedRect(frame, 10, 10)
             elif self.frosted:
                 # 与流光共用圆角边界，先画雾面再覆盖顶部 3px，避免边沿留缝。
-                p.setPen(QPen(QColor(159, 196, 230, 74), 1))
-                p.setBrush(QColor(3, 15, 34, 112))
+                p.setPen(QPen(_tint(self.accent, 102), 1))
+                p.setBrush(QColor(6, 17, 33, 188))
                 p.drawRoundedRect(frame, 10, 10)
 
             edge = QLinearGradient(frame.topLeft(), frame.topRight())
@@ -247,7 +267,8 @@ class _Panel(QWidget):
             self._paint_content(p)
 
 
-_ACTION_COLORS = {"首选": "#FFD581", "可选": CYAN, "建议重随": "#FF789B"}
+_ACTION_COLORS = {"best": "#FFD581", "pick": CYAN, "reroll": "#FF789B", "mystery": "#D8BDFF"}
+_MYSTERY_HINT = "暂无统计 · 先当盲盒瞅瞅~"
 
 
 class _CardTagPanel(_Panel):
@@ -256,138 +277,90 @@ class _CardTagPanel(_Panel):
     def set_card(self, rec, name, *, known_untracked=False):
         self.name = name if rec or known_untracked else ""
         self.rec = rec
-        action = action_key(rec)
-        self.action = action_text(rec)
-        self.accent = _ACTION_COLORS.get(action, MUTED)
+        action = MYSTERY_BADGE if known_untracked else action_key(rec)
+        self.action = MYSTERY_BADGE if known_untracked else action_text(rec)
+        self.icon_kind = action_icon(rec)
+        self.accent = _ACTION_COLORS[self.icon_kind] if rec or known_untracked else MUTED
         item = rec.linked_items[0].name if rec and rec.linked_items else ""
-        self.item_name = item.strip() if isinstance(item, str) else ""
-        self.link = f"联动·{self.item_name}" if self.item_name else ""
+        self.link = f"联动·{item.strip()}" if isinstance(item, str) and item.strip() else ""
         if rec and rec.games:
             self.tier = tier_text(rec)
             self.rate = f"{rec.smoothed_win_rate:.1%}"
             self.delta = "0.0%" if abs(rec.delta_win_rate) < .0005 else f"{rec.delta_win_rate:+.1%}"
             self.rows = ((f"{action} {self.tier} {self.rate} {self.delta} {name}", self.accent),)
+            games = f"{rec.games / 10000:.1f}万" if rec.games >= 10000 else str(rec.games)
+            self.context = self.link or f"· {games}场"
         else:
-            if known_untracked:
-                self.action = action = MYSTERY_BADGE
             self.rows = ((action, MUTED),)
             if self.name:
-                self.rows += ((self.name, TEXT),)
+                self.rows += ((self.name, TEXT), (_MYSTERY_HINT, MUTED))
         if self.link:
             self.rows += ((self.link, GOLD),)
 
-    def _transparent_text(self, p, rect, flags, text, color):
-        # 让 Qt 直接栅格化小字，保留汉字笔画之间的空隙。仅在下方落影一像素。
-        p.setPen(QColor(1, 7, 17, 190))
-        p.drawText(rect.translated(0, 1), flags, text)
-        p.setPen(QColor(TEXT if color == MUTED else color).lighter(133))
-        p.drawText(rect, flags, text)
-
-    def _caption(self, p, rect, text, size, color, align=Qt.AlignHCenter):
-        """极窄时将长名称分两行显示，避免只露出半件装备。"""
-        font = p.font()
-        font.setBold(False)
-        font.setPixelSize(size)
-        metrics = QFontMetrics(font, p.device())
-        if metrics.horizontalAdvance(text) <= rect.width():
-            self._text(p, rect, text, size, color, bold=False, align=align)
-            return
-        split = len(text) // 2
-        lines = (text[:split].rstrip(), text[split:].lstrip())
-        if all(metrics.horizontalAdvance(line) <= rect.width() for line in lines):
-            height = rect.height() // 2
-            for i, line in enumerate(lines):
-                box = QRect(rect.x(), rect.y() + i * height, rect.width(), height)
-                self._text(p, box, line, size, color, bold=False, align=Qt.AlignHCenter)
-
     def _paint_content(self, p):
-        w, rec = self.width(), self.rec
-        if not rec or not rec.games:
-            if self.link or self.name:
-                self._text(p, QRect(6, 8, w - 12, 23), self.action, 14, MUTED, align=Qt.AlignHCenter)
-                self._caption(p, QRect(6, 31, w - 12, 34), self.link or self.name, 11 if self.link else 13,
-                              GOLD if self.link else TEXT)
-            else:
-                self._text(p, self.rect(), hud_placeholder(rec), 14, MUTED, align=Qt.AlignHCenter)
+        # 高缩放小屏的卡底不足 68 逻辑像素。整组等比缩放，保持数字和图标的比例。
+        scale = min(1., self.height() / _TAG_HEIGHT, self.width() / 110)
+        p.translate(0, (self.height() - _TAG_HEIGHT * scale) / 2)
+        p.scale(scale, scale)
+        w, rec = int(self.width() / scale), self.rec
+        margin = 9 if w >= 185 else 5 if w >= 128 else 4
+        available = w - 2 * margin
+        if not self.name and not (rec and rec.games):
+            self._text(p, QRect(0, 0, w, _TAG_HEIGHT), hud_placeholder(rec), 12, MUTED, align=Qt.AlignHCenter)
             return
 
-        font = p.font()
+        rated = bool(rec and rec.games)
+        icon_size = 18 if w >= 128 else 16
+        pill_width = 48 if w >= 128 else 42
+        left = margin if rated else (w - icon_size - 3 - pill_width) // 2
+        paint_cute_icon(p, QRect(left, 6, icon_size, icon_size), self.icon_kind)
+        self._pill(p, QRect(left + icon_size + 3, 6, pill_width, 18), self.action, self.accent, 11)
+        if not rated:
+            self._text(p, QRect(margin, 25, available, 22), self.name, 12, TEXT, align=Qt.AlignHCenter)
+            self._text(p, QRect(margin, 47, available, 18), _MYSTERY_HINT, 11 if w >= 148 else 10,
+                       MUTED, bold=False, align=Qt.AlignHCenter)
+            return
+
+        tier_width = 44 if w >= 128 else 36
+        self._pill(p, QRect(w - margin - tier_width, 6, tier_width, 18),
+                   self.tier, TIER_COLORS.get(rec.tier, TEXT), 11)
 
         def advance(text, size, bold=True):
+            font = p.font()
             font.setBold(bold)
             font.setPixelSize(size)
-            return QFontMetrics(font, p.device()).horizontalAdvance(text)
+            return QFontMetrics(font, p.device()).horizontalAdvance(text) + 2
 
-        if w < 138:
-            left, gap, pill_width, tier_width, action_size, tier_size = 3, 2, 50, 32, 11, 11
-        elif w < 160:
-            left, gap, pill_width, tier_width, action_size, tier_size = 5, 3, 54, 35, 12, 11
-        elif w < 190:
-            left, gap, pill_width, tier_width, action_size, tier_size = 5, 3, 64, 46, 13, 12
-        else:
-            left, gap, pill_width, tier_width, action_size, tier_size = 9, 4, 70, 56, 13, 12
-        available = w - 2 * left
-        middle = available - pill_width - tier_width - 2 * gap
-        # 用两位数涨幅、五个全角字选择字号，避免三张贴片因涨幅不同而忽大忽小。
-        for rate_size, delta_size, name_size in ((23, 14, 13), (20, 13, 12), (18, 12, 12), (16, 11, 11)):
-            rate_width = advance(self.rate, rate_size)
-            delta_width = advance(self.delta, delta_size)
-            spare = available - rate_width - 2 * gap
-            if spare >= max(delta_width, advance("+88.8%", delta_size)) + 5 * name_size:
-                break
-        spare -= delta_width
-        title, color = self.name, MUTED
-        hint, hint_color = hud_mood(rec), MUTED
-        if rec.linked_items:
-            hint, hint_color = "联动装", GOLD
-            if self.item_name:
-                name_size, color = 11, GOLD
-                if (advance(hint, 11, False) > middle or
-                        (advance(self.link, 11, False) <= spare and advance(self.name, 11, False) <= middle)):
-                    title, hint, hint_color = self.link, self.name, TEXT
-                else:
-                    title = self.item_name
-
-        # 窄卡和长名称独占第三行，优先保住完整的动作、梯队和胜率数据。
-        if name_size > 11 and advance(title, name_size, False) > spare:
-            name_size = 11
-        title_width = advance(title, name_size, False)
-        stacked = title_width > spare
-        if title_width > available:
-            name_size = 10
-        if not stacked:
-            top, pill_height = 8, 23
-            x, y, height = left, 32, 30
-            name_rect = QRect(w - left - spare, y, spare, height)
-        else:
-            sizes = ((13, 10), (10, 10))
-            if advance(title, name_size, False) > available:
-                top, pill_height = 4, 16
-                y, height = 20, 17
-                name_rect = QRect(left, 37, available, 26)
-            else:
-                top, pill_height = 5, 19
-                y, height = 25, 21
-                name_rect = QRect(left, 47, available, 16)
-                sizes = ((16, 12), (14, 11), *sizes)
-            for rate_size, delta_size in sizes:
-                rate_width = advance(self.rate, rate_size)
-                delta_width = advance(self.delta, delta_size)
-                if rate_width + gap + delta_width <= available:
-                    break
-            x = (w - rate_width - gap - delta_width) // 2
-
-        pill = QRect(left, top, pill_width, pill_height)
-        tier = QRect(w - tier_width - left, top, tier_width, pill_height)
-        self._pill(p, pill, self.action, self.accent, action_size)
-        self._pill(p, tier, self.tier, TIER_COLORS.get(rec.tier, TEXT), tier_size)
-        if hint and advance(hint, 11, False) <= middle:
-            self._text(p, QRect(left + pill_width + gap, top, middle, pill_height), hint, 11, hint_color,
-                       bold=False, align=Qt.AlignHCenter)
-        self._text(p, QRect(x, y, rate_width, height), self.rate, rate_size, TEXT)
-        self._text(p, QRect(x + rate_width + gap, y, delta_width, height), self.delta, delta_size,
+        rate_size = 15 if w >= 150 else 14 if w >= 128 else 13
+        delta_size = 12 if w >= 128 else 11
+        rate_width = advance(self.rate, rate_size)
+        delta_width = advance(self.delta, delta_size)
+        gap = 6 if w >= 185 else 4 if w >= 128 else 3
+        mood = hud_mood(rec)
+        mood_width = advance(mood, 11, False)
+        content = rate_width + gap + delta_width
+        show_mood = content + gap + mood_width <= available
+        if show_mood:
+            content += gap + mood_width
+        x = (w - content) // 2
+        self._text(p, QRect(x, 25, rate_width, 22), self.rate, rate_size, TEXT)
+        x += rate_width + gap
+        self._text(p, QRect(x, 25, delta_width, 22), self.delta, delta_size,
                    CYAN if rec.delta_win_rate >= 0 else RED)
-        self._caption(p, name_rect, title, name_size, color, Qt.AlignHCenter if stacked else Qt.AlignRight)
+        if show_mood:
+            self._text(p, QRect(x + delta_width + gap, 25, mood_width, 22), mood, 11, TEXT, bold=False)
+
+        # 第三行先保留卡名。长联动装备省略尾部，避免出现只有“联动·”的提示。
+        name_width = min(available, advance(self.name, 11, False))
+        ideal = advance(self.context, 11, False)
+        context_width = min(available - name_width - 4, ideal)
+        if context_width < (min(48, ideal) if self.link else ideal):
+            self._text(p, QRect(margin, 47, available, 18), self.name, 11, TEXT, bold=False, align=Qt.AlignHCenter)
+            return
+        x = (w - name_width - 4 - context_width) // 2
+        self._text(p, QRect(x, 47, name_width, 18), self.name, 11, TEXT, bold=False)
+        self._text(p, QRect(x + name_width + 4, 47, context_width, 18), self.context, 11,
+                   GOLD if self.link else MUTED, bold=False)
 
 
 def threat_tags(threats):
@@ -445,6 +418,7 @@ class _BuildPeekPanel(_Panel):
         self.names.clear()
         self.pixmaps.clear()
         self.rows = [("暂无核心出装数据", MUTED)]
+        self.route_text = ""
         self.panel_height = 58
         if not advice:
             return True
@@ -471,9 +445,21 @@ class _BuildPeekPanel(_Panel):
         self.note = next((r for r in advice.reasons[2:] if "可" in r),
                          "按敌方威胁调整后续装备" if not advice.next_item else "下一件  " + name(advice.next_item))
         self.rows = [(self.names["hero", hid] + "  " + self.profile, TEXT), (self.threats, CYAN)]
+        route = advice.routes[advice.selected_route_index] if advice.routes else None
+        if route:
+            self.route_text = f"方案 {route.index + 1}/{len(advice.routes)} · {route.label}"
+            if route.win_rate is not None:
+                self.route_text += f" {route.win_rate:.1%}"
+            self.rows.append((self.route_text, GOLD))
         if self.core:
-            self.rows.append(("核心  " + " → ".join(map(name, self.core)), TEXT))
-            self.rows.append(("下一件  " + name(advice.next_item) if advice.next_item else "核心装备已完成", GOLD))
+            core_names = route_items(repo, route) if route else " → ".join(map(name, self.core))
+            self.rows.append(("核心  " + core_names, TEXT))
+            if advice.blocked_items:
+                self.rows.append(("与已购互斥  " + " / ".join(map(name, advice.blocked_items)), RED))
+            if advice.next_item:
+                self.rows.append(("下一件  " + name(advice.next_item), GOLD))
+            elif not advice.blocked_items:
+                self.rows.append(("核心装备已完成", GOLD))
         else:
             self.rows.append(("暂无核心出装数据", MUTED))
         self._core_rows = self.rows.copy()
@@ -515,7 +501,7 @@ class _BuildPeekPanel(_Panel):
             p.setPen(Qt.NoPen)
             p.drawEllipse(frame)
             self._text(p, rect, self.names[kind, ident][:1], rect.width() // 2, color or GOLD,
-                       align=Qt.AlignHCenter)
+                       align=Qt.AlignHCenter, backdrop=False)
         p.setBrush(Qt.NoBrush)
         p.setPen(QPen(QColor(color or "#496789"), 1.5))
         p.drawRoundedRect(frame, radius, radius)
@@ -531,17 +517,22 @@ class _BuildPeekPanel(_Panel):
         self._text(p, QRect(56, 7, 122, 21), self.names["hero", hero], 15, TEXT)
         self._pill(p, QRect(179, 8, 117, 19), self.profile, GOLD, 11)
         self._text(p, QRect(56, 27, 242, 19), self.threats, 11, CYAN)
+        # 方案与核心三件共用原有高度，720p 紧凑模式同样保留方案和下一件标记。
+        if self.route_text:
+            self._text(p, QRect(12, 45, 284, 17), self.route_text, 12, GOLD, align=Qt.AlignHCenter)
         if not self.core:
             self._text(p, QRect(12, 54, 284, 54), "暂无核心出装数据", 13, MUTED, align=Qt.AlignHCenter)
         for index, ident in enumerate(self.core):
             x = 58 + index * 96
             completed = ident in self.advice.completed_items
             upcoming = ident == self.advice.next_item
-            color = CYAN if completed else GOLD if upcoming else None
-            self._icon(p, "item", ident, QRect(x - 19, 56, 38, 38), color)
+            blocked = ident in self.advice.blocked_items
+            color = CYAN if completed else GOLD if upcoming else RED if blocked else None
+            icon = QRect(x - 16, 64, 32, 32) if self.route_text else QRect(x - 19, 56, 38, 38)
+            self._icon(p, "item", ident, icon, color)
             self._text(p, QRect(x - 46, 97, 92, 19), self.names["item", ident], 11, color or TEXT,
                        align=Qt.AlignHCenter)
-            if completed or upcoming:
+            if completed or upcoming or blocked:
                 rect = QRect(x + 9, 78, 16, 16) if completed else QRect(x - 5, 79, 42, 16)
                 p.setPen(Qt.NoPen)
                 p.setBrush(QColor(color))
@@ -550,7 +541,8 @@ class _BuildPeekPanel(_Panel):
                     p.setPen(QPen(QColor("#07101E"), 2, Qt.SolidLine, Qt.RoundCap))
                     p.drawPolyline([QPointF(x + 13, 86), QPointF(x + 16, 89), QPointF(x + 21, 83)])
                 else:
-                    self._text(p, rect, "下一件", 10, "#07101E", align=Qt.AlignHCenter, outline=False)
+                    self._text(p, rect, "互斥" if blocked else "下一件", 10, "#07101E",
+                               align=Qt.AlignHCenter, backdrop=False)
         if self.compact:
             return
         for row, (title, items, color) in enumerate(self.extra_rows):
@@ -571,6 +563,12 @@ class GameHud:
         self.drawer = _BuildPeekPanel(controller)
         self._client_edge = None
         self._reserved_boxes = []
+        self._peek_rect = None
+        controller.live_changed.connect(self._refresh_peek)
+
+    def _refresh_peek(self):
+        if self._peek_rect is not None and self.drawer.isVisible() and self.controller.build_advice:
+            self.peek(self._peek_rect, True)
 
     def visible_rects(self) -> tuple[WindowRect, ...]:
         """在 GUI 线程获取可盖住游戏的助手窗口，传给扫描线程的只有物理像素坐标。"""
@@ -599,6 +597,8 @@ class GameHud:
         slots = {card.slot_index: card for card in cards} if preview or settings.hud_overlay_enabled else {}
         titles = {card.slot_index: _title_rect(game, card.rect_ratio) for card in cards}
         self._reserved_boxes = list(titles.values())
+        frames = card_regions_for(rect.width, rect.height, DEFAULT_OCR_REGIONS)
+        probes = probe_regions_for(rect.width, rect.height, settings.card_title_regions)
         by_id = {rec.augment_id: rec for rec in recommendations}
         presented = True
         for i, label in enumerate(self.labels):
@@ -607,7 +607,7 @@ class GameHud:
                 continue
             title = titles[i]
             # OCR 字框比固定标题带窄得多，按行中心的偏移量同步移动整卡上下沿。
-            _, top, _, height = DEFAULT_OCR_REGIONS[i]
+            _, top, card_width, height = frames[i]
             _, band_y, _, band_h = DEFAULT_CARD_TITLE_REGIONS[i]
             _, line_y, _, line_h = slots[i].rect_ratio
             reference = band_y + band_h / 2 if line_h == band_h else _TITLE_CENTER_Y
@@ -618,24 +618,37 @@ class GameHud:
             center = title.center().x()
             gap = min((abs(t.center().x() - center) for j, t in titles.items() if i != j), default=game.width())
             limit = 2 * min(center - game.left() + 1, game.right() - center)
-            positions = {"above": (y, True), "inside_top": (y, False), "below": (bottom, False)}
+            footer = game.top() + round((top + height - .014 + shift) * game.height())
+            positions = {"inside_bottom": (footer, True), "above": (y, True),
+                         "inside_top": (y, False), "below": (bottom, False)}
             if settings.hud_label_position == "below":
                 # 常见分辨率下，卡底与重随骰子之间放不下整张贴片。
                 _, dpr = _anchor_screen(rect, center, bottom, 0, _TAG_GAP + _TAG_HEIGHT / 2)
                 if (_REROLL_TOP - top - height) * game.height() < (_TAG_HEIGHT + _TAG_GAP) * dpr:
                     positions["below"] = (game.top() + round((_REROLL_BOTTOM + shift) * game.height()), False)
-            # 自定义标题带可能紧靠窗口边缘，回退位置仍需避开所有 OCR 区域。
+            # 卡底模式只使用卡内安全区。其他模式可在自定义标题带靠近窗口边缘时回退。
+            in_footer = settings.hud_label_position == "inside_bottom"
+            candidates = [positions[settings.hud_label_position]]
+            if not in_footer:
+                candidates.extend(((title.top(), True), (title.bottom() + 1, False)))
             dy = _TAG_GAP + _TAG_HEIGHT / 2
-            for edge, above in (positions[settings.hud_label_position], (title.top(), True),
-                                (title.bottom() + 1, False)):
-                origin, dpr = _anchor_screen(rect, center, edge, 0, -dy if above else dy)
-                pad = round(_TAG_GAP * dpr)
-                width = min(round(240 * dpr), max(title.width(), round(208 * dpr)), gap - pad, limit)
-                if width < round(90 * dpr):
+            for edge, above in candidates:
+                if in_footer:
+                    # 卡底安全区随游戏缩放，独立于桌面 DPI。按 16:9 画幅约束超宽屏的内边距。
+                    inner = round(card_width * (1 - .018 / DEFAULT_OCR_REGIONS[i][2]) * game.width())
+                    # 对标题实测偏移和宽带探测都留出空间，另留两像素供 Qt 分数缩放取整。
+                    start = max(game.top() + round((.525 + shift) * game.height()),
+                                _title_rect(game, probes[i]).bottom())
+                    box, origin, dpr = _footer_box(rect, center, footer, min(inner, limit), footer - start - 2, gap)
+                else:
+                    origin, dpr = _anchor_screen(rect, center, edge, 0, -dy if above else dy)
+                    pad = round(_TAG_GAP * dpr)
+                    width = min(round(240 * dpr), max(title.width(), round(208 * dpr)), gap - pad, limit)
+                    box = QRect(0, 0, width, round(_TAG_HEIGHT * dpr))
+                    box.moveCenter(title.center())
+                    box.moveTop(edge - box.height() - pad if above else edge + pad)
+                if box.height() < 32 or box.width() < round(90 * box.height() / _TAG_HEIGHT):
                     continue
-                box = QRect(0, 0, width, round(_TAG_HEIGHT * dpr))
-                box.moveCenter(title.center())
-                box.moveTop(edge - box.height() - pad if above else edge + pad)
                 if game.contains(box) and not any(box.intersects(t) for t in titles.values()):
                     break
             else:
@@ -656,6 +669,7 @@ class GameHud:
 
     def peek(self, rect: WindowRect, visible: bool, *, preview_match=None):
         panel = self.drawer
+        self._peek_rect = rect if visible and preview_match is None else None
         if not visible:
             panel.hide()
             return

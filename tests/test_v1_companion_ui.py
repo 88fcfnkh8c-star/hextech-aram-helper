@@ -406,7 +406,7 @@ def test_hud_preview_action_badges_backgrounds_and_passthrough(window, app):
     w.settings_button.click()
     w.settings_view.preview_button.click()
     labels = monitor.hud.labels
-    assert [panel.action for panel in labels] == ["★ 闭眼冲", "✦ 不错哟", "↻ 快换掉"]
+    assert [panel.action for panel in labels] == ["闭眼冲", "不错哟", "快换掉"]
     assert len({panel.accent for panel in labels}) == 3
     assert all(panel.rate.endswith("%") and panel.tier for panel in labels)
     assert labels[0].delta.startswith("+") and labels[2].delta.startswith("-")
@@ -420,7 +420,7 @@ def test_hud_preview_action_badges_backgrounds_and_passthrough(window, app):
             assert panel.windowFlags() & Qt.WindowDoesNotAcceptFocus
             assert panel.testAttribute(Qt.WA_TransparentForMouseEvents) and panel.testAttribute(Qt.WA_ShowWithoutActivating)
             image = panel.grab().toImage()
-            expected = 112 if mode == "transparent" and panel in labels else alpha
+            expected = 188 if mode == "transparent" and panel in labels else alpha
             assert image.pixelColor(12, 4).alpha() == expected
             assert image.pixelColor(20, 1) != image.pixelColor(70, 1)
     monitor.preview_timer.timeout.emit()

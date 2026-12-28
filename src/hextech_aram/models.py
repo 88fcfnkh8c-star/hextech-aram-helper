@@ -281,6 +281,18 @@ class EnemyThreats:
 
 
 @dataclass(frozen=True, slots=True)
+class BuildRoute:
+    index: int
+    label: str
+    items: tuple[int, ...]
+    win_rate: float | None = None
+    pick_rate: float | None = None
+    games: int = 0
+    is_recommended: bool = False
+    ordered: bool = True
+
+
+@dataclass(frozen=True, slots=True)
 class BuildAdvice:
     hero_id: int
     core_items: tuple[int, ...]
@@ -291,6 +303,9 @@ class BuildAdvice:
     threats: EnemyThreats = EnemyThreats()
     threat_summary: str = ""
     spell_combo: SpellComboStat | None = None
+    routes: tuple[BuildRoute, ...] = ()
+    selected_route_index: int = 0
+    blocked_items: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

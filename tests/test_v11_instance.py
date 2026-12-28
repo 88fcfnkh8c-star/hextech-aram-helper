@@ -40,6 +40,7 @@ def test_second_launch_activates_tray_and_minimized_window(app, tmp_path, monkey
     controller = AppController(offline=True, settings_path=tmp_path / "settings.json",
                                db_path=tmp_path / "history.db", icon_dir=tmp_path / "icons")
     monkeypatch.setattr(controller, "_start_polling", lambda: None)
+    controller.set_close_action("tray")
     window = MainWindow(controller, register_hotkeys=False)
     first.activated.connect(window.open_main)
     monkeypatch.setattr(single_instance, "SingleInstance", lambda: SingleInstance(name))
@@ -199,6 +200,7 @@ def test_exit_releases_listener_before_nested_shutdown_loop(app, tmp_path, monke
         shutdown()
 
     monkeypatch.setattr(c, "shutdown", stop)
+    c.set_close_action("tray")
     window.show()
     window.close()
     assert instance._server.isListening()  # 隐藏到托盘仍可被唤醒

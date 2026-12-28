@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from sqlite3 import DatabaseError
 from time import monotonic
-from typing import Literal
+from typing import Literal, get_args
 
 import requests
 from PySide6.QtCore import QCoreApplication, QObject, QTimer, Signal
@@ -14,7 +14,7 @@ from PySide6.QtGui import QGuiApplication
 
 from ..config import (
     APP_DIR, DB_PATH, DEFAULT_CARD_TITLE_REGIONS, DEFAULT_OCR_REGIONS, FROZEN, ICON_CACHE_DIR,
-    SETTINGS_PATH, AppSettings, DataMirror,
+    SETTINGS_PATH, AppSettings, CloseAction, DataMirror,
     HUD_CHOICES, HUD_SWITCHES, UPDATE_CHECK_MINUTES_RANGE, VISIBILITY_SETTINGS, normalize_data_url,
     normalize_update_source, peek_key_code,
 )
@@ -22,6 +22,7 @@ from ..data.icons import IconCache
 from ..data.repository import DataRepository
 from ..data.sync_service import SyncService
 from ..engine import DemoSimulator, Recommender
+from ..models import BuildAdvice, BuildRoute, LiveMatchState, LivePlayerState
 from ..monitor import LcuClient, LiveClientMonitor, MatchOrchestrator, MatchSnapshot
 from ..monitor.window_tracker import (
     find_lol_game_window, is_assistant_foreground, is_game_foreground, is_usable_game_window,
@@ -157,6 +158,7 @@ class AppController(QObject):
         self.is_other_mode = False
         self.champ_select = self.live_match = self.last_record = None
         self.champ_advice = self.build_advice = None
+        self._pinned_route: BuildRoute | None = None
         self.picked_ids = ()
         self._consumed_offer = frozenset()
         self._store_offer((), None)
@@ -342,6 +344,7 @@ class AppController(QObject):
         if loading_changed:
             self._candidate_generation += 1
         if new_game or (phase_changed and phase in ("Lobby", "ChampSelect", "EndOfGame")):
+            self._pinned_route = None
             self._consumed_offer = frozenset()
             self.set_candidates(())
         elif loading_changed and self.candidate_origin not in (None, "manual"):
@@ -364,7 +367,7 @@ class AppController(QObject):
             self._rank()
         if select_changed or phase_changed:
             self._refresh_select()
-        if not changed and (live_changed or phase_changed or loading_changed
+        if not changed and (new_game or live_changed or phase_changed or loading_changed
                             or mode_changed or previous != self.last_record):
             self._refresh_live()
         if live and live.offered_augments and self.candidate_origin != "manual":
@@ -409,13 +412,38 @@ class AppController(QObject):
                              if self.champ_select else None)
         self.select_changed.emit()
 
+    @property
+    def selected_build_index(self) -> int | None:
+        return self._pinned_route.index if self._pinned_route else None
+
+    def recommend_current_build(self) -> BuildAdvice:
+        """按本局固定方案或自动推荐出装，尚无实战快照时预览当前英雄。"""
+        match = self.live_match or LiveMatchState(LivePlayerState(self.hero_id, augment_ids=self.picked_ids))
+        return self.recommender.recommend_live_build(match, route_index=self.selected_build_index)
+
     def _refresh_live(self):
         if self.live_match and self.live_match.player.augment_ids != self.picked_ids:
             player = replace(self.live_match.player, augment_ids=self.picked_ids)
             self.live_match = replace(self.live_match, player=player)
-        self.build_advice = (self.recommender.recommend_live_build(self.live_match)
-                             if self.live_match else None)
+        pinned = self._pinned_route
+        advice = self.recommend_current_build() if self.live_match or pinned else None
+        if pinned and advice:
+            # 同步或导入可能重排方案。按引擎过滤后的装备序列找回原方案，失效则恢复自动推荐。
+            self._pinned_route = next((r for r in advice.routes if r.items == pinned.items), None)
+            if self.live_match and self.selected_build_index != pinned.index:
+                advice = self.recommend_current_build()
+        self.build_advice = advice if self.live_match else None
         self.live_changed.emit()
+
+    def set_build_route(self, index: int | None):
+        """仅在本局固定选择。传入 None 恢复随装备及海克斯自动匹配。"""
+        route = None
+        if type(index) is int:
+            advice = self.build_advice or self.recommend_current_build()
+            route = next((r for r in advice.routes if r.index == index), None)
+        if self._pinned_route != route:
+            self._pinned_route = route
+            self._refresh_live()
 
     def _rank(self):
         if self.identity_unconfirmed or self.is_loading or not self.candidate_ids:
@@ -441,6 +469,7 @@ class AppController(QObject):
     def set_hero(self, hero_id):
         if hero_id and self.hero_id != hero_id:
             self.hero_id = hero_id
+            self._pinned_route = None
             self._consumed_offer = frozenset()
             self.set_candidates(())
             self.hero_changed.emit()
@@ -551,6 +580,7 @@ class AppController(QObject):
         if enabled == self.demo:
             return
         self._mode_generation += 1
+        self._pinned_route = None
         self.in_game = self._auto_hidden = False
         self.demo = enabled
         self._poll_timer.stop()
@@ -601,6 +631,7 @@ class AppController(QObject):
             self.notice.emit(str(exc))
             return
         self.set_candidates(())
+        self._pinned_route = None
         self._apply_snapshot(MatchSnapshot("InProgress", live_match=match,
                                            picked_augment_ids=match.player.augment_ids))
 
@@ -1134,7 +1165,17 @@ class AppController(QObject):
             self._save()
         return error
 
+    def set_close_action(self, action: CloseAction):
+        if action not in get_args(CloseAction):
+            raise ValueError(f"未知的关闭方式：{action}")
+        self.settings.close_action = action
+        self.settings.close_to_tray = action == "tray"
+        self._save()
+
     def set_visibility_preference(self, name: str, enabled: bool):
+        if name == "close_to_tray":
+            self.set_close_action("tray" if enabled else "exit")
+            return
         if name not in VISIBILITY_SETTINGS:
             raise ValueError(f"未知的窗口设置：{name}")
         if getattr(self.settings, name) != bool(enabled):

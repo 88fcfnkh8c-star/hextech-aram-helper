@@ -8,7 +8,9 @@ from ..engine import hero_tier
 from ..engine.recommender import all_reroll
 from ..monitor import window_tracker as tracker
 from ..ocr.game_scanner import probe_regions_for
-from .augment_copy import NO_SAMPLE, action_key, confirm_text, recognition_feedback, tier_text
+from .augment_copy import NO_SAMPLE, action_icon, action_key, confirm_text, recognition_feedback, tier_text
+from .cute_icons import cute_icon_label
+from .build_routes import route_switcher
 from .game_hud import _free_regions, _logical_box, _physical_box, _title_rect, ensure_topmost, threat_tags
 from .theme import (
     AMBER, BAND_NAMES, CYAN, GOLD, MUTED, RED, TEXT, TIER_COLORS, IconLabel, TitleBar, badge, button, card,
@@ -276,7 +278,7 @@ class OverlayWindow(QFrame):
         key = (c.phase, c.game_mode, c.connection_text, c.hero_id, c.repo.band, id(c.repo.bundle), c.recommendations,
                c.candidate_slots, c.identity_unconfirmed, c.is_loading,
                c.champ_select.hero_id if c.champ_select else None, c.champ_advice,
-               c.build_advice, c.picked_ids, c.last_record)
+               c.build_advice, c.selected_build_index, c.picked_ids, c.last_record)
         if self._last_content == key:
             return
         self._last_content = key
@@ -337,6 +339,7 @@ class OverlayWindow(QFrame):
             top.setSpacing(4)
             top.addWidget(IconLabel(c, "augment", rec.augment_id, 24, GOLD if preferred else None))
             top.addWidget(label(meta.name if meta else str(rec.augment_id), 13, TEXT, True, True), 1)
+            top.addWidget(cute_icon_label(action_icon(rec)))
             top.addWidget(augment_badge(rec))
             if rec.tier:
                 top.addWidget(badge(tier_text(rec), TIER_COLORS[rec.tier]))
@@ -403,6 +406,8 @@ class OverlayWindow(QFrame):
         title.addWidget(threats)
         row.addLayout(title, 1)
         self.content.addLayout(row)
+        if len(advice.routes) > 1:
+            self.content.addWidget(route_switcher(c, advice, compact=True))
         if not advice.core_items:
             self.content.addWidget(label("暂无核心出装数据", 12, MUTED))
         for ident in advice.core_items:
@@ -415,6 +420,8 @@ class OverlayWindow(QFrame):
                 row.addWidget(badge("下一件"))
             elif ident in advice.completed_items:
                 row.addWidget(badge("已完成", CYAN))
+            elif ident in advice.blocked_items:
+                row.addWidget(badge("与已购互斥", RED))
             self.content.addLayout(row)
         if advice.optional_items:
             row = QHBoxLayout()

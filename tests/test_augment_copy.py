@@ -7,7 +7,7 @@ import pytest
 
 from hextech_aram.models import AugmentRecommendation
 from hextech_aram.ui.augment_copy import (
-    action_text, card_comment, confirm_text, hud_mood, hud_placeholder, ocr_notice,
+    action_icon, action_text, card_comment, confirm_text, hud_mood, hud_placeholder, ocr_notice,
 )
 
 
@@ -16,20 +16,21 @@ REC = AugmentRecommendation(1, .54, smoothed_win_rate=.54, games=700, delta_win_
 
 
 @pytest.mark.parametrize("action,tier,delta,expected", [
-    ("首选", "S+", .049, "★ 闭眼冲"),
-    ("首选", "S", .58 - .53, "★ 闭眼冲"),
-    ("首选", "S", .04999, "★ 就选它"),
-    ("首选", "B", 0., "★ 就选它"),
-    ("可选", "S+", .06, "✦ 不错哟"),
-    ("可选", "A", .01, "✦ 不错哟"),
-    ("可选", "B", .00999, "✦ 稳稳拿"),
-    ("可选", "C", -.024, "✦ 稳稳拿"),
-    ("建议重随", "C", -.025, "↻ 快换掉"),
-    ("建议重随", "D", -.04, "↻ 快换掉"),
+    ("首选", "S+", .049, "闭眼冲"),
+    ("首选", "S", .58 - .53, "闭眼冲"),
+    ("首选", "S", .04999, "就选它"),
+    ("首选", "B", 0., "就选它"),
+    ("可选", "S+", .06, "不错哟"),
+    ("可选", "A", .01, "不错哟"),
+    ("可选", "B", .00999, "稳稳拿"),
+    ("可选", "C", -.024, "稳稳拿"),
+    ("建议重随", "C", -.025, "快换掉"),
+    ("建议重随", "D", -.04, "快换掉"),
 ])
 def test_badges_follow_action_even_if_first_in_ranking(action, tier, delta, expected):
     rec = replace(REC, action_label=action, tier=tier, delta_win_rate=delta)
     assert action_text(rec) == expected
+    assert action_icon(rec) == {"首选": "best", "可选": "pick", "建议重随": "reroll"}[action]
     assert confirm_text(rec) == ("就它啦" if action == "首选" else "选它")
     assert confirm_text(rec, overlay=True) == ("就它啦" if action == "首选" else "选这个")
     assert (rec.action_label, rec.tier, rec.delta_win_rate) == (action, tier, delta)
@@ -60,7 +61,8 @@ def test_links_never_hide_risk_or_create_a_rating():
     assert "快溜" in card_comment(replace(rec, action_label="建议重随"))
     missing = AugmentRecommendation(2, 0, action_label="暂无样本", linked_items=rec.linked_items)
     assert "盲盒" in card_comment(missing)
-    assert action_text(missing) == "？神秘卡" and hud_placeholder(missing) == "？神秘盲盒"
+    assert action_text(missing) == "神秘卡" and hud_placeholder(missing) == "？神秘盲盒"
+    assert action_icon(missing) == "mystery"
     assert action_text(None) == "…瞅瞅看" and hud_placeholder(None) == "…正在瞅卡"
 
 

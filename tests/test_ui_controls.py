@@ -246,7 +246,7 @@ def test_three_hotkeys_dispatch_persist_swap_and_rollback(controller, monkeypatc
     api.UnregisterHotKey.assert_has_calls([call(None, new[0]), call(None, new[1])], any_order=True)
     assert _dispatch(manager, second) == (True, 0) and hide.call_count == 3
     assert c.demo and AppSettings.load(c.settings_path) == c.settings == AppSettings(
-        demo_mode=False, ocr_hotkey="F10", overlay_hotkey="F8", hide_hotkey="F9")
+        demo_mode=False, ocr_hotkey="F10", overlay_hotkey="F8", hide_hotkey="F9", close_to_tray=False)
 
     api.RegisterHotKey.side_effect = None
     assert c.set_hotkeys("Alt+Q", "Ctrl+Shift+A", "Ctrl+H") == ""
@@ -276,7 +276,32 @@ def test_visibility_settings_and_three_way_conflict_validation(controller):
     c.set_visibility_preference("close_to_tray", False)
     assert AppSettings.load(c.settings_path) == AppSettings(
         demo_mode=False, hide_hotkey="Alt+H", hide_main_on_game_start=False,
-        show_overlay_on_game_start=True, restore_main_on_game_end=False, close_to_tray=False)
+        show_overlay_on_game_start=True, restore_main_on_game_end=False, close_to_tray=False, close_action="exit")
+
+
+def test_close_action_combo_and_legacy_switch_stay_in_sync(controller):
+    c = controller
+    view = SettingsView(c)
+    try:
+        combo = view.close_action_combo
+        assert combo.currentData() == "ask" and c.settings.close_to_tray
+        assert [(combo.itemData(i), combo.itemText(i)) for i in range(combo.count())] == [
+            ("ask", "每次关闭时询问"), ("tray", "最小化到系统托盘"), ("exit", "直接退出程序")]
+        # 即使布尔值未变化，旧接口也代表玩家明确指定了动作。
+        c.set_visibility_preference("close_to_tray", True)
+        assert combo.currentData() == "tray"
+        for action in ("exit", "tray", "ask"):
+            combo.setCurrentIndex(combo.findData(action))
+            saved = AppSettings.load(c.settings_path)
+            assert saved == c.settings and saved.close_action == action
+            assert saved.close_to_tray is (action == "tray")
+        c.set_visibility_preference("close_to_tray", False)
+        assert combo.currentData() == "exit"
+        with pytest.raises(ValueError):
+            c.set_close_action("invalid")
+        assert AppSettings.load(c.settings_path).close_action == c.settings.close_action == "exit"
+    finally:
+        view.close()
 
 
 def test_hud_controls_and_independent_legacy_ocr(controller):
@@ -286,6 +311,11 @@ def test_hud_controls_and_independent_legacy_ocr(controller):
     c.strategy_changed.connect(reranked)
     try:
         assert view.strategy.currentText() == "稳健上分"
+        position = view.hud_label_position
+        assert position.currentData() == "inside_bottom"
+        assert [(position.itemData(i), position.itemText(i)) for i in range(position.count())] == [
+            ("inside_bottom", "卡内空白处（推荐）"), ("above", "卡片上方"),
+            ("below", "卡片下方"), ("inside_top", "卡内顶部")]
         assert view.hud_auto_scan.isChecked() and not view.auto_ocr.isChecked()
         assert "关闭「后台自动扫卡」时生效" in view.auto_ocr.toolTip()
         for combo, value in ((view.strategy, "highroll"), (view.hud_label_position, "inside_top"),
@@ -300,7 +330,8 @@ def test_hud_controls_and_independent_legacy_ocr(controller):
         assert AppSettings.load(c.settings_path) == AppSettings(
             strategy="highroll", hud_auto_scan=False, hud_overlay_enabled=False,
             hud_label_position="inside_top", hud_background_mode="solid",
-            corner_trigger_enabled=False, corner_position="top_left", dock_to_client=False, auto_ocr=True)
+            corner_trigger_enabled=False, corner_position="top_left", dock_to_client=False, auto_ocr=True,
+            close_to_tray=False)
     finally:
         view.close()
 

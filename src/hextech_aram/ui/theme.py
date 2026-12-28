@@ -18,6 +18,7 @@ from ..config import ASSETS_DIR, BUNDLE_DIR
 from ..engine.recommender import REROLL_HINT
 from ..models import AugmentRecommendation, ChampSwapRecommendation
 from .augment_copy import MYSTERY_BADGE, MYSTERY_NOTE, action_key, action_text, card_comment
+from .cute_icons import cute_icon_label
 
 BG, PANEL, CARD, BORDER = "#060E1B", "#0B192D", "#0F1E36", "#263D5B"
 GOLD, CYAN, PURPLE, AMBER, RED = "#EDC47F", "#48DFD3", "#CD90FF", "#F6B958", "#FF7589"
@@ -33,7 +34,7 @@ _EFFECT_TAGS = {
 ROLES = {"Fighter": "战士", "Tank": "坦克", "Mage": "法师", "Assassin": "刺客",
          "Marksman": "射手", "Support": "辅助"}
 BAND_NAMES = {"all": "全体", "casual": "娱乐", "mid": "中分", "high": "前 5%"}
-CORE_BUILD_SOURCE = "AramHex 首套 · 优先前 5%，样本不足时用全体"
+CORE_BUILD_SOURCE = "AramHex · 优先前 5%，样本不足时用全体"
 PHASES = {"Disconnected": "待机", "Lobby": "游戏大厅", "ChampSelect": "英雄选择",
           "Augment": "海克斯三选一", "GameStart": "进入对局", "InProgress": "局内混战", "EndOfGame": "对局结算"}
 
@@ -218,7 +219,7 @@ def badge(text, color=GOLD):
 
 
 def augment_badge(rec: AugmentRecommendation) -> QLabel:
-    color = {"首选": GOLD, "可选": CYAN, "建议重随": RED}.get(action_key(rec), MUTED)
+    color = {"首选": GOLD, "可选": CYAN, "建议重随": RED}.get(action_key(rec), PURPLE)
     tag = badge(action_text(rec), color)
     tag.setToolTip("\n".join(rec.reasons))
     return tag
@@ -357,6 +358,7 @@ def mystery_card(slot: str, name: str):
     title.setSpacing(5)
     title.addWidget(label(slot, 12, MUTED, True))
     title.addWidget(label(name, 13, TEXT, True, wrap=True), 1)
+    title.addWidget(cute_icon_label("mystery"))
     title.addWidget(badge(MYSTERY_BADGE, PURPLE))
     box.addLayout(title)
     box.addWidget(label(MYSTERY_NOTE, 12, MUTED, wrap=True))

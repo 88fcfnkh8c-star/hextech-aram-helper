@@ -251,8 +251,10 @@ class Recommender:
             choices[0] = replace(best, is_best=True, action_label=action, reasons=reasons)
         return choices
 
-    def recommend_live_build(self, match: LiveMatchState, band: Band | None = None) -> BuildAdvice:
-        return build_advice(self.repo, match, band)
+    def recommend_live_build(
+        self, match: LiveMatchState, band: Band | None = None, *, route_index: int | None = None,
+    ) -> BuildAdvice:
+        return build_advice(self.repo, match, band, route_index=route_index)
 
 
 @cache
@@ -271,5 +273,7 @@ def recommend_augments(
     return _default_engine().recommend_augments(hero_id, candidate_ids, picked_ids, band, strategy)
 
 
-def recommend_live_build(match: LiveMatchState, band: Band | None = None) -> BuildAdvice:
-    return _default_engine().recommend_live_build(match, band)
+def recommend_live_build(
+    match: LiveMatchState, band: Band | None = None, *, route_index: int | None = None,
+) -> BuildAdvice:
+    return _default_engine().recommend_live_build(match, band, route_index=route_index)

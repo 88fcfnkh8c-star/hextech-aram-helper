@@ -9,7 +9,8 @@ from PySide6.QtWidgets import (
 from ...engine.recommender import all_reroll
 from ...models import AugmentRecommendation
 from ...ocr.augment_matcher import AugmentMatch, normalize_text
-from ..augment_copy import NO_SAMPLE, action_key, confirm_text, tier_text
+from ..augment_copy import NO_SAMPLE, action_icon, action_key, confirm_text, tier_text
+from ..cute_icons import cute_icon_label
 from ..theme import (
     BORDER, CYAN, GOLD, MUTED, RARITY_COLORS, RARITY_NAMES, RED, TEXT, TIER_COLORS, IconLabel,
     augment_badge, augment_comment, augment_effect, badge, button, card, clear_layout, display_hero,
@@ -284,6 +285,7 @@ class AugmentPickerView(QWidget):
             actions = title
         tag = augment_badge(rec)
         tag.setToolTip(detail)
+        actions.addWidget(cute_icon_label(action_icon(rec)))
         actions.addWidget(tag)
         if self._wide:
             actions.addStretch()

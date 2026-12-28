@@ -3,7 +3,7 @@
 from ..models import AugmentRecommendation
 
 NO_SAMPLE = "本分段暂无数据"
-MYSTERY_BADGE = "？神秘卡"
+MYSTERY_BADGE = "神秘卡"
 MYSTERY_NOTE = "卡名认出来啦，暂无统计，先当盲盒瞅瞅~"
 
 
@@ -20,15 +20,19 @@ def _jackpot(rec: AugmentRecommendation) -> bool:
     return rec.tier == "S+" or round(rec.delta_win_rate, 10) >= .05
 
 
+def action_icon(rec: AugmentRecommendation | None) -> str:
+    return {"首选": "best", "可选": "pick", "建议重随": "reroll"}.get(action_key(rec), "mystery")
+
+
 def action_text(rec: AugmentRecommendation | None) -> str:
     action = action_key(rec)
     if rec is None:
         return "…瞅瞅看"
     if action == "首选":
-        return "★ 闭眼冲" if _jackpot(rec) else "★ 就选它"
+        return "闭眼冲" if _jackpot(rec) else "就选它"
     if action == "可选":
-        return "✦ 不错哟" if round(rec.delta_win_rate, 10) >= .01 else "✦ 稳稳拿"
-    return "↻ 快换掉" if action == "建议重随" else MYSTERY_BADGE
+        return "不错哟" if round(rec.delta_win_rate, 10) >= .01 else "稳稳拿"
+    return "快换掉" if action == "建议重随" else MYSTERY_BADGE
 
 
 def tier_text(rec: AugmentRecommendation) -> str:

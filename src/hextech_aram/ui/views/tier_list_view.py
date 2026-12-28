@@ -3,13 +3,14 @@
 from PySide6.QtCore import QPropertyAnimation, QRect, QSignalBlocker, Qt
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
-    QComboBox, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QHeaderView, QLineEdit,
+    QButtonGroup, QComboBox, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QHeaderView, QLineEdit,
     QScrollArea, QSizePolicy, QStyle, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
 
-from ...engine.build import first_core_items
 from ...engine.recommender import hero_tier
+from ...models import LiveMatchState, LivePlayerState
+from ..build_routes import rate_text, route_items, route_tooltip
 from ..theme import (
     BAND_NAMES, CORE_BUILD_SOURCE, CYAN, GOLD, MUTED, RARITY_COLORS, RARITY_NAMES, RED,
     ROLES, TEXT, TIER_COLORS, IconLabel, augment_effect, badge, button, card, clear_layout, display_hero,
@@ -365,19 +366,47 @@ class TierListView(QWidget):
 
     def _equipment(self, hid):
         c = self.controller
-        core = first_core_items(c.repo, hid)
+        advice = c.recommender.recommend_live_build(LiveMatchState(LivePlayerState(hid)))
+        routes = advice.routes
         row = QHBoxLayout()
         row.addWidget(label("核心三件套", 13, GOLD, True))
         row.addStretch()
-        if not core:
-            row.addWidget(label("暂无样本", 12, MUTED))
-        for ident in core:
-            row.addWidget(IconLabel(c, "item", ident, 34, GOLD))
+        row.addWidget(label("点击查看装备名称" if routes else "暂无样本", 11, MUTED))
         self.details.addLayout(row)
-        if core:
+        if routes:
+            # 榜单供赛前比较。查看任意英雄都不改动本局的固定方案。
+            choices = QWidget()
+            column = QVBoxLayout(choices)
+            column.setContentsMargins(0, 0, 0, 0)
+            column.setSpacing(4)
+            group = QButtonGroup(choices)
+            for route in routes:
+                choice = button("")
+                choice.setObjectName("compareRoute")
+                choice.setCheckable(True)
+                choice.setStyleSheet("QPushButton { min-height:46px; padding:0; border-radius:8px; }")
+                choice.setAccessibleName(route_tooltip(c.repo, route))
+                choice.setToolTip(choice.accessibleName())
+                group.addButton(choice, route.index)
+                grid = QGridLayout(choice)
+                grid.setContentsMargins(9, 4, 9, 4)
+                grid.setVerticalSpacing(0)
+                grid.setHorizontalSpacing(5)
+                grid.setColumnStretch(0, 1)
+                grid.addWidget(label(route.label, 13, TEXT, True), 0, 0)
+                grid.addWidget(label(f"胜率 {rate_text(route.win_rate)}", 12, CYAN, True), 0, 1)
+                stats = f"登场率 {rate_text(route.pick_rate)}   ·   {route.games:,} 场"
+                grid.addWidget(label(stats, 11, MUTED), 1, 0, 1, 2)
+                for i, iid in enumerate(route.items):
+                    grid.addWidget(IconLabel(c, "item", iid, 28), 0, i + 2, 2, 1)
+                column.addWidget(choice)
+            group.button(advice.selected_route_index).setChecked(True)
+            names = label(route_items(c.repo, routes[advice.selected_route_index]), 12, GOLD, wrap=True)
+            group.idClicked.connect(lambda i: names.setText(route_items(c.repo, routes[i])))
+            column.addWidget(names)
+            self.details.addWidget(choices)
             self.details.addWidget(label(CORE_BUILD_SOURCE, 11, MUTED, wrap=True))
-        spells = c.repo.get_hero_spells(hid)
-        combo = " + ".join(spells[0].spell_names) if spells else "暂无样本"
+        combo = " + ".join(advice.spell_combo.spell_names) if advice.spell_combo else "暂无样本"
         self.details.addWidget(label(f"召唤师技能    {combo}", 12, TEXT, True, True))
 
     def _top_augments(self, hid):

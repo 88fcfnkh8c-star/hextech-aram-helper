@@ -32,8 +32,8 @@ from hextech_aram.engine.recommender import REROLL_HINT
 from hextech_aram.monitor import MatchSnapshot
 from hextech_aram.models import BenchChampionInfo, ChampSelectState, LiveMatchState, LivePlayerState
 from hextech_aram.ui.app_controller import AppController
-from hextech_aram.ui.augment_copy import NO_SAMPLE, action_text, card_comment, tier_text
-from hextech_aram.ui.main_window import MainWindow
+from hextech_aram.ui.augment_copy import NO_SAMPLE, action_icon, action_text, card_comment, tier_text
+from hextech_aram.ui.main_window import MainWindow, _CloseConfirmDialog
 from hextech_aram.ui.overlay_window import OverlayWindow
 from hextech_aram.ui.tasks import BackgroundTasks
 from hextech_aram.ui.theme import IconLabel, apply_theme
@@ -62,6 +62,12 @@ def visible_text(window):
     QApplication.processEvents()
     QApplication.processEvents()
     return " ".join(child.text() for child in window.findChildren(QLabel) if child.isVisible())
+
+
+def has_best_icon(window):
+    visible_text(window)
+    return any(icon.isVisible() and icon.property("kind") == "best" and not icon.pixmap().isNull()
+               for icon in window.findChildren(QLabel, "actionIcon"))
 
 
 def click(button):
@@ -443,7 +449,7 @@ def test_overlay_distinguishes_low_and_missing_samples(desktop, monkeypatch):
     for surface in (desktop.match_view.picker_view, desktop.overlay):
         text = visible_text(surface)
         assert "样本不多，像开盲盒~" in text and "第 2 名" not in text
-        assert "？神秘卡" in text and "本分段暂无数据" in text and "神秘盲盒" in text
+        assert "神秘卡" in text and "本分段暂无数据" in text and "神秘盲盒" in text
 
 
 def test_augment_badges_comments_and_reroll_match_both_windows(desktop, monkeypatch):
@@ -465,6 +471,9 @@ def test_augment_badges_comments_and_reroll_match_both_windows(desktop, monkeypa
                 panel = button.parentWidget()
                 texts = {field.text() for field in panel.findChildren(QLabel) if field.isVisible()}
                 assert {action_text(rec), card_comment(rec), tier_text(rec) or NO_SAMPLE} <= texts
+                icon = panel.findChild(QLabel, "actionIcon")
+                assert icon.isVisible() and icon.property("kind") == action_icon(rec)
+                assert icon.width() == icon.height() == 16 and not icon.pixmap().isNull()
                 assert all(reason in panel.toolTip() for reason in rec.reasons)
                 assert ("联动装" in texts) == bool(rec.linked_items)
                 if rec.linked_items:
@@ -630,7 +639,7 @@ def test_real_game_hidden_manual_ocr_and_settlement(desktop, monkeypatch):
     c.hotkeys.actions[0]()
     wait_for(lambda: not c.ocr_busy)
     assert seen == [False] and not w.isVisible() and o.isVisible() and not o.collapsed
-    assert len(c.recommendations) == 3 and "★ " in visible_text(o)
+    assert len(c.recommendations) == 3 and has_best_icon(o)
     c._apply_snapshot(MatchSnapshot("InProgress"))
     assert o.isVisible()
     c._apply_snapshot(MatchSnapshot("EndOfGame"))
@@ -643,8 +652,66 @@ def test_real_game_hidden_manual_ocr_and_settlement(desktop, monkeypatch):
     assert w.isVisible()
 
 
+@pytest.mark.parametrize("choice, remember", [
+    ("tray", False), ("tray", True), ("exit", False), ("exit", True),
+    ("cancel", True), ("escape", False), ("quit_requested", True),
+])
+def test_close_prompt_choices_and_shutdown_during_prompt(desktop, app, choice, remember):
+    w, c = desktop, desktop.controller
+    assert c.settings.close_action == "ask"
+    opened = []
+
+    def answer():
+        dialog = app.activeModalWidget()
+        try:
+            assert isinstance(dialog, _CloseConfirmDialog)
+            assert dialog.windowTitle() == "关闭海克斯大乱斗助手"
+            assert "想把助手最小化到系统托盘继续后台监控，还是直接退出程序呢？" in visible_text(dialog)
+            assert dialog.remember.text() == "记住我的选择（可在设置中随时改回每次询问）"
+            assert not dialog.remember.isChecked()
+            if remember:
+                QTest.mouseClick(dialog.remember, Qt.LeftButton)
+            buttons = {button.text(): button for button in dialog.findChildren(QPushButton)}
+            assert set(buttons) == {"最小化到托盘", "直接退出", "取消"}
+            if choice == "escape":
+                QTest.keyClick(dialog, Qt.Key_Escape)
+            elif choice == "quit_requested":
+                c.quit_requested.emit()
+            else:
+                name = {"tray": "最小化到托盘", "exit": "直接退出", "cancel": "取消"}[choice]
+                QTest.mouseClick(buttons[name], Qt.LeftButton)
+            opened.append(True)
+        finally:
+            if dialog and dialog.isVisible():
+                dialog.reject()
+
+    QTimer.singleShot(0, answer)
+    w.close()
+    assert opened
+    assert w.isVisible() is (choice in ("cancel", "escape"))
+    assert c.closed is (choice in ("exit", "quit_requested"))
+    expected = choice if remember and choice in ("tray", "exit") else "ask"
+    assert w.settings_view.close_action_combo.currentData() == c.settings.close_action == expected
+    assert AppSettings.load(c.settings_path).close_action == expected
+
+
+@pytest.mark.parametrize("source", ["quit_application", "settings", "closed"])
+def test_explicit_quit_skips_close_prompt(desktop, monkeypatch, source):
+    w = desktop
+    monkeypatch.setattr(_CloseConfirmDialog, "exec", lambda _: pytest.fail("主动退出不应弹窗"))
+    if source == "closed":
+        w.controller.shutdown()
+        w.close()
+    elif source == "settings":
+        click(settings_tab(w, 0).quit_button)
+    else:
+        w.quit_application()
+    assert w.controller.closed and not w.isVisible() and not w.overlay.isVisible()
+
+
 def test_close_to_tray_toggle_preferences_and_exit(desktop):
     w, c = desktop, desktop.controller
+    c.set_close_action("tray")
     w.overlay.hide()
     w.close()
     assert not w.isVisible() and not c.closed
@@ -736,7 +803,8 @@ def test_untracked_ocr_navigates_to_named_picker_and_suppresses_live_top_four(de
     assert len(panels) == 3
     for side, name in zip("左中右", extra[:count]):
         panel, = [panel for panel in panels if name in visible_text(panel)]
-        assert {name, side, "？神秘卡"} <= {label.text() for label in panel.findChildren(QLabel)}
+        assert {name, side, "神秘卡"} <= {label.text() for label in panel.findChildren(QLabel)}
+        assert panel.findChild(QLabel, "actionIcon").property("kind") == "mystery"
         assert "暂无统计" in visible_text(panel) and not panel.findChildren(QPushButton)
     c.demo_live()
     assert view.live_view.top_augments.isVisible()
@@ -787,7 +855,8 @@ def test_settings_reload_three_keys_and_disable_close_to_tray(desktop):
     QTest.keyClick(view.hide_hotkey, Qt.Key_Return)
     assert "相同" in view.hotkey_hint.text()
     assert AppSettings.load(c.settings_path).hide_hotkey == "Ctrl+Shift+X"
-    click(settings_tab(w, 0).close_to_tray)
+    combo = settings_tab(w, 0).close_action_combo
+    combo.setCurrentIndex(combo.findData("exit"))
     assert not AppSettings.load(c.settings_path).close_to_tray
     w.close()
     assert c.closed and not w.overlay.isVisible()
@@ -837,7 +906,7 @@ def test_all_demo_scenes_and_confirm_from_overlay(desktop):
     click(settings_tab(w, 3).scenarios["balanced"])
     assert not c.champ_advice.weaknesses
     demo_scene(w, 1)
-    assert "海克斯三选一" in visible_text(w) and "★ " in visible_text(o)
+    assert "海克斯三选一" in visible_text(w) and has_best_icon(o)
     for rarity in ("prismatic", "gold", "silver"):
         w.match_view.picker_view.rarity_combo.setCurrentIndex(w.match_view.picker_view.rarity_combo.findData(rarity))
         click(w.match_view.picker_view.draw_button)
@@ -881,7 +950,7 @@ def test_manual_search_rank_and_remove(desktop):
         field.setText(name)
         assert len(view.confirm_buttons) == i + 1
     assert c.recommendations == ranked and ranked[0].is_best
-    assert "★ " in visible_text(w) and "★ " in visible_text(w.overlay)
+    assert has_best_icon(w) and has_best_icon(w.overlay)
     click(view.confirm_buttons[0])
     assert c.picked_ids == (ranked[0].augment_id,) and not c.candidate_ids
     assert all(not f.text() for f in view.inputs)
@@ -926,7 +995,7 @@ def test_real_three_card_ocr_updates_ui_and_reaps_worker(desktop, tmp_path, monk
     assert [f.text() for f in desktop.match_view.picker_view.inputs] == names
     assert c.recommendations[0].is_best and len(c.recommendations) == 3
     assert all(name in visible_text(desktop.match_view.picker_view) for name in names)
-    assert "★ " in visible_text(desktop.overlay)
+    assert has_best_icon(desktop.overlay)
     assert desktop.message.text() == "叮咚~ 认出 3 / 3 张海克斯啦！"
     worker = c.ocr._process
     assert worker.poll() is None

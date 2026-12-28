@@ -177,8 +177,9 @@ class SettingsView(QWidget):
         grid.setVerticalSpacing(4)
         options = (
             ("strategy", "推荐策略", (("balanced", "稳健上分"), ("highroll", "娱乐追胡"))),
-            ("hud_label_position", "贴片位置", (("above", "卡片上方"), ("inside_top", "卡内顶部"),
-                                               ("below", "卡片下方"))),
+            ("hud_label_position", "贴片位置", (("inside_bottom", "卡内空白处（推荐）"),
+                                               ("above", "卡片上方"), ("below", "卡片下方"),
+                                               ("inside_top", "卡内顶部"))),
             ("hud_background_mode", "背景档位", (("transparent", "透明"), ("translucent", "半透明"),
                                                      ("solid", "实底"))),
             ("corner_position", "悬停位置", (("top_right", "右上角"), ("top_left", "左上角"))),
@@ -365,12 +366,20 @@ class SettingsView(QWidget):
         frame = card(highlight=True)
         layout = _column(frame)
         layout.addWidget(label("游戏内隐藏与托盘", 15, GOLD, True))
+        row = QHBoxLayout()
+        row.addWidget(label("关闭主窗口时", 13, MUTED))
+        combo = self.close_action_combo = QComboBox()
+        combo.setAccessibleName("关闭主窗口时")
+        for action, title in (("ask", "每次关闭时询问"), ("tray", "最小化到系统托盘"), ("exit", "直接退出程序")):
+            combo.addItem(title, action)
+        combo.currentIndexChanged.connect(lambda: self.controller.set_close_action(combo.currentData()))
+        row.addWidget(combo, 1)
+        layout.addLayout(row)
         self.visibility_checks = {}
         for key, title in (
             ("hide_main_on_game_start", "进游戏自动隐藏主窗口"),
             ("show_overlay_on_game_start", "进游戏自动显示迷你浮窗"),
             ("restore_main_on_game_end", "对局结束自动恢复主窗口"),
-            ("close_to_tray", "关闭主窗口时隐藏到系统托盘"),
         ):
             check = QCheckBox(title)
             check.toggled.connect(lambda enabled, name=key: self.controller.set_visibility_preference(name, enabled))
@@ -463,6 +472,8 @@ class SettingsView(QWidget):
         for key, check in self.visibility_checks.items():
             with QSignalBlocker(check):
                 check.setChecked(getattr(settings, key))
+        with QSignalBlocker(self.close_action_combo):
+            self.close_action_combo.setCurrentIndex(self.close_action_combo.findData(settings.close_action))
         with QSignalBlocker(self.opacity), QSignalBlocker(self.auto_ocr):
             self.opacity.setValue(round(settings.overlay_opacity * 100))
             self.auto_ocr.setChecked(settings.auto_ocr)

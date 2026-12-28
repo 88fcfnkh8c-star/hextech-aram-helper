@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (
     QBoxLayout, QGridLayout, QHBoxLayout, QLayout, QProgressBar, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
-from ...models import LiveMatchState, LivePlayerState
+from ..build_routes import route_switcher
 from ..theme import (
     AMBER, BORDER, CYAN, GOLD, MUTED, PURPLE, RARITY_COLORS, RARITY_NAMES, RED, TEXT,
     IconLabel, augment_effect, button, card, clear_layout, display_hero, label,
@@ -317,9 +317,8 @@ class LiveMatchView(QWidget):
             # 选人后直接演练三选一时尚无实战快照，仅展示该英雄的出装。
             if (advice is None and not c.identity_unconfirmed and not c.is_loading
                     and (c.phase == "Augment" or c.has_offer)):
-                player = LivePlayerState(c.hero_id, augment_ids=c.picked_ids)
-                advice = c.recommender.recommend_live_build(LiveMatchState(player))
-        key = (id(c.repo.bundle), advice, c.picked_ids)
+                advice = c.recommend_current_build()
+        key = (id(c.repo.bundle), advice, c.picked_ids, c.selected_build_index, c.has_offer)
         if key != self._route:
             self._route = key
             clear_layout(self.route)
@@ -445,23 +444,34 @@ class LiveMatchView(QWidget):
         c = self.controller
         panel = card()
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(9, 7, 9, 7)
-        layout.setSpacing(6)
-        title = QHBoxLayout()
-        title.addWidget(label("核心三件套", 13, GOLD, True))
-        title.addStretch()
-        if advice.spell_combo:
-            title.addWidget(label(" + ".join(advice.spell_combo.spell_names), 12, MUTED))
-        layout.addLayout(title)
+        # 抽卡时把标题与技能收进提示，给三张候选、威胁和战况入口留足高度。
+        compact = c.has_offer and len(advice.routes) > 1
+        inset = 5 if compact else 7
+        layout.setContentsMargins(9, inset, 9, inset)
+        layout.setSpacing(4 if compact else 6)
+        spells = " + ".join(advice.spell_combo.spell_names) if advice.spell_combo else ""
+        if not compact:
+            title = QHBoxLayout()
+            title.addWidget(label("核心三件套", 13, GOLD, True))
+            title.addStretch()
+            if spells:
+                title.addWidget(label(spells, 12, MUTED))
+            layout.addLayout(title)
+        if len(advice.routes) > 1:
+            layout.addWidget(route_switcher(c, advice, compact=compact))
         path = QHBoxLayout()
         for iid in advice.core_items:
             group = QHBoxLayout()
             group.setSpacing(5)
-            done = iid in advice.completed_items
-            priority = iid == advice.next_item
-            color = CYAN if done else GOLD if priority else MUTED
-            state = "✓ 已完成" if done else "下一件" if priority else "待合成"
-            icon = IconLabel(c, "item", iid, 33, border_color=color)
+            if iid in advice.blocked_items:
+                state, color = "装备互斥", RED
+            elif iid in advice.completed_items:
+                state, color = "✓ 已完成", CYAN
+            elif iid == advice.next_item:
+                state, color = "下一件", GOLD
+            else:
+                state, color = "待合成", MUTED
+            icon = IconLabel(c, "item", iid, 29 if compact else 33, border_color=color)
             group.addWidget(icon)
             chip = label(state, 12, color, True)
             chip.setToolTip(_item_name(c.repo, iid))
@@ -481,7 +491,7 @@ class LiveMatchView(QWidget):
             icons = QGridLayout()
             icons.setSpacing(4)
             for i, iid in enumerate(items):
-                icon = IconLabel(c, "item", iid, 24, border_color=color if iid in links else BORDER)
+                icon = IconLabel(c, "item", iid, 21 if compact else 24, border_color=color if iid in links else BORDER)
                 reasons = [reason for reason in advice.reasons[2:] if reason.startswith(icon.toolTip())]
                 if reasons:
                     icon.setToolTip("\n".join(reasons))
@@ -489,5 +499,6 @@ class LiveMatchView(QWidget):
             row.addLayout(icons)
             row.addStretch()
             layout.addLayout(row)
-        panel.setToolTip("\n".join(advice.reasons[1:]))
+        heading = f"核心三件套    {spells}\n" if compact else ""
+        panel.setToolTip(heading + "\n".join(advice.reasons[1:]))
         return panel

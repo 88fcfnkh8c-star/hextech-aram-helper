@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile
 from typing import Literal, Self, get_args
 from urllib.parse import urlsplit
 
-APP_VERSION = "1.1.5"
+APP_VERSION = "1.1.6"
 DEFAULT_UPDATE_SOURCE = "88fcfnkh8c-star/hextech-aram-helper"
 DEFAULT_UPDATE_REPO_URL = f"https://github.com/{DEFAULT_UPDATE_SOURCE}"
 UPDATE_CHECK_MINUTES_RANGE = (5, 1440)
@@ -72,7 +72,8 @@ USER_AGENT = (
 DataMirror = Literal["auto", "github", "jsdelivr", "fastly", "custom"]
 Band = Literal["all", "casual", "mid", "high"]
 Strategy = Literal["balanced", "highroll"]
-HudLabelPosition = Literal["above", "inside_top", "below"]
+CloseAction = Literal["ask", "tray", "exit"]
+HudLabelPosition = Literal["inside_bottom", "above", "inside_top", "below"]
 HudBackgroundMode = Literal["transparent", "translucent", "solid"]
 CornerPosition = Literal["top_right", "top_left"]
 HUD_CHOICES = {
@@ -85,7 +86,7 @@ HUD_SWITCHES = ("hud_overlay_enabled", "hud_auto_scan", "corner_trigger_enabled"
 BANDS: tuple[Band, ...] = ("all", "casual", "mid", "high")
 VISIBILITY_SETTINGS = (
     "hide_main_on_game_start", "show_overlay_on_game_start",
-    "restore_main_on_game_end", "close_to_tray",
+    "restore_main_on_game_end",
 )
 OcrRegion = tuple[float, float, float, float]
 # 旧版写入 settings.json 的默认值。只迁移整组三框完全相同的配置。
@@ -223,10 +224,11 @@ class AppSettings:
     show_overlay_on_game_start: bool = False
     restore_main_on_game_end: bool = True
     close_to_tray: bool = True
+    close_action: CloseAction = "ask"
     strategy: Strategy = "balanced"
     hud_overlay_enabled: bool = True
     hud_auto_scan: bool = True
-    hud_label_position: HudLabelPosition = "above"
+    hud_label_position: HudLabelPosition = "inside_bottom"
     hud_background_mode: HudBackgroundMode = "translucent"
     peek_hotkey: str = "F1"
     corner_trigger_enabled: bool = True
@@ -281,9 +283,13 @@ class AppSettings:
             if raw.get(key) in choices:
                 setattr(settings, key, raw[key])
         for key in ("auto_ocr", "auto_sync_data", "auto_check_app_update",
-                    *HUD_SWITCHES, *VISIBILITY_SETTINGS):
+                    *HUD_SWITCHES, *VISIBILITY_SETTINGS, "close_to_tray"):
             if isinstance(raw.get(key), bool):
                 setattr(settings, key, raw[key])
+        # 旧版布尔值只供兼容读取，升级后首次关闭仍询问玩家。
+        if raw.get("close_action") in get_args(CloseAction):
+            settings.close_action = raw["close_action"]
+            settings.close_to_tray = settings.close_action == "tray"
         hours = raw.get("auto_sync_interval_hours")
         if type(hours) is int and 1 <= hours <= 168:
             settings.auto_sync_interval_hours = hours
@@ -326,12 +332,14 @@ class AppSettings:
         try:
             with temp:
                 values = asdict(self)
+                values["close_to_tray"] = self.close_action == "tray"
                 values["demo_mode"] = False
                 # 直接清空发布源后调用 save() 也属于新版显式停用。
                 values["update_source_disabled"] = self.update_source_disabled or self.update_source == ""
                 json.dump(values, temp, indent=2, ensure_ascii=False, allow_nan=False)
                 temp.write("\n")
             Path(temp.name).replace(target)
+            self.close_to_tray = values["close_to_tray"]
         finally:
             Path(temp.name).unlink(missing_ok=True)
 

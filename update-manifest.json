@@ -1,8 +1,8 @@
 {
-  "version": "1.1.5",
-  "notes": "海克斯大乱斗助手 v1.1.5 从普通海克斯池和榜单中过滤城邦及五杀乐队主题强化。英雄优选、演练、HUD 预览和手动搜索也会过滤这些强化，主题局中仍可识别和推荐。F8 截图与区域校准对齐游戏窗口，选定后立即收起旧候选，同局短暂断线后保留已选记录。暂无胜率的神秘卡也会显示原名。高缩放下浮窗自动避开卡牌标题，720p 下也能查看出装。程序更新会核对版本，确认更新脚本就绪后才退出。",
-  "sha256": "dd593b976a9d8efafcfd90915cd7358a7156fee2ac4af5b1053d931d2a9c54a6",
-  "size_bytes": 104527632,
-  "download_url": "https://github.com/88fcfnkh8c-star/hextech-aram-helper/releases/download/v1.1.5/HextechAramHelper-v1.1.5-win64.zip",
-  "html_url": "https://github.com/88fcfnkh8c-star/hextech-aram-helper/releases/tag/v1.1.5"
+  "version": "1.1.6",
+  "notes": "海克斯大乱斗助手 v1.1.6 关闭主窗口时默认询问最小化到托盘或直接退出，可记住选择。英雄榜单可比较最多三套出装方案，局内可在主窗口或浮窗切换，按住 F1 查看当前方案和胜率。三卡 HUD 默认放在卡内空白处，采用紧凑三行排版，新增皇冠、星星、骰子和神秘卡礼盒图标。720p 和高缩放下自动适配。普通海克斯池继续过滤城邦及五杀乐队主题强化。保留 F8 窗口校准、短暂断线续接和更新脚本就绪检查。",
+  "sha256": "6f9a45bcf45316e9e8ea2bfbc90f47e9107c41b560dad17de87a6ee8d8cdbdac",
+  "size_bytes": 104548255,
+  "download_url": "https://github.com/88fcfnkh8c-star/hextech-aram-helper/releases/download/v1.1.6/HextechAramHelper-v1.1.6-win64.zip",
+  "html_url": "https://github.com/88fcfnkh8c-star/hextech-aram-helper/releases/tag/v1.1.6"
 }

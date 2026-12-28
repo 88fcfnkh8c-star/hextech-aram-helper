@@ -56,8 +56,10 @@ def _check_controls(surface):
         if isinstance(item, QLabel) and item.wordWrap():
             assert item.heightForWidth(item.width()) <= item.height(), text
         else:
-            assert item.fontMetrics().horizontalAdvance(text) <= rect.width(), text
-            assert item.fontMetrics().height() <= rect.height(), text
+            metrics = item.fontMetrics()
+            lines = text.split("\n")
+            assert all(metrics.horizontalAdvance(line) <= rect.width() for line in lines), text
+            assert metrics.height() + (len(lines) - 1) * metrics.lineSpacing() <= rect.height(), text
         siblings = occupied.setdefault(item.parentWidget(), [])
         for other, other_text in siblings:
             assert not item.geometry().intersects(other), (text, other_text)

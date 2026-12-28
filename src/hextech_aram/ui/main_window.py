@@ -3,7 +3,7 @@
 from PySide6.QtCore import QPointF, QSignalBlocker, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QFrame, QGraphicsDropShadowEffect, QHBoxLayout, QMainWindow, QMenu,
+    QApplication, QCheckBox, QDialog, QFrame, QGraphicsDropShadowEffect, QHBoxLayout, QMainWindow, QMenu,
     QMessageBox, QPlainTextEdit, QProgressBar, QSizePolicy, QStackedWidget, QSystemTrayIcon,
     QVBoxLayout, QWidget,
 )
@@ -219,6 +219,49 @@ class UpdateBanner(QFrame):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
 
 
+class _CloseConfirmDialog(QDialog):
+    def __init__(self, parent):
+        super().__init__(parent, Qt.Dialog | Qt.FramelessWindowHint)
+        self.setProperty("frameless", True)
+        self.setWindowTitle("关闭海克斯大乱斗助手")
+        self.action = None
+        shell = window_shell(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(shell)
+        layout = QVBoxLayout(shell)
+        layout.setContentsMargins(20, 16, 20, 18)
+        layout.setSpacing(12)
+        bar = TitleBar()
+        heading = QHBoxLayout(bar)
+        heading.setContentsMargins(0, 0, 0, 0)
+        heading.addWidget(emblem(24))
+        heading.addWidget(label(self.windowTitle(), 17, GOLD, True), 1)
+        layout.addWidget(bar)
+        layout.addWidget(label("想把助手最小化到系统托盘继续后台监控，还是直接退出程序呢？"))
+        self.remember = QCheckBox("记住我的选择（可在设置中随时改回每次询问）")
+        self.remember.setStyleSheet(f"color:{MUTED}; font-size:12px;")
+        layout.addWidget(self.remember, 0, Qt.AlignLeft)
+        layout.addSpacing(4)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.tray_button = button("最小化到托盘", "accent")
+        self.exit_button = button("直接退出", "danger")
+        self.cancel_button = button("取消")
+        self.tray_button.clicked.connect(lambda: self._choose("tray"))
+        self.exit_button.clicked.connect(lambda: self._choose("exit"))
+        self.cancel_button.clicked.connect(self.reject)
+        for control, stretch in ((self.tray_button, 5), (self.exit_button, 4), (self.cancel_button, 3)):
+            control.setMinimumHeight(34)
+            row.addWidget(control, stretch)
+        layout.addLayout(row)
+        self.tray_button.setDefault(True)
+
+    def _choose(self, action):
+        self.action = action
+        self.accept()
+
+
 class MainWindow(QMainWindow):
     def __init__(self, controller: AppController, overlay=None, *, register_hotkeys=True, instance=None):
         super().__init__(None, Qt.Window | Qt.FramelessWindowHint)
@@ -239,6 +282,7 @@ class MainWindow(QMainWindow):
         self._hidden_for_capture = []
         self._before_hide = None
         self._pending_dialog = None
+        self._close_dialog = None
         self._quitting = self._tray_notified = False
         self._init_tray()
         layout = QVBoxLayout(shell)
@@ -560,7 +604,8 @@ class MainWindow(QMainWindow):
     def _settings(self):
         s = self.controller.settings
         self.hide_button.setToolTip(f"隐藏或恢复全部窗口（{s.hide_hotkey}）")
-        self.close_button.setToolTip("关闭到托盘" if s.close_to_tray else "退出程序")
+        self.close_button.setToolTip({"ask": "关闭时询问", "tray": "最小化到系统托盘",
+                                     "exit": "直接退出程序"}[s.close_action])
         peek = f"{s.peek_hotkey} 出装 · " if s.peek_hotkey else ""
         shortcuts = f"{peek}{s.ocr_hotkey} 识图 · {s.hide_hotkey} 隐藏"
         self.keys.setToolTip(f"{shortcuts} · {s.overlay_hotkey} 浮窗")
@@ -800,10 +845,35 @@ class MainWindow(QMainWindow):
     def quit_application(self):
         if not self._quitting:
             self._quitting = True
-            self.close()
+            # 更新器也可能在关闭确认框打开时请求退出，交给正在处理的 closeEvent 收尾。
+            if self._close_dialog:
+                self._close_dialog.reject()
+            else:
+                self.close()
+
+    def _close_action(self):
+        if self._quitting or self.controller.closed:
+            return "exit"
+        action = self.controller.settings.close_action
+        if action != "ask":
+            return action
+        dialog = self._close_dialog = _CloseConfirmDialog(self)
+        dialog.exec()
+        action, remember = dialog.action, dialog.remember.isChecked()
+        self._close_dialog = None
+        dialog.deleteLater()
+        if self._quitting or self.controller.closed:
+            return "exit"
+        if action and remember:
+            self.controller.set_close_action(action)
+        return action
 
     def closeEvent(self, event):
-        if self.controller.settings.close_to_tray and not self._quitting and not self.controller.closed:
+        action = self._close_action()
+        if action is None:
+            event.ignore()
+            return
+        if action == "tray":
             event.ignore()
             self._before_hide = None
             self._hide_main()

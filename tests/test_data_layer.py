@@ -50,6 +50,27 @@ def test_settings_round_trip_and_invalid_values(tmp_path):
     assert load_settings(path) == AppSettings()
 
 
+@pytest.mark.parametrize("raw, action, legacy", [
+    ({}, "ask", True),
+    ({"close_to_tray": False}, "ask", False),
+    ({"close_to_tray": True}, "ask", True),
+    ({"close_action": [], "close_to_tray": False}, "ask", False),
+    ({"close_action": "invalid", "close_to_tray": True}, "ask", True),
+    ({"close_action": "ask", "close_to_tray": True}, "ask", False),
+    ({"close_action": "tray", "close_to_tray": False}, "tray", True),
+    ({"close_action": "exit", "close_to_tray": True}, "exit", False),
+])
+def test_close_action_migration_and_persistence(tmp_path, raw, action, legacy):
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    settings = AppSettings.load(path)
+    assert settings.close_action == action and settings.close_to_tray is legacy
+    settings.save(path)
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["close_action"] == action and saved["close_to_tray"] is (action == "tray")
+    assert settings == AppSettings.load(path)
+
+
 def test_portable_paths_follow_exe_and_prefer_local_samples(tmp_path, monkeypatch):
     assert APP_VERSION == config.APP_VERSION
     assert config.APP_DIR == config.BUNDLE_DIR == config.PROJECT_ROOT
