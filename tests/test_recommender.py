@@ -6,7 +6,7 @@ import pytest
 
 from hextech_aram.config import BANDS
 from hextech_aram.data.repository import DataRepository
-from hextech_aram.engine import DemoSimulator, Recommender, augment_tier, hero_tier, smoothed_win_rate
+from hextech_aram.engine import DemoSimulator, Recommender, augment_tier, hero_tier, recommender, smoothed_win_rate
 from hextech_aram.engine.recommender import REROLL_HINT, all_reroll
 from hextech_aram.models import (
     AugmentRecommendation, BenchChampionInfo, BuildAdvice, ChampSelectState, ChampSwapRecommendation,
@@ -126,6 +126,92 @@ def test_action_thresholds_and_all_weak(controlled_engine):
     empty = recommend(1, [1041, 99999])
     assert all(row.action_label == "暂无样本" and not row.tier_cn and not row.is_best for row in empty)
     assert all("暂无样本" in row.reasons[0] and "%" not in "".join(row.reasons) for row in empty)
+
+
+def test_partial_four_card_offer_omits_only_the_group_reroll_reason(controlled_engine, monkeypatch):
+    monkeypatch.setattr(recommender, "_default_engine", lambda: controlled_engine)
+    ids = [1038, 1029, 1036]
+    complete = controlled_engine.recommend_augments(1, ids, expected_count=3)
+    assert complete[0].reasons[0] == REROLL_HINT
+    partial = recommender.recommend_augments(1, ids, expected_count=4)
+    assert all_reroll(partial)
+    assert partial[0] == replace(complete[0], reasons=complete[0].reasons[1:])
+    assert partial[1:] == complete[1:]
+
+
+def test_four_card_reroll_requires_every_card_to_be_weak(controlled_engine, monkeypatch):
+    stats = controlled_engine.repo.bundle.bands["all"].hero_augments
+    fourth = HeroAugmentStat(700, 280, .4, False, 1, 3081)
+    monkeypatch.setitem(stats, 1, [*stats[1], fourth])
+    recommend = controlled_engine.recommend_augments
+    weak = recommend(1, [1038, 1029, 1036, 3081])
+    assert len(weak) == 4 and all_reroll(weak)
+    assert weak[0].reasons[0] == "这四张有点弱，有骰子就重随换波手气~"
+    assert all("换波手气" not in "".join(row.reasons) for row in weak[1:])
+    for fourth_id in (1002, 99999):
+        mixed = recommend(1, [1038, 1029, 1036, fourth_id])
+        assert not all_reroll(mixed) and "换波手气" not in "".join(mixed[0].reasons)
+
+
+def test_missing_band_prefers_same_hero_all_band_and_its_baseline(repo, monkeypatch):
+    full, high = repo.bundle.bands["all"], repo.bundle.bands["high"]
+    monkeypatch.setitem(full.heroes, 50, replace(full.heroes[50], win_rate=.4))
+    monkeypatch.setitem(high.heroes, 50, replace(high.heroes[50], win_rate=.6))
+    monkeypatch.setitem(full.hero_augments, 50, [HeroAugmentStat(700, 320, 320 / 700, False, 50, 1001)])
+    monkeypatch.setitem(high.hero_augments, 50, [
+        HeroAugmentStat(0, 0, 0., True, 50, 1001), HeroAugmentStat(100, 40, .4, False, 50, 1002),
+    ])
+    engine = Recommender(repo)
+    monkeypatch.setattr(engine, "list_global_augments", lambda **_: pytest.fail("已有英雄统计，无需查全榜"))
+    direct, missing = engine.recommend_augments(50, [1001, 1002], band="high")
+    assert repo.band == "all"
+    assert direct.games == 100 and direct.is_best and not direct.reference_source
+    assert missing.reference_source == "all_band" and missing.reference_games == 700
+    assert missing.reference_win_rate == pytest.approx(.44)
+    assert missing.reference_delta == pytest.approx(.04)
+    assert (missing.reference_tier, missing.reference_tier_cn) == ("S", "猛")
+    assert missing.smoothed_win_rate == .6 and missing.delta_win_rate == 0
+    assert not missing.games and not missing.score and not missing.is_best
+    assert missing.action_label == "暂无样本" and "%" not in "".join(missing.reasons)
+    monkeypatch.setattr(repo, "band", "high")
+    monkeypatch.setitem(high.hero_augments, 50, [])
+    implicit, = engine.recommend_augments(50, [1001])
+    assert implicit == replace(missing, stat=None)
+    assert repo.band == "high"
+
+
+@pytest.mark.parametrize("band", ["all", "high"])
+def test_quickstep_global_reference_on_swain_never_supplies_a_score(repo, monkeypatch, band):
+    # 精简离线样本缺少快步对局。构造两个有样本的英雄，检验加权胜率和等权平滑涨幅。
+    assert repo.get_augment(2064).name == "快步" and repo.get_hero(50).en_key == "Swain"
+    stats = repo.bundle.bands["all"]
+    heroes = {hid: replace(stats.heroes[hid], win_rate=base)
+              for hid, base in ((1, .4), (22, .6), (50, .5))}
+    samples = {
+        1: [HeroAugmentStat(700, 350, .5, False, 1, 2064), HeroAugmentStat(100, 40, .4, False, 1, 3173)],
+        22: [HeroAugmentStat(300, 156, .52, False, 22, 2064)],
+        50: [HeroAugmentStat(0, 0, 0., True, 50, 2064)],
+    }
+    monkeypatch.setitem(repo.bundle.bands, "all", replace(stats, heroes=heroes, hero_augments=samples))
+    monkeypatch.setitem(repo.bundle.bands["high"].hero_augments, 50, [])
+    engine = Recommender(repo)
+    quickstep, event, empty, unknown = engine.recommend_augments(
+        50, [2064, 3173, 1048, 99999], band=band, strategy="highroll",
+    )
+    assert quickstep.reference_source == "global" and quickstep.reference_games == 1000
+    assert quickstep.reference_win_rate == pytest.approx(506 / 1000)
+    assert quickstep.reference_delta == pytest.approx((.07 - .04) / 2)
+    assert (quickstep.reference_tier, quickstep.reference_tier_cn) == ("A", "香")
+    assert event.reference_source == "global" and event.reference_games == 100
+    assert event.reference_delta == pytest.approx(0)
+    for row in (empty, unknown):
+        assert row.reference_win_rate is None and row.reference_delta is None
+        assert row.reference_games == 0 and not row.reference_source
+        assert not row.reference_tier and not row.reference_tier_cn
+    for row in (quickstep, event, empty, unknown):
+        assert row.games == row.score == row.delta_win_rate == 0 and row.raw_win_rate is None
+        assert row.action_label == "暂无样本" and not row.is_best and row.low_sample
+        assert not row.tier and not row.tier_cn and "%" not in "".join(row.reasons)
 
 
 def test_global_augment_aggregation_and_top_ten(repo, monkeypatch):

@@ -233,7 +233,7 @@ def test_720p_high_dpi_peek_keeps_core_build_visible_between_titles_and_tags(hud
         hud.update_cards(game, cards, [])
         _settle()
         hud.peek(game, True)
-        assert all(tag.isVisible() for tag in hud.labels)
+        assert all(tag.isVisible() for tag in hud.labels[:3]) and not hud.labels[3].isVisible()
         assert drawer.isVisible() and drawer.compact
         assert "下一件" in drawer.accessibleName() and "备选" not in drawer.accessibleName()
         assert not drawer.grab().isNull()

@@ -13,7 +13,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageGrab
 
 from hextech_aram.data.repository import DataRepository
 from hextech_aram.ocr import AugmentMatcher, WinRtOcrEngine, capture_screen_regions
-from hextech_aram.ocr.augment_matcher import deduplicate_matches
+from hextech_aram.ocr.augment_matcher import TITLE_SEGMENT_CONFIDENCE, deduplicate_matches
 
 
 @pytest.fixture(scope="module")
@@ -29,6 +29,13 @@ def test_normalized_and_embedded_titles(matcher):
     assert matcher.match("【棱彩】\n珠 光 护 手\n你的技能可以暴击").name == "珠光护手"
     assert not matcher.match("   ！").matched
     assert not matcher.match("无法识别").matched
+
+
+def test_multiline_skill_annotation_cannot_replace_exact_outer_title(matcher):
+    match = matcher.match_title("快步（Q：\n超负荷）")
+    assert match.augment_id == 2064 and match.name == "快步"
+    assert match.exact_title and match.score == TITLE_SEGMENT_CONFIDENCE
+    assert matcher.match_title("快步").score == 1.
 
 
 def test_typo_and_omission(matcher):

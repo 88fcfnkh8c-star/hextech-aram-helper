@@ -14,7 +14,7 @@ from PySide6.QtCore import QMargins, QPoint, QRect, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
-from hextech_aram.config import DEFAULT_CARD_TITLE_REGIONS, AppSettings
+from hextech_aram.config import DEFAULT_CARD_TITLE_REGIONS, DEFAULT_FOUR_CARD_TITLE_REGIONS, AppSettings
 from hextech_aram.data.repository import DataRepository
 from hextech_aram.models import DetectedHudCard, LiveMatchState, LivePlayerState
 from hextech_aram.monitor import MatchSnapshot, window_tracker
@@ -62,7 +62,8 @@ def monitor(app, tmp_path, monkeypatch):
 
 
 def _hit(ids=IDS):
-    return HudScanResult(True, tuple(DetectedHudCard(i, aid, "", 1, DEFAULT_CARD_TITLE_REGIONS[i])
+    regions = DEFAULT_FOUR_CARD_TITLE_REGIONS if len(ids) == 4 else DEFAULT_CARD_TITLE_REGIONS
+    return HudScanResult(True, tuple(DetectedHudCard(i, aid, "", 1, regions[i])
                                      for i, aid in enumerate(ids)))
 
 
@@ -70,6 +71,78 @@ def _ocr_result(controller, pending, ids=IDS, *, automatic=False):
     controller.request_ocr("frame.png", automatic=automatic)
     pending.pop()(controller.matcher.match_card_texts([controller.repo.get_augment(i).name for i in ids]), None)
     assert controller.card_slots == ids
+
+
+@pytest.mark.parametrize("origin", ["manual", "f8", "legacy", "live", "hud"])
+def test_four_card_offer_keeps_slot_order_and_clears_to_three_after_pick(monitor, origin):
+    watcher, _, pending = monitor
+    c = watcher.controller
+    ids = (*IDS, 2064)
+    assert c.card_slots == (None,) * 3
+    if origin == "manual":
+        c.set_candidates(iter(ids))
+    elif origin in ("f8", "legacy"):
+        c.settings.auto_ocr = True
+        _ocr_result(c, pending, ids, automatic=origin == "legacy")
+    elif origin == "live":
+        live = LiveMatchState(LivePlayerState(c.hero_id), offered_augments=ids)
+        c._apply_snapshot(MatchSnapshot("InProgress", live_match=live))
+    else:
+        watcher.tick()
+        pending.pop()(_hit(ids), None)
+    assert c.candidate_origin == origin and c.card_slots == c.candidate_ids == ids
+    assert len(c.candidate_texts) == len(c.candidate_slots) == len(c.recommendations) == 4
+    assert c.candidate_texts[3] == "快步"
+    c._publish_snapshot(c.repo.snapshot)
+    assert c.card_slots == ids
+    c.confirm_pick(2064)
+    assert c.picked_ids == (2064,) and not c.candidate_ids and not c.recommendations
+    assert c.card_slots == (None,) * 3 and c.candidate_texts == ("",) * 3
+    watcher.tick()
+    pending.pop()(_hit((*IDS, None)), None)
+    assert not c.has_offer and not watcher._last_cards
+
+
+def test_legacy_four_cards_still_require_all_confident(monitor):
+    watcher, _, pending = monitor
+    c = watcher.controller
+    c.settings.auto_ocr = True
+    c.request_ocr("frame.png", automatic=True)
+    matches = c._matches_for_ids((*IDS, 2064))
+    pending.pop()([*matches[:3], replace(matches[-1], score=.72)], None)
+    assert c.card_slots == (None,) * 3
+
+
+def test_f8_fills_only_the_same_layout_and_resizes_tight_four_cards(monitor):
+    watcher, game, pending = monitor
+    c = watcher.controller
+    four = (*IDS, 2064)
+    _ocr_result(c, pending, four)
+    frame = _hit((*IDS, None))
+    centers = (.223, .408, .592, .777)
+    frame = replace(frame, cards=tuple(
+        replace(card, rect_ratio=(x - .083, .355, .166, .085))
+        for card, x in zip(frame.cards, centers, strict=True)))
+    watcher.tick()
+    pending.pop()(frame, None)
+    assert c.candidate_origin == "f8" and c.card_slots == four
+    assert watcher._last_cards[-1].augment_id == 2064
+    game.return_value = (1, WindowRect(-2560, 0, 2560, 1080), True)
+    watcher.tick()
+    # 在新帧交付前已经按新的 16:9 内容区重绘，不能用三框校准去索引第四张。
+    for panel, x in zip(watcher.hud.labels, centers, strict=True):
+        assert panel.isVisible()
+        assert panel.geometry().center().x() == pytest.approx(-2560 + 320 + x * 1920, abs=2)
+    pending.pop()(_hit((IDS[0], None, IDS[2])), None)
+    assert c.candidate_origin == "hud" and c.card_slots == (IDS[0], None, IDS[2])
+    assert watcher.hud.labels[3].isHidden()
+    _ocr_result(c, pending)
+    watcher.tick()
+    pending.pop()(frame, None)
+    assert c.candidate_origin == "hud" and c.card_slots == (*IDS, None)
+    watcher.tick()
+    pending.pop()(HudScanResult(False, cleared=True), None)
+    assert c.card_slots == (None,) * 3 and not watcher.hud.isVisible()
 
 
 @pytest.mark.parametrize("source", ["hud", "f8", "manual", "live"])

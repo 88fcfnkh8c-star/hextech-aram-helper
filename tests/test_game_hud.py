@@ -32,6 +32,11 @@ from hextech_aram.ui.theme import apply_theme
 GAME = WindowRect(0, 0, 800, 600)
 
 
+def _three_labels(hud):
+    assert len(hud.labels) == 4 and not hud.labels[3].isVisible()
+    return hud.labels[:3]
+
+
 @pytest.fixture(scope="module")
 def app():
     instance = QApplication.instance() or QApplication([])
@@ -69,7 +74,7 @@ def test_hud_passthrough_slot_order_and_label_settings(hud, app):
         hud.update_cards(GAME, cards, recs)
         app.processEvents()
         assert hud.isVisible()
-        for i, panel in enumerate(hud.labels):
+        for i, panel in enumerate(_three_labels(hud)):
             assert panel.isVisible() and panel.mode == mode
             alpha = panel.grab().toImage().pixelColor(12, 4).alpha()
             assert alpha == {"transparent": 188, "translucent": 219, "solid": 250}[mode]
@@ -84,7 +89,7 @@ def test_hud_passthrough_slot_order_and_label_settings(hud, app):
         assert "建议重随" in hud.labels[0].rows[0][0]
         assert "待识别" in hud.labels[1].rows[0][0]
         assert all(s in hud.labels[2].rows[0][0] for s in ("首选", "猛", "54.0%"))
-        assert [label.action for label in hud.labels] == ["快换掉", "…瞅瞅看", "就选它"]
+        assert [label.action for label in _three_labels(hud)] == ["快换掉", "…瞅瞅看", "就选它"]
     assert tops[0] < tops[1] < tops[2]
     settings.hud_overlay_enabled = False
     hud.update_cards(GAME, cards, recs)
@@ -133,7 +138,7 @@ def test_footer_tag_fits_between_description_and_dice_at_physical_dpi(hud, monke
     recs = [AugmentRecommendation(i, .54, smoothed_win_rate=.62, delta_win_rate=.114, games=700,
                                   action_label="首选", tier="S+", tier_cn="夯") for i in (1, 2, 3)]
     hud.update_cards(rect, cards, recs)
-    for i, label in enumerate(hud.labels):
+    for i, label in enumerate(_three_labels(hud)):
         assert label.isVisible() and not label.grab().isNull()
         box = game_hud._physical_box(label.frameGeometry(), screen)
         frame = game_hud._title_rect(game, frames[i])
@@ -172,7 +177,7 @@ def test_known_untracked_displays_official_name_only_on_confident_hits(hud, monk
     assert {"神秘卡", "心灵净化", "暂无统计 · 先当盲盒瞅瞅~"} <= set(rendered)
     assert hud.labels[0].icon_kind == "mystery"
     assert "心灵净化" in hud.labels[0].accessibleName()
-    for panel in hud.labels[1:]:
+    for panel in _three_labels(hud)[1:]:
         assert "待识别" in panel.accessibleName() and "误识别" not in panel.accessibleName()
 
 
@@ -217,7 +222,7 @@ def test_card_names_and_badges_fit_at_default_and_reduced_width(hud, monkeypatch
     monkeypatch.setattr(game_hud._CardTagPanel, "_text", record)
     for width, expected in ((1920, (240, 240, 240)), (1080, (193, 193, 194)), (800, (142, 142, 142))):
         hud.update_cards(WindowRect(0, 0, width, 600), cards, recs)
-        for i, panel in enumerate(hud.labels):
+        for i, panel in enumerate(_three_labels(hud)):
             assert panel.isVisible() and panel.width() == expected[i] and panel.height() == 68
             if i:
                 assert panel.x() > hud.labels[i - 1].geometry().right()
@@ -321,7 +326,7 @@ def test_labels_and_drawer_use_their_own_monitor_origins_and_dpr(hud, monkeypatc
                   for i, region in enumerate(settings.card_title_regions))
     settings.hud_label_position = "above"
     hud.update_cards(rect, cards, [])
-    for i, label in enumerate(hud.labels):
+    for i, label in enumerate(_three_labels(hud)):
         anchor = game_hud._title_rect(QRect(-760, 60, 1760, 960), cards[i].rect_ratio).center().x()
         expected = -2400 + (anchor + 2400) / 1.5 if i == 0 else anchor
         assert label.isVisible() and abs(label.geometry().center().x() - expected) <= 1
@@ -503,7 +508,7 @@ def test_monitor_passes_visible_rects_and_restores_actual_row_on_refocus(monitor
     done(work(), None)
     assert watcher.controller.card_slots == (None, 1328, 1029)
     assert watcher.hud.labels[0].name == "心灵净化"
-    assert [p.rec.augment_id for p in watcher.hud.labels[1:]] == [1328, 1029]
+    assert [p.rec.augment_id for p in _three_labels(watcher.hud)[1:]] == [1328, 1029]
     exclusions = watcher.hud.visible_rects()
     assert len(exclusions) == 3
     watcher.tick()
@@ -527,7 +532,7 @@ def test_retry_identical_cards_after_native_style_failure(monitor, monkeypatch):
     ids = _show_scanned_cards(watcher, pending)
     assert not watcher.hud.labels[0].isVisible() and watcher.controller.card_slots == ids
     watcher.tick()
-    assert all(panel.isVisible() for panel in watcher.hud.labels) and check.call_count == 4
+    assert all(panel.isVisible() for panel in _three_labels(watcher.hud)) and check.call_count == 4
 
 
 def test_legacy_timer_cannot_interrupt_foreground_scan_and_drawer(monitor, monkeypatch):
@@ -563,7 +568,7 @@ def test_alt_tab_reasserts_visible_panels_and_overlay_twice(monitor, monkeypatch
     overlay.show()
     try:
         ids = _show_scanned_cards(watcher, pending)
-        assert all(panel.isVisible() for panel in (*hud.labels, hud.drawer))
+        assert all(panel.isVisible() for panel in (*_three_labels(hud), hud.drawer))
         # 只有 40 ms 的抽屉轮询看到失焦，下一次主轮询时已切回。
         game.return_value = (1, rect, False)
         watcher._peek_tick()
@@ -574,7 +579,7 @@ def test_alt_tab_reasserts_visible_panels_and_overlay_twice(monitor, monkeypatch
         monkeypatch.setattr("hextech_aram.ui.overlay_window.ensure_topmost", mini)
         game.return_value = (1, rect, True)
         watcher.tick()
-        visible = [call(panel) for panel in (*hud.labels, hud.drawer)]
+        visible = [call(panel) for panel in (*_three_labels(hud), hud.drawer)]
         # show 后各自置顶，随后对全部可见窗口重申。
         assert panels.call_args_list == visible * 2
         mini.assert_called_once_with(overlay)
@@ -749,7 +754,7 @@ def test_preview_isolated_from_scan_and_picks(monitor, app):
         app.processEvents()
         drawer = watcher.hud.drawer
         assert drawer.isVisible() and drawer.linked and drawer.counters
-        for card in watcher.hud.labels:
+        for card in _three_labels(watcher.hud):
             assert card.isVisible() and not card.geometry().intersects(drawer.geometry())
     assert before == (c.card_slots, c.hero_id, c.picked_ids, c.live_match, c.simulator.random.getstate())
     watcher.preview_timer.timeout.emit()
@@ -818,7 +823,7 @@ def test_small_game_and_tight_title_calibration_keep_hud_legible(monitor):
     watcher.preview_hud(WindowRect(0, 0, 960, 540))
     drawer = watcher.hud.drawer
     assert drawer.isVisible() and 230 < drawer.width() < 308
-    for panel in watcher.hud.labels:
+    for panel in _three_labels(watcher.hud):
         assert panel.isVisible() and panel.width() > 150
         assert not panel.geometry().intersects(drawer.geometry())
 

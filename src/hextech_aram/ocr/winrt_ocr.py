@@ -60,8 +60,8 @@ def capture_screen_regions(regions: Sequence[OcrRegion] = DEFAULT_OCR_REGIONS,
 
 def region_boxes(size: tuple[int, int], regions: Sequence[OcrRegion]) -> list[tuple[int, int, int, int]]:
     """完整截图和局部抓屏共用同一组客户区像素边界。"""
-    if len(regions) != 3:
-        raise ValueError("需要三个海克斯卡片区域")
+    if len(regions) not in (3, 4):
+        raise ValueError("需要三个或四个海克斯卡片区域")
     boxes = []
     for x, y, w, h in regions:
         if not (0 <= x < x + w <= 1 and 0 <= y < y + h <= 1):

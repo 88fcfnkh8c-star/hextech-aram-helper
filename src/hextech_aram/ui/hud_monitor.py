@@ -10,7 +10,7 @@ from ..models import DetectedHudCard, LiveMatchState, LivePlayerState
 from ..monitor import window_tracker as tracker
 from ..ocr import GameAugmentScanner
 from ..ocr.augment_matcher import HIGH_CONFIDENCE, AugmentMatch
-from ..ocr.game_scanner import title_regions_for
+from ..ocr.game_scanner import resize_title_region, title_regions_for
 from .game_hud import GameHud, _screen_for
 
 
@@ -29,8 +29,10 @@ def _in_corner(rect, position, cursor):
 
 
 def _merge_f8(cards, slots, previous):
-    # 只有三槽都可靠且本帧没有换卡证据时，才用 F8 补齐漏读的标题。
-    for old, new in zip(previous, slots):
+    # 只有布局相同、F8 各槽都可靠且本帧没有换卡证据时，才补齐漏读的标题。
+    if len(previous) != len(slots):
+        return cards, slots
+    for old, new in zip(previous, slots, strict=True):
         if not old.recognized or old.low_confidence:
             return cards, slots
         if new.recognized and (new.augment_id or new.name) != (old.augment_id or old.name):
@@ -343,8 +345,7 @@ class HudMonitor(QObject):
                 # 切回前台时马上恢复画面。只重画贴片，不能覆盖失焦期间玩家的输入。
                 cards = self._last_cards
                 if self._last_layout != (rect.width, rect.height, tuple(s.card_title_regions)):
-                    regions = title_regions_for(rect.width, rect.height, s.card_title_regions)
-                    cards = tuple(replace(card, rect_ratio=regions[card.slot_index]) for card in cards)
+                    cards = self._resized_cards(rect)
                 self._render(rect, cards)
             self._peek(rect)
             if not s.peek_hotkey and not s.corner_trigger_enabled:
@@ -404,6 +405,16 @@ class HudMonitor(QObject):
 
         c.tasks.submit("ocr", scan, done)
 
+    def _resized_cards(self, rect):
+        cards = self._last_cards
+        if any(card.slot_index == 3 for card in cards):
+            # 在新一帧返回之前保留实测的四卡间距，按居中画幅变换横坐标。
+            old, new = self._last_layout[:2], (rect.width, rect.height)
+            return tuple(replace(card, rect_ratio=resize_title_region(card.rect_ratio, old, new))
+                         for card in cards)
+        regions = title_regions_for(rect.width, rect.height, self.controller.settings.card_title_regions)
+        return tuple(replace(card, rect_ratio=regions[card.slot_index]) for card in cards)
+
     def _display(self, rect, result):
         c = self.controller
         if not result.active:
@@ -435,14 +446,16 @@ class HudMonitor(QObject):
         self._render(rect, cards)
 
     def _slots(self, cards):
-        slots = [AugmentMatch()] * 3
+        count = 4 if any(card.slot_index == 3 for card in cards) else 3
+        slots = [AugmentMatch()] * count
         for card in cards:
             if card.confidence < HIGH_CONFIDENCE:
                 continue
-            if card.augment_id is None and card.raw_text:
-                slots[card.slot_index] = AugmentMatch(None, card.confidence, True, card.raw_text)
-            elif card.augment_id and (meta := self.controller.repo.get_augment(card.augment_id)):
+            if card.augment_id and (meta := self.controller.repo.get_augment(card.augment_id)):
                 slots[card.slot_index] = AugmentMatch(meta, card.confidence, matched_name=meta.name)
+            elif card.raw_text or card.augment_id:
+                name = card.raw_text or f"海克斯 {card.augment_id}"
+                slots[card.slot_index] = AugmentMatch(None, card.confidence, True, name)
         return tuple(slots)
 
     def _render(self, rect, cards):
@@ -455,7 +468,8 @@ class HudMonitor(QObject):
             return
         # 保持手工候选不变，贴片始终按画面槽位和当前分段、策略显示。
         ranked = c.recommendations if ids == c.card_slots else c.recommender.recommend_augments(
-            c.hero_id, [aid for aid in ids if aid], c.picked_ids, strategy=s.strategy)
+            c.hero_id, [aid for aid in ids if aid], c.picked_ids, strategy=s.strategy, expected_count=len(cards),
+        )
         # 切屏时原生样式可能暂时设置失败。未显示的贴片需要在相同帧上重试。
         self._rendered = state if self.hud.update_cards(rect, cards, ranked) else None
 

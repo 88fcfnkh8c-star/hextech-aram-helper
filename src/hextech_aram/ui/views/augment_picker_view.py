@@ -1,15 +1,15 @@
-"""三选一与手动快搜。输入框按游戏卡位排列，推荐卡按所选策略排序。"""
+"""海克斯推荐与手动快搜。输入框按游戏卡位排列，推荐卡按所选策略排序。"""
 
 from PySide6.QtCore import QSignalBlocker, QStringListModel, Qt
 from PySide6.QtWidgets import (
-    QBoxLayout, QComboBox, QCompleter, QFrame, QGridLayout, QHBoxLayout, QLineEdit,
+    QComboBox, QCompleter, QFrame, QGridLayout, QHBoxLayout, QLineEdit,
     QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
-from ...engine.recommender import all_reroll
+from ...engine.recommender import all_reroll, reroll_hint_text
 from ...models import AugmentRecommendation
 from ...ocr.augment_matcher import AugmentMatch, normalize_text
-from ..augment_copy import NO_SAMPLE, action_icon, action_key, confirm_text, tier_text
+from ..augment_copy import NO_SAMPLE, action_icon, action_key, card_stats, confirm_text, slot_label, tier_text
 from ..cute_icons import cute_icon_label
 from ..theme import (
     BORDER, CYAN, GOLD, MUTED, RARITY_COLORS, RARITY_NAMES, RED, TEXT, TIER_COLORS, IconLabel,
@@ -39,10 +39,9 @@ def _ribbon(rarity):
 class _AugmentInput(QLineEdit):
     """保留匹配器的模糊排序，避免 QCompleter 再按前缀过滤一次。"""
 
-    def __init__(self, controller, slot):
+    def __init__(self, controller):
         super().__init__()
         self.controller = controller
-        self.setPlaceholderText(f"{slot}    搜索海克斯名称")
         self.setClearButtonEnabled(True)
         self.options = QStringListModel(self)
         choices = QCompleter(self.options, self)
@@ -52,13 +51,17 @@ class _AugmentInput(QLineEdit):
         self.textEdited.connect(self._suggest)
 
     def _suggest(self, text):
-        choices = self.controller.matcher.search(text)
+        choices = self.controller.matcher.search(
+            text, include_event_choices=len(self.controller.candidate_slots) == 4,
+        )
         self.options.setStringList([a.name for a in choices])
 
     def augment_id(self):
         # 只有完整名称可直接参与推荐，半个词或错别字需先选中补全结果。
         query = self.text().strip()
-        matches = self.controller.matcher.search(query, 2)
+        matches = self.controller.matcher.search(
+            query, 2, include_event_choices=len(self.controller.candidate_slots) == 4,
+        )
         if matches:
             if matches[0].name == query:
                 return matches[0].augment_id
@@ -101,8 +104,8 @@ class AugmentPickerView(QWidget):
         controls.addWidget(self.baseline)
         editor.addLayout(controls)
 
-        self.inputs = [_AugmentInput(controller, slot) for slot in ("左", "中", "右")]
-        for field in self.inputs:
+        self._fields = [_AugmentInput(controller) for _ in range(4)]
+        for field in self._fields:
             editor.addWidget(field)
             field.textChanged.connect(self._manual)
 
@@ -119,7 +122,7 @@ class AugmentPickerView(QWidget):
 
         self.reroll_hint = reroll_banner()
         root.addWidget(self.reroll_hint)
-        self.cards = QBoxLayout(QBoxLayout.TopToBottom)
+        self.cards = QGridLayout()
         self.confirm_buttons: list[QPushButton] = []
         root.addLayout(self.cards)
 
@@ -154,7 +157,6 @@ class AugmentPickerView(QWidget):
     def set_wide(self, wide):
         if self._wide != wide:
             self._wide = wide
-            self.cards.setDirection(QBoxLayout.LeftToRight if wide else QBoxLayout.TopToBottom)
             self._show_cards()
 
     def _show_draw(self):
@@ -198,6 +200,10 @@ class AugmentPickerView(QWidget):
         if hid := self.hero_combo.currentData():
             self.controller.set_hero(hid)
 
+    @property
+    def inputs(self):
+        return self._fields[:len(self.controller.candidate_slots)]
+
     def _manual(self):
         c = self.controller
         texts = tuple(field.text() for field in self.inputs)
@@ -213,28 +219,35 @@ class AugmentPickerView(QWidget):
 
     def _show_cards(self):
         c = self.controller
-        for field, text in zip(self.inputs, c.candidate_texts):
+        total = len(c.candidate_slots)
+        for i, field in enumerate(self._fields):
+            field.setVisible(i < total)
+            field.setPlaceholderText(f"{slot_label(i, total)}    搜索海克斯名称")
+            text = c.candidate_texts[i] if i < total else ""
             if field.text() != text:
                 with QSignalBlocker(field):
                     field.setText(text)
         clear_layout(self.cards)
         self.confirm_buttons.clear()
-        self.reroll_hint.setVisible(all_reroll(c.recommendations))
-        # 从局内切回三选一时，战况和出装仍在下方。窄窗把点评并入胜率行。
+        self.reroll_hint.setText(reroll_hint_text(total))
+        self.reroll_hint.setVisible(len(c.recommendations) == total and all_reroll(c.recommendations))
+        # 从局内切回选卡时，战况和出装仍在下方。窄窗把点评并入胜率行。
         compact = c.live_match is not None and not self._wide
         gap = 3 if compact else 6
         self.layout().setSpacing(gap)
         self.cards.setSpacing(gap)
-        for rec in c.recommendations:
-            self.cards.addWidget(self._choice(rec, compact), 1)
-        for index, match in enumerate(c.candidate_slots):
-            if match.known_untracked:
-                self.cards.addWidget(mystery_card("左中右"[index], match.name), 1)
+        panels = [self._choice(rec, compact) for rec in c.recommendations]
+        panels.extend(mystery_card(slot_label(i, total), match.name)
+                      for i, match in enumerate(c.candidate_slots) if match.known_untracked)
+        # 宽窗四卡用两行两列，避免把胜率、涨幅和评级挤出可见区。
+        columns = (2 if total == 4 else 3) if self._wide else 1
+        for i, panel in enumerate(panels):
+            self.cards.addWidget(panel, i // columns, i % columns)
 
     def _choice(self, rec: AugmentRecommendation, compact: bool):
         c = self.controller
         meta = c.repo.get_augment(rec.augment_id)
-        slot = "左中右"[c.card_slots.index(rec.augment_id)]
+        slot = slot_label(c.card_slots.index(rec.augment_id), len(c.card_slots))
         preferred = action_key(rec) == "首选"
         panel = card(preferred)
         detail = "\n".join(rec.reasons)
@@ -261,15 +274,17 @@ class AugmentPickerView(QWidget):
         body.addLayout(title)
         metrics = QHBoxLayout()
         metrics.setSpacing(5)
-        if rec.games:
-            rate = label(f"{rec.smoothed_win_rate:.1%}", 16 if compact else 20, GOLD if preferred else TEXT, True)
-            rate.setToolTip(f"平滑胜率 · {rec.games:,} 场\n{detail}")
+        if stats := card_stats(rec):
+            rate = label(stats.rate_text, 16 if compact else 20, GOLD if preferred else TEXT, True)
+            rate.setToolTip(f"{stats.rate_hint}\n{detail}")
             metrics.addWidget(rate)
-            change = f"{rec.delta_win_rate:+.1%}"
-            delta = label(change if compact else f"ΔWR {change}", 12, CYAN if rec.delta_win_rate >= 0 else RED, True)
-            delta.setToolTip("ΔWR · 相对英雄基准胜率的变化")
+            change = stats.delta_text
+            color = RED if stats.delta is not None and stats.delta < 0 else CYAN
+            delta = label(change if compact else f"ΔWR {change}", 12, color, True)
+            delta.setToolTip(f"ΔWR · {stats.delta_hint}")
             metrics.addWidget(delta)
-            (title if compact else metrics).addWidget(badge(tier_text(rec), TIER_COLORS[rec.tier]))
+            if stats.tier:
+                (title if compact else metrics).addWidget(badge(tier_text(rec), TIER_COLORS[stats.tier]))
         else:
             metrics.addWidget(label(NO_SAMPLE, 12, MUTED))
         body.addLayout(metrics)

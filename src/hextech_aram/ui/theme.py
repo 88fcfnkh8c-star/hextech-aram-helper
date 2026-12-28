@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 from shiboken6 import isValid
 
 from ..config import ASSETS_DIR, BUNDLE_DIR
-from ..engine.recommender import REROLL_HINT
+from ..engine.recommender import reroll_hint_text
 from ..models import AugmentRecommendation, ChampSwapRecommendation
 from .augment_copy import MYSTERY_BADGE, MYSTERY_NOTE, action_key, action_text, card_comment
 from .cute_icons import cute_icon_label
@@ -225,8 +225,8 @@ def augment_badge(rec: AugmentRecommendation) -> QLabel:
     return tag
 
 
-def reroll_banner() -> QLabel:
-    hint = label(REROLL_HINT, 12, AMBER, True, True)
+def reroll_banner(total=3) -> QLabel:
+    hint = label(reroll_hint_text(total), 12, AMBER, True, True)
     hint.setAlignment(Qt.AlignCenter)
     hint.setStyleSheet(hint.styleSheet() + "background:#20F6B958; border-radius:6px; padding:2px 5px;")
     return hint

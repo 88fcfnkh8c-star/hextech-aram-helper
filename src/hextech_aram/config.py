@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile
 from typing import Literal, Self, get_args
 from urllib.parse import urlsplit
 
-APP_VERSION = "1.1.6"
+APP_VERSION = "1.1.7"
 DEFAULT_UPDATE_SOURCE = "88fcfnkh8c-star/hextech-aram-helper"
 DEFAULT_UPDATE_REPO_URL = f"https://github.com/{DEFAULT_UPDATE_SOURCE}"
 UPDATE_CHECK_MINUTES_RANGE = (5, 1440)
@@ -110,6 +110,16 @@ DEFAULT_CARD_TITLE_REGIONS: tuple[OcrRegion, ...] = (
     (0.232, 0.355, 0.166, 0.085),
     (0.417, 0.355, 0.166, 0.085),
     (0.602, 0.355, 0.166, 0.085),
+)
+# 城邦四选一的标准间距。仅供自适应识别使用，设置文件仍保存三框校准值。
+DEFAULT_FOUR_CARD_OCR_REGIONS: tuple[OcrRegion, ...] = (
+    (0.102, 0.167, 0.166, 0.471),
+    (0.312, 0.167, 0.166, 0.471),
+    (0.522, 0.167, 0.166, 0.471),
+    (0.732, 0.167, 0.166, 0.471),
+)
+DEFAULT_FOUR_CARD_TITLE_REGIONS: tuple[OcrRegion, ...] = tuple(
+    (x, 0.355, w, 0.085) for x, _, w, _ in DEFAULT_FOUR_CARD_OCR_REGIONS
 )
 
 

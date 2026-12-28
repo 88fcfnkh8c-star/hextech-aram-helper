@@ -223,6 +223,13 @@ class AugmentRecommendation:
     action_label: str = ""
     tier_cn: str = ""
     strategy: str = "balanced"
+    # 仅供展示，当前分段没有此英雄的样本时也不参与推荐排序。
+    reference_win_rate: float | None = None
+    reference_delta: float | None = None
+    reference_games: int = 0
+    reference_tier: str = ""
+    reference_tier_cn: str = ""
+    reference_source: Literal["", "all_band", "global"] = ""
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,4 +1,4 @@
-"""局内条、三选一与按装备进度刷新的对策。展开战况时才渲染双方装备。"""
+"""局内条、海克斯候选与按装备进度刷新的对策。展开战况时才渲染双方装备。"""
 
 from math import ceil
 
@@ -406,7 +406,8 @@ class LiveMatchView(QWidget):
             self.score.setText(f"{left} : {right}")
             self.score.setToolTip("我方击杀 / 敌方击杀")
         else:
-            self.clock.setText("海克斯三选一" if c.has_offer or c.phase == "Augment"
+            offer = "海克斯四选一" if len(c.card_slots) == 4 else "海克斯三选一"
+            self.clock.setText(offer if c.has_offer or c.phase == "Augment"
                                else "正在加载对局…" if c.is_loading else "等待对局数据")
             self.score.clear()
         self.quick_button.setText(f"快搜 · {len(c.picked_ids)}" if c.picked_ids else "快搜")
@@ -444,7 +445,7 @@ class LiveMatchView(QWidget):
         c = self.controller
         panel = card()
         layout = QVBoxLayout(panel)
-        # 抽卡时把标题与技能收进提示，给三张候选、威胁和战况入口留足高度。
+        # 抽卡时把标题与技能收进提示，给候选、威胁和战况入口留足高度。
         compact = c.has_offer and len(advice.routes) > 1
         inset = 5 if compact else 7
         layout.setContentsMargins(9, inset, 9, inset)

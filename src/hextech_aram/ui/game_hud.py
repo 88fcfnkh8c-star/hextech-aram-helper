@@ -4,6 +4,7 @@ import ctypes
 import sys
 from ctypes import wintypes
 from functools import cache
+from statistics import median
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt
 from PySide6.QtGui import (
@@ -11,12 +12,17 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
-from ..config import DEFAULT_CARD_TITLE_REGIONS, DEFAULT_OCR_REGIONS, OcrRegion
+from ..config import (
+    DEFAULT_CARD_TITLE_REGIONS, DEFAULT_FOUR_CARD_OCR_REGIONS, DEFAULT_FOUR_CARD_TITLE_REGIONS,
+    DEFAULT_OCR_REGIONS, OcrRegion,
+)
 from ..models import AugmentRecommendation, DetectedHudCard
 from ..monitor.window_tracker import WindowRect
 from ..ocr.augment_matcher import HIGH_CONFIDENCE
 from ..ocr.game_scanner import card_regions_for, probe_regions_for, title_regions_for
-from .augment_copy import MYSTERY_BADGE, action_icon, action_key, action_text, hud_mood, hud_placeholder, tier_text
+from .augment_copy import (
+    MYSTERY_BADGE, action_icon, action_key, action_text, card_stats, games_text, hud_mood, hud_placeholder, tier_text,
+)
 from .build_routes import route_items
 from .cute_icons import paint_cute_icon
 from .theme import BAND_NAMES, CYAN, GOLD, MUTED, PURPLE, RED, TEXT, TIER_COLORS, display_hero
@@ -115,6 +121,14 @@ def _title_rect(game: QRect, region: OcrRegion) -> QRect:
     x, y, w, h = region
     return QRect(game.x() + round(x * game.width()), game.y() + round(y * game.height()),
                  round(w * game.width()), round(h * game.height()))
+
+
+def _frame_shift(region: OcrRegion, band: OcrRegion) -> float:
+    # OCR 字框比固定标题带窄得多，按行中心的偏移量同步移动整卡上下沿。
+    _, line_y, _, line_h = region
+    _, band_y, _, band_h = band
+    reference = band_y + band_h / 2 if line_h == band_h else _TITLE_CENTER_Y
+    return line_y + line_h / 2 - reference
 
 
 def _windows_backend():
@@ -277,19 +291,24 @@ class _CardTagPanel(_Panel):
     def set_card(self, rec, name, *, known_untracked=False):
         self.name = name if rec or known_untracked else ""
         self.rec = rec
+        self.stats = stats = card_stats(rec) if rec else None
         action = MYSTERY_BADGE if known_untracked else action_key(rec)
         self.action = MYSTERY_BADGE if known_untracked else action_text(rec)
         self.icon_kind = action_icon(rec)
         self.accent = _ACTION_COLORS[self.icon_kind] if rec or known_untracked else MUTED
         item = rec.linked_items[0].name if rec and rec.linked_items else ""
         self.link = f"联动·{item.strip()}" if isinstance(item, str) and item.strip() else ""
-        if rec and rec.games:
+        if stats:
             self.tier = tier_text(rec)
-            self.rate = f"{rec.smoothed_win_rate:.1%}"
-            self.delta = "0.0%" if abs(rec.delta_win_rate) < .0005 else f"{rec.delta_win_rate:+.1%}"
-            self.rows = ((f"{action} {self.tier} {self.rate} {self.delta} {name}", self.accent),)
-            games = f"{rec.games / 10000:.1f}万" if rec.games >= 10000 else str(rec.games)
-            self.context = self.link or f"· {games}场"
+            self.rate = stats.rate_text
+            self.delta = "0.0%" if stats.delta is not None and abs(stats.delta) < .0005 else stats.delta_text
+            if stats.source:
+                self.context = f"· {stats.source_label} {games_text(stats.games)}"
+                self.rows = ((f"{self.action} {self.tier}", self.accent),
+                             (f"{self.rate} {self.delta} {hud_mood(rec)}", TEXT), (f"{name} {self.context}", MUTED))
+            else:
+                self.rows = ((f"{action} {self.tier} {self.rate} {self.delta} {name}", self.accent),)
+                self.context = self.link or f"· {games_text(stats.games)}"
         else:
             self.rows = ((action, MUTED),)
             if self.name:
@@ -299,23 +318,25 @@ class _CardTagPanel(_Panel):
 
     def _paint_content(self, p):
         # 高缩放小屏的卡底不足 68 逻辑像素。整组等比缩放，保持数字和图标的比例。
-        scale = min(1., self.height() / _TAG_HEIGHT, self.width() / 110)
+        # 参考行需同时留出短卡名、样本来源和场次的宽度。
+        min_width = 136 if self.stats and self.stats.source else 110
+        scale = min(1., self.height() / _TAG_HEIGHT, self.width() / min_width)
         p.translate(0, (self.height() - _TAG_HEIGHT * scale) / 2)
         p.scale(scale, scale)
         w, rec = int(self.width() / scale), self.rec
         margin = 9 if w >= 185 else 5 if w >= 128 else 4
         available = w - 2 * margin
-        if not self.name and not (rec and rec.games):
+        if not self.name and not self.stats:
             self._text(p, QRect(0, 0, w, _TAG_HEIGHT), hud_placeholder(rec), 12, MUTED, align=Qt.AlignHCenter)
             return
 
-        rated = bool(rec and rec.games)
+        stats = self.stats
         icon_size = 18 if w >= 128 else 16
         pill_width = 48 if w >= 128 else 42
-        left = margin if rated else (w - icon_size - 3 - pill_width) // 2
+        left = margin if stats else (w - icon_size - 3 - pill_width) // 2
         paint_cute_icon(p, QRect(left, 6, icon_size, icon_size), self.icon_kind)
         self._pill(p, QRect(left + icon_size + 3, 6, pill_width, 18), self.action, self.accent, 11)
-        if not rated:
+        if not stats:
             self._text(p, QRect(margin, 25, available, 22), self.name, 12, TEXT, align=Qt.AlignHCenter)
             self._text(p, QRect(margin, 47, available, 18), _MYSTERY_HINT, 11 if w >= 148 else 10,
                        MUTED, bold=False, align=Qt.AlignHCenter)
@@ -323,7 +344,7 @@ class _CardTagPanel(_Panel):
 
         tier_width = 44 if w >= 128 else 36
         self._pill(p, QRect(w - margin - tier_width, 6, tier_width, 18),
-                   self.tier, TIER_COLORS.get(rec.tier, TEXT), 11)
+                   self.tier, TIER_COLORS.get(stats.tier, TEXT), 11)
 
         def advance(text, size, bold=True):
             font = p.font()
@@ -346,13 +367,21 @@ class _CardTagPanel(_Panel):
         self._text(p, QRect(x, 25, rate_width, 22), self.rate, rate_size, TEXT)
         x += rate_width + gap
         self._text(p, QRect(x, 25, delta_width, 22), self.delta, delta_size,
-                   CYAN if rec.delta_win_rate >= 0 else RED)
+                   RED if stats.delta is not None and stats.delta < 0 else CYAN)
         if show_mood:
             self._text(p, QRect(x + delta_width + gap, 25, mood_width, 22), mood, 11, TEXT, bold=False)
 
         # 第三行先保留卡名。长联动装备省略尾部，避免出现只有“联动·”的提示。
         name_width = min(available, advance(self.name, 11, False))
         ideal = advance(self.context, 11, False)
+        if stats.source:
+            # 小屏先保留参考来源与场次，第二行放不下来源时也能看清样本范围。
+            name_width = min(name_width, max(0, available - ideal - 4))
+            x = (w - name_width - 4 - ideal) // 2
+            if name_width:
+                self._text(p, QRect(x, 47, name_width, 18), self.name, 11, TEXT, bold=False)
+            self._text(p, QRect(x + name_width + 4, 47, ideal, 18), self.context, 11, MUTED, bold=False)
+            return
         context_width = min(available - name_width - 4, ideal)
         if context_width < (min(48, ideal) if self.link else ideal):
             self._text(p, QRect(margin, 47, available, 18), self.name, 11, TEXT, bold=False, align=Qt.AlignHCenter)
@@ -559,7 +588,7 @@ class GameHud:
     def __init__(self, controller, main_window):
         self.controller = controller
         self.main_window = main_window
-        self.labels = tuple(_CardTagPanel() for _ in range(3))
+        self.labels = tuple(_CardTagPanel() for _ in range(4))
         self.drawer = _BuildPeekPanel(controller)
         self._client_edge = None
         self._reserved_boxes = []
@@ -597,8 +626,14 @@ class GameHud:
         slots = {card.slot_index: card for card in cards} if preview or settings.hud_overlay_enabled else {}
         titles = {card.slot_index: _title_rect(game, card.rect_ratio) for card in cards}
         self._reserved_boxes = list(titles.values())
-        frames = card_regions_for(rect.width, rect.height, DEFAULT_OCR_REGIONS)
-        probes = probe_regions_for(rect.width, rect.height, settings.card_title_regions)
+        four = 3 in titles
+        defaults = DEFAULT_FOUR_CARD_OCR_REGIONS if four else DEFAULT_OCR_REGIONS
+        bands = DEFAULT_FOUR_CARD_TITLE_REGIONS if four else DEFAULT_CARD_TITLE_REGIONS
+        frames = card_regions_for(rect.width, rect.height, defaults)
+        probes = probe_regions_for(rect.width, rect.height, bands if four else settings.card_title_regions)
+        # 城邦四卡共用上下沿。技能名挤偏其中一个标题时，仍让四张贴片落在同一行。
+        shifts = {i: _frame_shift(card.rect_ratio, bands[i]) for i, card in slots.items()}
+        row_shift = median(shifts.values()) if four and shifts else None
         by_id = {rec.augment_id: rec for rec in recommendations}
         presented = True
         for i, label in enumerate(self.labels):
@@ -606,12 +641,8 @@ class GameHud:
                 label.hide()
                 continue
             title = titles[i]
-            # OCR 字框比固定标题带窄得多，按行中心的偏移量同步移动整卡上下沿。
             _, top, card_width, height = frames[i]
-            _, band_y, _, band_h = DEFAULT_CARD_TITLE_REGIONS[i]
-            _, line_y, _, line_h = slots[i].rect_ratio
-            reference = band_y + band_h / 2 if line_h == band_h else _TITLE_CENTER_Y
-            shift = line_y + line_h / 2 - reference
+            shift = shifts[i] if row_shift is None else row_shift
             y = game.top() + round((top + shift) * game.height())
             bottom = game.top() + round((top + height + shift) * game.height())
             # 标题可能只框了两三个字。用相邻卡片中心限制宽度，不按 OCR 字框压缩胜率。
@@ -635,7 +666,7 @@ class GameHud:
             for edge, above in candidates:
                 if in_footer:
                     # 卡底安全区随游戏缩放，独立于桌面 DPI。按 16:9 画幅约束超宽屏的内边距。
-                    inner = round(card_width * (1 - .018 / DEFAULT_OCR_REGIONS[i][2]) * game.width())
+                    inner = round(card_width * (1 - .018 / defaults[i][2]) * game.width())
                     # 对标题实测偏移和宽带探测都留出空间，另留两像素供 Qt 分数缩放取整。
                     start = max(game.top() + round((.525 + shift) * game.height()),
                                 _title_rect(game, probes[i]).bottom())
@@ -644,7 +675,13 @@ class GameHud:
                     origin, dpr = _anchor_screen(rect, center, edge, 0, -dy if above else dy)
                     pad = round(_TAG_GAP * dpr)
                     width = min(round(240 * dpr), max(title.width(), round(208 * dpr)), gap - pad, limit)
-                    box = QRect(0, 0, width, round(_TAG_HEIGHT * dpr))
+                    tag_height = round(_TAG_HEIGHT * dpr)
+                    if four and settings.hud_label_position == "inside_top":
+                        width = min(width, round(card_width * game.width()) - pad)
+                    if four and above:
+                        # 小屏高缩放时上沿空间略窄，缩小贴片，避免退到技能图标上。
+                        tag_height = min(tag_height, edge - game.top() - pad)
+                    box = QRect(0, 0, width, tag_height)
                     box.moveCenter(title.center())
                     box.moveTop(edge - box.height() - pad if above else edge + pad)
                 if box.height() < 32 or box.width() < round(90 * box.height() / _TAG_HEIGHT):
@@ -658,7 +695,10 @@ class GameHud:
             rec = by_id.get(card.augment_id)
             meta = self.controller.repo.get_augment(rec.augment_id) if rec else None
             known_untracked = card.augment_id is None and card.confidence >= HIGH_CONFIDENCE and bool(card.raw_text)
-            label.set_card(rec, meta.name if meta else card.raw_text, known_untracked=known_untracked)
+            name = meta.name if meta else card.raw_text
+            if not name and rec:
+                name = f"海克斯 {rec.augment_id}"
+            label.set_card(rec, name, known_untracked=known_untracked)
             if not label.present(_logical_box(box, origin, dpr), settings.hud_background_mode):
                 presented = False
             if label.isVisible():
@@ -681,6 +721,8 @@ class GameHud:
             advice = c.recommender.recommend_live_build(preview_match)
             changed = panel.set_build(advice, preview_match.player.augment_ids, True)
         regions = title_regions_for(rect.width, rect.height, c.settings.card_title_regions)
+        if tuple(c.settings.card_title_regions) == DEFAULT_CARD_TITLE_REGIONS:
+            regions += title_regions_for(rect.width, rect.height, DEFAULT_FOUR_CARD_TITLE_REGIONS)
         blocked = [_title_rect(game, region) for region in regions]
         blocked.extend(self._reserved_boxes)
         overlay = getattr(self.main_window, "overlay", None)

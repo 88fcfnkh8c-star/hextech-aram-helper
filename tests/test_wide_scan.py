@@ -21,8 +21,8 @@ def matcher():
 
 
 def _lines(names=("心 灵 净 化", "暴 击 律 动", "虚 幻 武 器"), dx=0, dy=0):
-    # 1920×1080 内容区，宽带左上角为 (307, 335)，文字高度 20px。
-    return [OcrLine(name, x + dx - 307 - 40, 432 + dy - 335 - 10, 80, 20)
+    # 1920×1080 内容区，宽带左上角为 (134, 335)，文字高度 20px。
+    return [OcrLine(name, x + dx - 134 - 40, 432 + dy - 335 - 10, 80, 20)
             for x, name in zip((605, 960, 1315), names)]
 
 
@@ -33,13 +33,13 @@ def test_single_grab_tracks_shifted_row_and_reuses_static_frame(matcher, monkeyp
     lines = _lines(dx=46, dy=dy)
     engine.recognize_lines.return_value = [lines[2], *_lines(("珠光护手", "魔法飞弹"), dy=-63),
                                            lines[0], lines[1]]
-    grab = Mock(return_value=Image.new("RGB", (1306, 205), "#142536"))
+    grab = Mock(return_value=Image.new("RGB", (1652, 205), "#142536"))
     monkeypatch.setattr(game_scanner, "capture_screen", grab)
     rect = WindowRect(-width, 30, width, 1080)
     scanner = GameAugmentScanner(engine, matcher)
     hit = scanner.scan_frame(rect)
     offset = (width - 1920) // 2
-    grab.assert_called_once_with(WindowRect(-width + offset + 307, 365, 1306, 205))
+    grab.assert_called_once_with(WindowRect(-width + offset + 134, 365, 1652, 205))
     assert hit.active and [c.augment_id for c in hit.cards] == [None, 1328, 1029]
     assert hit.cards[0].raw_text == "心灵净化"
     for i, card in enumerate(hit.cards):
@@ -76,7 +76,7 @@ def test_retry_only_missing_slot_at_average_detected_center(matcher, missing):
     engine.recognize_lines.assert_called_once()
     engine.recognize_cards_fast.assert_called_once()
     crop, = engine.recognize_cards_fast.call_args.args[0]
-    assert crop.width == 318 and crop.height == 44
+    assert crop.width == 318 and crop.height == 92
     assert crop.getpixel((crop.width // 2, crop.height // 2)) == 255
     x, y, w, h = hit.cards[1].rect_ratio
     assert (x + w / 2, y + h / 2) == pytest.approx((1000 / 1920, 475 / 1080))
@@ -94,8 +94,8 @@ def test_exclusions_use_virtual_desktop_and_mask_local_retry(matcher, monkeypatc
     assert not hit.cards[1].raw_text and not hit.cards[1].confidence
     engine.recognize_cards_fast.assert_not_called()
     band = engine.recognize_lines.call_args.args[0]
-    assert band.getpixel((960 - 307, 432 - 335)) == 0
-    assert band.getpixel((605 - 307, 432 - 335)) == 155
+    assert band.getpixel((960 - 134, 432 - 335)) == 0
+    assert band.getpixel((605 - 134, 432 - 335)) == 155
 
 
 @pytest.mark.parametrize("reason", ["different_rows", "duplicate", "overlay"])
@@ -110,11 +110,12 @@ def test_unrelated_or_excluded_lines_cannot_activate_hud(matcher, reason):
     else:
         excluded = [WindowRect(900, 400, 120, 60)]
     engine.recognize_lines.return_value = [first, second]
-    engine.recognize_cards_fast.return_value = ["", "", ""]
+    engine.recognize_cards_fast.side_effect = lambda crops, _: [""] * len(crops)
     image = Image.new("L", (1920, 1080))
     assert not GameAugmentScanner(engine, matcher).scan_frame(image, force=True, exclude_rects=excluded).active
-    crops, _ = engine.recognize_cards_fast.call_args.args
-    assert [im.size for im in crops] == [(319, 92), (318, 92), (319, 92)]
+    three, four = engine.recognize_cards_fast.call_args_list
+    assert [im.size for im in three.args[0]] == [(319, 92), (318, 92), (319, 92)]
+    assert [im.size for im in four.args[0]] == [(319, 92)] * 4
 
 
 def test_empty_wide_result_falls_back_to_three_precise_crops(matcher):
@@ -244,7 +245,7 @@ def test_manual_combines_complementary_hits_without_recapture(matcher, monkeypat
     assert "心灵净化 暂无统计" in recognition_feedback(matches, overlay=True)
     assert matches[0].known_untracked
     assert [call.args[0].width for call in engine.recognize_image.call_args_list] == [638, 636, 638]
-    assert engine.recognize_lines.call_args.args[0].size == (1306, 205)
+    assert engine.recognize_lines.call_args.args[0].size == (1652, 205)
     assert grab.call_count == captured.call_count == int(source == "f8")
 
 
@@ -312,7 +313,7 @@ def test_missing_ping_needs_an_exact_title_and_a_second_card(label):
         assert not matcher.match(noisy).recognized
     engine = Mock()
     engine.recognize_lines.return_value = _lines((label, "???"))
-    engine.recognize_cards_fast.return_value = ["", "", ""]
+    engine.recognize_cards_fast.side_effect = lambda crops, _: [""] * len(crops)
     scanner = GameAugmentScanner(engine, matcher)
     image = Image.new("L", (1920, 1080))
     assert not scanner.scan_frame(image, force=True).active
@@ -333,6 +334,22 @@ def test_adjacent_wrapped_title_beats_its_prefix_and_covers_both_lines(matcher, 
     _, y, _, h = hit.cards[0].rect_ratio
     assert (y * 1080, h * 1080) == pytest.approx((422, 44))
     engine.recognize_cards_fast.assert_not_called()
+
+
+def test_tall_wrapped_title_keeps_both_lines_in_signature_only(matcher):
+    engine = Mock()
+    engine.recognize_lines.return_value = [
+        OcrLine("属性叠属性", 605 - 134 - 40, 384 - 335, 80, 44),
+        OcrLine("叠属性！", 605 - 134 - 40, 436 - 335, 80, 44),
+        *_lines()[1:],
+    ]
+    scanner = GameAugmentScanner(engine, matcher)
+    first = scanner.scan_frame(Image.new("L", (1920, 1080)), force=True).cards[0]
+    assert first.augment_id == 1402
+    _, y, _, h = first.rect_ratio
+    assert h == DEFAULT_CARD_TITLE_REGIONS[0][3] and (y + h / 2) * 1080 == pytest.approx(432)
+    _, y, _, h = scanner._watch_regions[0]
+    assert (y * 1080, h * 1080) == pytest.approx((384, 96))
 
 
 def test_whole_card_extends_exact_title_fragments_only_across_adjacent_lines(matcher):
@@ -398,13 +415,13 @@ def test_unresolved_reroll_watches_full_title_and_retries_even_if_static(matcher
         scan_clock.return_value += 1
     result = scanner.scan_frame(frame)
     assert [card.augment_id for card in result.cards] == [1048, 1328, 1029]
-    assert [call.args[0][0].height for call in engine.recognize_cards_fast.call_args_list] == [44, 92]
+    assert [call.args[0][0].height for call in engine.recognize_cards_fast.call_args_list] == [92, 92]
     scan_clock.return_value += 5
     assert scanner.scan_frame(frame).reused
     assert engine.recognize_lines.call_count == 2
 
 
-@pytest.mark.parametrize("cy,top,bottom", [(495, 383, 517), (353, 335, 475)])
+@pytest.mark.parametrize("cy,top,bottom", [(495, 383, 540), (353, 335, 475)])
 def test_unresolved_reroll_watches_and_retries_shifted_band_with_default(matcher, scan_clock, cy, top, bottom):
     frame = _textured_frame()
     draw = ImageDraw.Draw(frame)
@@ -416,18 +433,25 @@ def test_unresolved_reroll_watches_and_retries_shifted_band_with_default(matcher
     scanner = GameAugmentScanner(engine, matcher)
     first = scanner.scan_frame(frame, force=True)
     assert first.active and not first.cards[1].confidence
-    _, y, _, h = first.cards[1].rect_ratio
+    _, line_y, _, line_h = first.cards[1].rect_ratio
+    assert 0 < line_h <= DEFAULT_CARD_TITLE_REGIONS[1][3]
+    assert (line_y + line_h / 2) * 1080 == pytest.approx(cy)
+    _, y, _, h = scanner._watch_regions[1]
     assert (round(y * 1080), round((y + h) * 1080)) == (top, bottom)
     scan_clock.return_value += .1
     assert scanner.scan_frame(frame).reused
 
     # 仅在偏移行重随，必须在定时重试前发现变化，且补识时仍包含原框。
     draw.rectangle((920, cy - 9, 1000, cy + 9), fill=250)
-    assert scanner.scan_frame(frame).cards[1].augment_id == 1328
+    recovered = scanner.scan_frame(frame).cards[1]
+    assert recovered.augment_id == 1328
+    assert recovered.rect_ratio == first.cards[1].rect_ratio
     crop, = engine.recognize_cards_fast.call_args.args[0]
     assert crop.height == bottom - top
     assert crop.getpixel((crop.width // 2, cy - top)) == 250
     assert crop.getpixel((crop.width // 2, 428 - top)) == 195
+    assert scanner._signatures[1] == preprocess.compute_frame_signature(crop)
+    assert scanner.scan_frame(frame).reused
 
 
 def test_custom_unresolved_slot_gets_periodic_single_crop_retry(matcher, scan_clock):
@@ -482,14 +506,15 @@ def test_fade_in_bypasses_only_the_previous_failed_frame(matcher, monkeypatch, s
     monkeypatch.setattr(preprocess, "is_likely_augment_strip", lambda image: True)
     engine = Mock()
     engine.recognize_lines.return_value = []
-    engine.recognize_cards_fast.side_effect = [["", "", ""], ["珠光护手", "虚幻武器", "暴击律动"]]
+    attempts = [3, 4] if regions == DEFAULT_CARD_TITLE_REGIONS else [3]
+    engine.recognize_cards_fast.side_effect = [[""] * n for n in attempts] + [["珠光护手", "虚幻武器", "暴击律动"]]
     scanner = GameAugmentScanner(engine, matcher, regions)
     assert not scanner.scan_frame(_textured_frame(regions, ink=150)).active
     scan_clock.return_value += .1
     assert scanner.scan_frame(_textured_frame(regions, ink=153)).reused
     scan_clock.return_value += .1
     assert scanner.scan_frame(_textured_frame(regions, ink=235)).active
-    assert engine.recognize_cards_fast.call_count == 2
+    assert [len(call.args[0]) for call in engine.recognize_cards_fast.call_args_list] == [*attempts, 3]
 
 
 def test_fade_in_crossing_the_dark_background_gate_can_probe_immediately(matcher, scan_clock):

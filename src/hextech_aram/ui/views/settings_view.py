@@ -159,8 +159,8 @@ class SettingsView(QWidget):
         self.hud_controls = {}
         switches = QGridLayout()
         for index, (key, title, tip) in enumerate((
-            ("hud_auto_scan", "后台自动扫卡", "仅在游戏位于前台时扫描三张卡片的标题。"),
-            ("hud_overlay_enabled", "三卡直贴 HUD", "把推荐直接贴在卡片旁，鼠标点击可穿透。"),
+            ("hud_auto_scan", "后台自动扫卡", "仅在游戏位于前台时扫描三张或四张卡片的标题。"),
+            ("hud_overlay_enabled", "卡片直贴 HUD", "把推荐直接贴在卡片旁，鼠标点击可穿透。"),
             ("corner_trigger_enabled", "悬停角落看出装", "鼠标移入指定角落时显示出装，移开 1.8 秒后收起。"),
             ("dock_to_client", "吸附到客户端右侧", "右侧空间不足时贴左侧。手动拖动后暂停跟随。"),
         )):
@@ -295,7 +295,7 @@ class SettingsView(QWidget):
     def _hud_hint(self, error=""):
         self.peek_hint.setText(error)
         self.peek_hint.setVisible(bool(error))
-        self.hud_hint.setText(_feedback(error) if error else "游戏在前台时扫描三卡标题，推荐贴片不影响点击。")
+        self.hud_hint.setText(_feedback(error) if error else "前台扫卡支持三选一和四选一，贴片不影响点击。")
         self.hud_hint.setStyleSheet(f"color: {AMBER if error else MUTED}; font-size: 12px;")
 
     def _save_hud(self, name, value):
@@ -405,7 +405,7 @@ class SettingsView(QWidget):
         self.auto_ocr.toggled.connect(self.controller.set_auto_ocr)
         row.addWidget(self.auto_ocr)
         layout.addLayout(row)
-        layout.addWidget(label("整卡和标题分别校准，优先对齐游戏窗口，无游戏时使用主屏。", 12, MUTED, wrap=True))
+        layout.addWidget(label("默认自动适配三卡和四卡。整卡和标题可分别手动校准为固定三框。", 12, MUTED, wrap=True))
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(4)
@@ -443,7 +443,7 @@ class SettingsView(QWidget):
             control.setEnabled(not self.controller.ocr_busy)
 
     def _test_image(self):
-        path, _ = QFileDialog.getOpenFileName(self, "识别三卡截图", "", "截图 (*.png *.jpg *.jpeg *.bmp *.webp)")
+        path, _ = QFileDialog.getOpenFileName(self, "识别海克斯截图", "", "截图 (*.png *.jpg *.jpeg *.bmp *.webp)")
         if path:
             self.controller.request_ocr(path)
 

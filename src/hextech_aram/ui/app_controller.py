@@ -372,7 +372,7 @@ class AppController(QObject):
             self._refresh_live()
         if live and live.offered_augments and self.candidate_origin != "manual":
             offer = self._matches_for_ids(live.offered_augments)
-            if (any(m.matched for m in offer) and offer != self.candidate_slots
+            if (any(m.recognized for m in offer) and offer != self.candidate_slots
                     and not self.offer_was_consumed(offer)):
                 self.set_candidate_matches(offer, origin="live")
         if phase_changed or mode_changed or loading_changed:
@@ -450,7 +450,9 @@ class AppController(QObject):
             self.recommendations = []
         else:
             self.recommendations = self.recommender.recommend_augments(
-                self.hero_id, self.candidate_ids, self.picked_ids, strategy=self.settings.strategy)
+                self.hero_id, self.candidate_ids, self.picked_ids, strategy=self.settings.strategy,
+                expected_count=len(self.candidate_slots),
+            )
         self.recommendations_changed.emit()
 
     def _refresh_advice(self):
@@ -483,10 +485,14 @@ class AppController(QObject):
         return self.candidate_origin in ("hud", "legacy", "f8")
 
     def _matches_for_ids(self, ids):
-        slots = [AugmentMatch()] * 3
-        for i, aid in enumerate(tuple(ids)[:3]):
+        ids = tuple(ids)[:4]
+        slots = [AugmentMatch()] * max(3, len(ids))
+        for i, aid in enumerate(ids):
             if aid and (meta := self.repo.get_augment(aid)):
                 slots[i] = AugmentMatch(meta, 1., matched_name=meta.name)
+            elif type(aid) is int and aid > 0:
+                # 新卡 ID 先保留为无统计的占位名称，不能确认写入本局记录。
+                slots[i] = AugmentMatch(None, 1., True, f"海克斯 {aid}")
         return tuple(slots)
 
     def set_candidates(self, ids, *, automatic=False):
@@ -496,12 +502,16 @@ class AppController(QObject):
         self.set_candidate_matches(matches, origin="hud" if automatic else "manual")
 
     def _store_offer(self, matches, origin: CandidateOrigin | None, texts=()):
-        # 三个位置始终保留。补充词库只有卡名，没有可用于推荐或确认的统计 ID。
-        slots = tuple(matches)[:3]
-        self.candidate_slots = slots + (AugmentMatch(),) * (3 - len(slots))
+        # 保留漏读和补充卡的位置。清空候选后恢复默认的三个输入框。
+        slots = tuple(matches)[:4]
+        texts = tuple(texts or ())[:4]
+        if not any(m.recognized for m in slots) and not any(texts):
+            slots, texts = (), ()
+        self.candidate_slots = slots + (AugmentMatch(),) * max(0, 3 - len(slots))
         self.card_slots = tuple(slot.augment_id for slot in self.candidate_slots)
         self.candidate_ids = tuple(dict.fromkeys(i for i in self.card_slots if i))
-        self.candidate_texts = texts or tuple(slot.name for slot in self.candidate_slots)
+        self.candidate_texts = tuple(texts[i] if i < len(texts) else slot.name
+                                     for i, slot in enumerate(self.candidate_slots))
         self.candidate_origin = origin if self.has_offer or any(self.candidate_texts) else None
 
     def set_candidate_matches(self, matches, *, origin: CandidateOrigin, texts=()):
@@ -516,7 +526,7 @@ class AppController(QObject):
         return frozenset(m.augment_id or m.name for m in slots if m.recognized and not m.low_confidence)
 
     def offer_was_consumed(self, slots):
-        # 选择动画中，已选卡可能先消失，剩余两张仍然会被扫描器认作一组。
+        # 选择动画中，已选卡可能先消失，剩余卡片仍然会被扫描器认作一组。
         keys = self._offer_keys(slots)
         return bool(keys and (keys.intersection(self.picked_ids) or keys <= self._consumed_offer))
 
@@ -554,7 +564,7 @@ class AppController(QObject):
         self._pick_generation += 1
         picked = added.intersection(self.candidate_ids)
         if picked and (manual or self.candidate_origin != "manual"):
-            # 先整体撤下这轮候选，再通知任何视图，避免短暂发布剩余两张的推荐。
+            # 先整体撤下这轮候选，再通知任何视图，避免短暂发布剩余卡片的推荐。
             self._consumed_offer = self._offer_keys(self.candidate_slots) | picked
             self._candidate_generation += 1
             self._store_offer((), None)
@@ -755,7 +765,7 @@ class AppController(QObject):
             else:
                 if (not self.settings.auto_ocr or self.phase != "InProgress" or self.is_other_mode
                         or self.is_loading or self.identity_unconfirmed or not self._can_refresh_legacy_offer()
-                        or len(matches) != 3 or any(not m.recognized or m.low_confidence for m in matches)):
+                        or len(matches) not in (3, 4) or any(not m.recognized or m.low_confidence for m in matches)):
                     return
                 if tuple(matches) == self.candidate_slots:
                     return
@@ -1223,7 +1233,7 @@ class AppController(QObject):
     def reset_regions(self):
         self.settings.card_title_regions = list(DEFAULT_CARD_TITLE_REGIONS)
         self.set_regions(DEFAULT_OCR_REGIONS)
-        self.notice.emit("已恢复默认的三卡标题和整卡区域")
+        self.notice.emit("已恢复默认区域，自动适配三卡和四卡")
 
     def shutdown(self):
         if self.closed:

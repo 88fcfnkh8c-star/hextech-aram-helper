@@ -680,12 +680,15 @@ def test_snapshot_sync_rematches_raw_f8_text_once_in_current_context(controller,
         texts[0] = ""
         engine = Mock()
         engine.recognize_lines.return_value = [OcrLine(name, x, 87, 80, 20)
-                                               for x, name in zip((258, 613, 968), names)]
+                                               for x, name in zip((431, 786, 1141), names)]
         engine.recognize_cards_fast.return_value = [names[0] if source == "crop" else ""]
     elif source == "file_lines":
         path = tmp_path / "三行.png"
         frame.save(path)
-        texts = ["", "", "", "\n".join(names)]
+        texts = ["", "", "", "\n".join(names)] + [""] * 7
+    else:
+        # 无标题定位且三卡缺一，F8 还会在同一帧比较四张整卡。
+        texts.extend([""] * 4)
     engine.recognize_image.side_effect = texts
     monkeypatch.setattr(c, "ocr", engine)
     finished, notices, shown = [], [], Mock()
@@ -788,6 +791,7 @@ def test_manual_f8_uses_relevant_game_rect_or_primary_screen(controller, monkeyp
     monkeypatch.setattr(controller.tasks, "submit", lambda group, work, done: done(work(), None))
     capture = Mock(return_value=Image.new("L", (1600, 900)))
     monkeypatch.setattr(tasks, "capture_screen", capture)
+    monkeypatch.setattr(controller.ocr, "recognize_lines", None)  # 此处模拟只能整卡识别的旧引擎
     monkeypatch.setattr(controller.ocr, "recognize_image", Mock(side_effect=["尖端发明家", "泰坦的坚决", "珠光护手"]))
     states = []
     controller.capturing.connect(states.append)
@@ -828,6 +832,7 @@ def test_auto_ocr_rechecks_foreground_and_uses_current_client_rect(controller, m
     monkeypatch.setattr(tasks.window_tracker, "find_lol_game_window", recheck)
     capture = Mock(return_value=Image.new("L", (1600, 900)))
     monkeypatch.setattr(tasks, "capture_screen", capture)
+    monkeypatch.setattr(c.ocr, "recognize_lines", None)
     monkeypatch.setattr(c.ocr, "recognize_image", Mock(side_effect=["尖端发明家", "泰坦的坚决", "珠光护手"]))
     states = []
     c.capturing.connect(states.append)

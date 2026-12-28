@@ -19,11 +19,18 @@ _ROLES = ("Tank", "Fighter", "Mage", "Assassin", "Marksman", "Support")
 _TIERS = ("S+", "S", "A", "B", "C", "D")
 _TIER_CN = dict(zip(_TIERS, ("夯", "猛", "香", "稳", "悬", "逃")))
 _MIN_GAMES = 50
-REROLL_HINT = "这三张有点弱，有骰子就重随换波手气~"
+
+
+def reroll_hint_text(count: int) -> str:
+    number = {3: "三", 4: "四"}.get(count, "几")
+    return f"这{number}张有点弱，有骰子就重随换波手气~"
+
+
+REROLL_HINT = reroll_hint_text(3)
 
 
 def all_reroll(choices: Sequence[AugmentRecommendation]) -> bool:
-    return len(choices) == 3 and all(c.action_label == "建议重随" for c in choices)
+    return len(choices) >= 3 and all(c.action_label == "建议重随" for c in choices)
 
 
 def smoothed_win_rate(wins: int, games: int, prior_wr: float, k: float = 300) -> float:
@@ -187,12 +194,42 @@ class Recommender:
         bench.sort(key=lambda row: row.score, reverse=True)
         return ChampSelectAdvice(composition, tuple(gaps), bench, [row for row in bench if row.score_delta > 0])
 
+    def _add_references(self, choices: list[AugmentRecommendation], hero_id: int, band: Band) -> None:
+        """排序后只为缺样本的已收录卡补展示数据，优先采用该英雄全分段的平滑胜率。"""
+        missing = {row.augment_id: i for i, row in enumerate(choices)
+                   if not row.games and self.repo.get_augment(row.augment_id)}
+        if not missing:
+            return
+        if band != "all" and (hero := self.repo.get_hero(hero_id, "all")):
+            for stat in self.repo.get_hero_augments(hero_id, "all"):
+                if not stat.games or stat.augment_id not in missing:
+                    continue
+                index = missing.pop(stat.augment_id)
+                wr = smoothed_win_rate(stat.wins, stat.games, hero.win_rate)
+                tier = augment_tier(wr, hero.win_rate)
+                choices[index] = replace(
+                    choices[index], reference_source="all_band", reference_games=stat.games,
+                    reference_win_rate=wr, reference_delta=wr - hero.win_rate,
+                    reference_tier=tier, reference_tier_cn=_TIER_CN[tier],
+                )
+        if missing:
+            for row in self.list_global_augments(band="all", include_event_choices=True):
+                if not row.total_games or row.augment_id not in missing:
+                    continue
+                index = missing[row.augment_id]
+                choices[index] = replace(
+                    choices[index], reference_source="global", reference_games=row.total_games,
+                    reference_win_rate=row.weighted_win_rate, reference_delta=row.avg_delta_win_rate,
+                    reference_tier=row.tier, reference_tier_cn=_TIER_CN[row.tier],
+                )
+
     def recommend_augments(
         self, hero_id: int, candidate_ids: Iterable[int], picked_ids: Iterable[int] = (),
-        band: Band | None = None, strategy: Strategy = "balanced",
+        band: Band | None = None, strategy: Strategy = "balanced", *, expected_count: int | None = None,
     ) -> list[AugmentRecommendation]:
         if strategy not in ("balanced", "highroll"):
             raise ValueError(f"未知推荐策略 {strategy!r}")
+        band = self.repo.band if band is None else band
         hero = self.repo.get_hero(hero_id, band)
         base = hero.win_rate if hero else 0.5
         stats = {s.augment_id: s for s in self.repo.get_hero_augments(hero_id, band)}
@@ -246,9 +283,10 @@ class Recommender:
             best = choices[0]
             action = "首选" if round(best.delta_win_rate, 10) >= -0.015 else best.action_label
             reasons = best.reasons
-            if all_reroll(choices):
-                reasons = (REROLL_HINT, *reasons)
+            if all_reroll(choices) and (expected_count is None or len(choices) == expected_count):
+                reasons = (reroll_hint_text(len(choices)), *reasons)
             choices[0] = replace(best, is_best=True, action_label=action, reasons=reasons)
+        self._add_references(choices, hero_id, band)
         return choices
 
     def recommend_live_build(
@@ -268,9 +306,11 @@ def recommend_champ_select(state: ChampSelectState, band: Band | None = None) ->
 
 def recommend_augments(
     hero_id: int, candidate_ids: Iterable[int], picked_ids: Iterable[int] = (), band: Band | None = None,
-    strategy: Strategy = "balanced",
+    strategy: Strategy = "balanced", *, expected_count: int | None = None,
 ) -> list[AugmentRecommendation]:
-    return _default_engine().recommend_augments(hero_id, candidate_ids, picked_ids, band, strategy)
+    return _default_engine().recommend_augments(
+        hero_id, candidate_ids, picked_ids, band, strategy, expected_count=expected_count,
+    )
 
 
 def recommend_live_build(

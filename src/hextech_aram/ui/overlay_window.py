@@ -4,14 +4,19 @@ from PySide6.QtCore import QEvent, QRect, QRectF, QSignalBlocker, Qt, QTimer, Si
 from PySide6.QtGui import QColor, QGuiApplication, QLinearGradient, QPainter, QPen
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLayout, QScrollArea, QSlider, QVBoxLayout, QWidget
 
+from ..config import DEFAULT_CARD_TITLE_REGIONS, DEFAULT_FOUR_CARD_TITLE_REGIONS
 from ..engine import hero_tier
 from ..engine.recommender import all_reroll
 from ..monitor import window_tracker as tracker
 from ..ocr.game_scanner import probe_regions_for
-from .augment_copy import NO_SAMPLE, action_icon, action_key, confirm_text, recognition_feedback, tier_text
+from .augment_copy import (
+    NO_SAMPLE, action_icon, action_key, card_stats, confirm_text, recognition_feedback, slot_label, tier_text,
+)
 from .cute_icons import cute_icon_label
 from .build_routes import route_switcher
-from .game_hud import _free_regions, _logical_box, _physical_box, _title_rect, ensure_topmost, threat_tags
+from .game_hud import (
+    _REROLL_BOTTOM, _REROLL_TOP, _free_regions, _logical_box, _physical_box, _title_rect, ensure_topmost, threat_tags,
+)
 from .theme import (
     AMBER, BAND_NAMES, CYAN, GOLD, MUTED, RED, TEXT, TIER_COLORS, IconLabel, TitleBar, badge, button, card,
     augment_badge, augment_comment, clear_layout, display_hero, emblem, label, mystery_card, reroll_banner, swap_badge,
@@ -103,7 +108,7 @@ class OverlayWindow(QFrame):
         self.percent = label("", 12, MUTED)
         opacity.addWidget(self.percent)
         box.addLayout(opacity)
-        # 避让标题时只压缩可滚动的正文，保留拖动条、识别反馈和三张卡的操作入口。
+        # 避让标题时只压缩可滚动的正文，保留拖动条、识别反馈和每张卡的操作入口。
         self._scroll = QScrollArea()
         self._scroll.setFrameShape(QFrame.NoFrame)
         self._scroll.setWidgetResizable(True)
@@ -227,8 +232,16 @@ class OverlayWindow(QFrame):
             return
         self._game_rect, self._detected = rect, tuple(detected)
         game = QRect(rect.left, rect.top, rect.width, rect.height)
-        regions = probe_regions_for(rect.width, rect.height, self.controller.settings.card_title_regions)
-        blocked = [_title_rect(game, region) for region in regions] + list(detected)
+        calibrated = self.controller.settings.card_title_regions
+        regions = probe_regions_for(rect.width, rect.height, calibrated)
+        if tuple(calibrated) == DEFAULT_CARD_TITLE_REGIONS:
+            # 识别前也给四卡的两侧留出空间，否则右上角浮窗可能挡住最后一张。
+            regions += probe_regions_for(rect.width, rect.height, DEFAULT_FOUR_CARD_TITLE_REGIONS)
+        columns = [_title_rect(game, region) for region in regions] + list(self._detected)
+        # 重随骰子和卡片同列，在校准框和实测卡位下方都留出点击区域。
+        top = game.top() + round(_REROLL_TOP * game.height())
+        bottom = game.top() + round(_REROLL_BOTTOM * game.height())
+        blocked = columns + [QRect(box.left(), top, box.width(), bottom - top + 1) for box in columns]
         screen = self.screen()
         area = _physical_box(screen.availableGeometry(), screen)
         current = _physical_box(self.frameGeometry(), screen)
@@ -325,8 +338,9 @@ class OverlayWindow(QFrame):
 
     def _augments(self):
         c = self.controller
-        if all_reroll(c.recommendations):
-            self.content.addWidget(reroll_banner())
+        total = len(c.candidate_slots)
+        if len(c.recommendations) == total and all_reroll(c.recommendations):
+            self.content.addWidget(reroll_banner(total))
         for rec in c.recommendations:
             meta = c.repo.get_augment(rec.augment_id)
             preferred = action_key(rec) == "首选"
@@ -338,19 +352,21 @@ class OverlayWindow(QFrame):
             top = QHBoxLayout()
             top.setSpacing(4)
             top.addWidget(IconLabel(c, "augment", rec.augment_id, 24, GOLD if preferred else None))
+            top.addWidget(label(slot_label(c.card_slots.index(rec.augment_id), total), 12, MUTED, True))
             top.addWidget(label(meta.name if meta else str(rec.augment_id), 13, TEXT, True, True), 1)
             top.addWidget(cute_icon_label(action_icon(rec)))
             top.addWidget(augment_badge(rec))
-            if rec.tier:
-                top.addWidget(badge(tier_text(rec), TIER_COLORS[rec.tier]))
+            stats = card_stats(rec)
+            if stats and stats.tier:
+                top.addWidget(badge(tier_text(rec), TIER_COLORS[stats.tier]))
             box.addLayout(top)
             row = QHBoxLayout()
-            if rec.games:
-                rate = label(f"{rec.smoothed_win_rate:.1%}", 18, GOLD if preferred else TEXT, True)
-                rate.setToolTip("平滑胜率")
+            if stats:
+                rate = label(stats.rate_text, 18, GOLD if preferred else TEXT, True)
+                rate.setToolTip(stats.rate_hint)
                 row.addWidget(rate)
-                delta = label(f"{rec.delta_win_rate:+.1%}", 12, RED if rec.delta_win_rate < 0 else CYAN)
-                delta.setToolTip("相对英雄基准胜率的变化")
+                delta = label(stats.delta_text, 12, RED if stats.delta is not None and stats.delta < 0 else CYAN)
+                delta.setToolTip(stats.delta_hint)
                 row.addWidget(delta)
             else:
                 row.addWidget(label(NO_SAMPLE, 12, MUTED))
@@ -362,9 +378,9 @@ class OverlayWindow(QFrame):
             box.addLayout(row)
             box.addLayout(augment_comment(c, rec))
             self.content.addWidget(panel)
-        for side, slot in zip("左中右", c.candidate_slots):
+        for i, slot in enumerate(c.candidate_slots):
             if slot.known_untracked:
-                self.content.addWidget(mystery_card(side, slot.name))
+                self.content.addWidget(mystery_card(slot_label(i, total), slot.name))
 
     def _selection(self):
         c = self.controller

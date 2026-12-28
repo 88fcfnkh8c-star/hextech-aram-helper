@@ -445,6 +445,8 @@ def test_overlay_distinguishes_low_and_missing_samples(desktop, monkeypatch):
     c.set_hero(1)
     stat = replace(c.repo.get_hero_augments(1)[0], games=2, wins=1, win_rate=.5, low_sample=True)
     monkeypatch.setitem(c.repo.bundle.bands["all"].hero_augments, 1, [stat])
+    # 本英雄和全英雄都缺样本时，才应保留原来的神秘卡提示。
+    monkeypatch.setattr(c.recommender, "list_global_augments", lambda **kwargs: [])
     c.set_candidates((stat.augment_id, 1001))
     for surface in (desktop.match_view.picker_view, desktop.overlay):
         text = visible_text(surface)
@@ -635,6 +637,8 @@ def test_real_game_hidden_manual_ocr_and_settlement(desktop, monkeypatch):
     c.show_overlay_requested.connect(lambda: seen.append(w.isVisible()))
     monkeypatch.setattr("hextech_aram.ui.tasks.capture_screen", lambda: Image.new("L", (400, 225)))
     names = iter(["尖端发明家", "泰坦的坚决", "珠光护手"])
+    monkeypatch.setattr(c.ocr, "recognize_lines", lambda _: [])
+    monkeypatch.setattr(c.ocr, "recognize_cards_fast", lambda cards, matcher: [""] * len(cards))
     monkeypatch.setattr(c.ocr, "recognize_image", lambda _: next(names))
     c.hotkeys.actions[0]()
     wait_for(lambda: not c.ocr_busy)

@@ -405,7 +405,8 @@ def test_hud_preview_action_badges_backgrounds_and_passthrough(window, app):
     assert not monitor.hud.isVisible()
     w.settings_button.click()
     w.settings_view.preview_button.click()
-    labels = monitor.hud.labels
+    labels = monitor.hud.labels[:3]
+    assert not monitor.hud.labels[3].isVisible()
     assert [panel.action for panel in labels] == ["闭眼冲", "不错哟", "快换掉"]
     assert len({panel.accent for panel in labels}) == 3
     assert all(panel.rate.endswith("%") and panel.tier for panel in labels)

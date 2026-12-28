@@ -35,7 +35,8 @@ def test_release_uses_versioned_portable_layout_and_sample_allowlist(tmp_path, m
     assert tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"] == APP_VERSION
     assert release.ARCHIVE == f"HextechAramHelper-v{APP_VERSION}-win64.zip"
     assert all(term in release.DEFAULT_NOTES for term in
-               (f"v{APP_VERSION}", "普通海克斯池", "榜单", "城邦", "五杀乐队",
+               (f"v{APP_VERSION}", "普通海克斯池", "榜单", "城邦四卡", "五杀乐队",
+                "三卡", "快步", "全分段参考", "全英雄参考", "不参与评分",
                 "F8", "校准", "断线", "神秘卡", "浮窗", "720p", "更新脚本", "关闭主窗口",
                 "记住选择", "托盘", "直接退出", "三套出装方案", "F1", "卡内空白处"))
     icon = tmp_path / "icon.ico"
@@ -66,6 +67,7 @@ def test_release_uses_versioned_portable_layout_and_sample_allowlist(tmp_path, m
     app = release.freeze(tmp_path)
     guide = (app / "使用说明.txt").read_text(encoding="utf-8")
     assert all(term in guide for term in (APP_VERSION, "竖版伴侣窗", "三卡直贴 HUD", "按住 F1", "角落热区",
+                                          "城邦四卡", "快步（E）", "全分段", "全英雄", "不参与评分",
                                           "Top 4", "F8", "F9", "F10", "托盘", "进游戏",
                                           DEFAULT_UPDATE_SOURCE, "本地包更新", "30 分钟", "透明双翼",
                                           "四级游戏发现", "连接诊断", "单实例唤醒", "白雪", "15 秒", "回滚",

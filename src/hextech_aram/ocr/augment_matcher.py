@@ -1,18 +1,38 @@
 """从带空格、换行与说明文字的 OCR 结果中定位海克斯名称。"""
 
+import re
 from collections import Counter
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from unicodedata import normalize
 
 from ..models import AugmentMeta
 
 HIGH_CONFIDENCE = 0.85
+TITLE_SEGMENT_CONFIDENCE = 0.96
+_TITLE_DELIMITERS = re.compile(r"[:\-—–·()\[\]【】\r\n]+")
+_TITLE_ANNOTATION = re.compile(r"\([^()]*\)|\[[^\[\]]*\]|【[^【】]*】")
+_PROSE_PREFIXES = (
+    "获得", "造成", "提升", "增加", "提供", "触发", "使用", "释放", "施放", "恢复", "回复",
+    "每秒", "每隔", "你的", "目标", "敌人", "敌方", "友军", "伤害", "加成", "效果", "额外",
+    "降低", "减少", "冷却", "技能", "攻击", "移动", "生命", "护盾", "暴击", "属性",
+)
 
 
 def normalize_text(text: str) -> str:
     return "".join(ch for ch in normalize("NFKC", text).casefold() if ch.isalnum())
+
+
+def title_segments(text: str) -> dict[str, str]:
+    """技能名可在卡名前后。保留标点两侧的完整片段，兼容 WinRT 在汉字间添加的空格。"""
+    parts = _TITLE_DELIMITERS.split(normalize("NFKC", text))
+    if len(parts) == 1:
+        # 没有明确分隔符时，仅接受“卡名 技能名”两段，避免提取说明中的短卡名。
+        tokens = parts[0].split()
+        if len(tokens) == 2:
+            parts = tokens
+    return {normalize_text(part): part for part in parts if part.strip()}
 
 
 def _display_form(text: str) -> str:
@@ -26,6 +46,7 @@ class AugmentMatch:
     score: float = 0.0
     known_untracked: bool = False
     matched_name: str = ""
+    exact_title: bool = False
 
     @property
     def augment_id(self) -> int | None:
@@ -141,10 +162,10 @@ class AugmentMatcher:
         clean = normalize_text(text)
         if not clean:
             if len(text.strip().splitlines()) == 1 and (label := self._symbols.get(_display_form(text))):
-                return AugmentMatch(score=1., known_untracked=True, matched_name=label)
+                return AugmentMatch(score=1., known_untracked=True, matched_name=label, exact_title=True)
             return AugmentMatch()
         if label := self._extra_names.get(clean):
-            return AugmentMatch(score=1., known_untracked=True, matched_name=label)
+            return AugmentMatch(score=1., known_untracked=True, matched_name=label, exact_title=True)
         lines = self._title_lines(text)
         display = _display_form(text)
         chars = set(clean)
@@ -158,7 +179,7 @@ class AugmentMatcher:
             rank = (score, len(name), len(label) if label in display else 0)
             if score >= 0.60 and rank > best_rank:
                 best_rank = rank
-                best = AugmentMatch(meta, score, matched_name=meta.name)
+                best = AugmentMatch(meta, score, matched_name=meta.name, exact_title=name == clean or name in lines)
         if not best.low_confidence and not any(name in self._extra_names for name in lines):
             return best
 
@@ -168,28 +189,50 @@ class AugmentMatcher:
              for name, label in self._extra_names.items() if name in clean),
             default=(0.0, 0, ""),
         )
-        extra = AugmentMatch(score=score, known_untracked=True, matched_name=label)
+        extra = AugmentMatch(score=score, known_untracked=True, matched_name=label, exact_title=score >= .99)
         if score > best.score or is_partial_title(best, extra):
             return extra
         return best
 
     def match_title(self, text: str) -> AugmentMatch:
         """仅供已定位的标题行使用。整卡说明仍走保守的 match。"""
+        lines = len(text.strip().splitlines())
+        if lines > 2:
+            return self.match(text)
+        # 括号内的技能可能独占一行并精确命中另一张卡，优先核对括号外的完整标题。
+        normalized = normalize("NFKC", text).strip()
+        outer = _TITLE_ANNOTATION.sub(" ", normalized).strip() or normalized
+        clean = normalize_text(outer)
+        if outer != normalized and clean in self._titles:
+            return replace(self.match(outer), score=TITLE_SEGMENT_CONFIDENCE, exact_title=True)
         best = self.match(text)
-        if best.score == 1. or len(text.strip().splitlines()) != 1:
+        if best.exact_title:
             return best
-        clean = normalize_text(text)
-        if len(clean) == 3:
-            edges = {clean[:2], clean[1:]} & self._short_titles.keys()
-            if len(edges) == 1:
-                aug = self._short_titles[edges.pop()]
-                return AugmentMatch(aug, .90, matched_name=aug.name)
-        elif len(clean) >= 4:
+        segments = title_segments(outer)
+        names = segments.keys() & self._titles
+        if len(names) > 1:
+            # OCR 可能把相邻两列读成一行，不能按子串长度猜其中一张。
+            return AugmentMatch()
+        if lines == 1 and len(clean) >= 4:
             # 只纠正唯一的等长单字替换；与统计名或另一补充名有歧义则放弃。
             near = [name for name in self._titles if len(name) == len(clean)
                     and sum(a != b for a, b in zip(name, clean)) == 1]
             if len(near) == 1 and (label := self._extra_names.get(near[0])):
                 return AugmentMatch(score=.90, known_untracked=True, matched_name=label)
+        # 完整卡名和上面的整名纠错优先，避免把「任务：…」错认成冒号后的另一张卡。
+        if len(names) == 1:
+            name = names.pop()
+            if any(part.startswith(_PROSE_PREFIXES) for part in segments if part != name):
+                return AugmentMatch()
+            if len(name) >= 2 and len(clean) <= len(name) + 8:
+                if normalize_text(best.name) != name:
+                    best = self.match(segments[name])
+                return replace(best, score=TITLE_SEGMENT_CONFIDENCE, exact_title=True)
+        if lines == 1 and len(clean) == 3:
+            edges = {clean[:2], clean[1:]} & self._short_titles.keys()
+            if len(edges) == 1:
+                aug = self._short_titles[edges.pop()]
+                return AugmentMatch(aug, .90, matched_name=aug.name)
         return best
 
     def match_card_texts(self, card_texts: list[str]) -> list[AugmentMatch]:

@@ -36,7 +36,7 @@ def matcher():
 
 
 def test_visual_packages_and_settings(tmp_path):
-    assert mss.MSS and cv2.__version__ and APP_VERSION == "1.1.6"
+    assert mss.MSS and cv2.__version__ and APP_VERSION == "1.1.7"
     settings = AppSettings()
     assert settings.strategy == "balanced" and settings.hud_auto_scan and settings.hud_overlay_enabled
     assert settings.hud_label_position == "inside_bottom" and settings.hud_background_mode == "translucent"
@@ -294,7 +294,7 @@ def test_foreground_window_to_rankings(monkeypatch):
     def grab(bbox):
         left, top, right, bottom = bbox
         crop = frame.crop((left - rect.left, top - rect.top, right - rect.left, bottom - rect.top))
-        assert crop.size == (1306, 205)
+        assert crop.size == (1652, 205)
         return SimpleNamespace(size=crop.size, bgra=crop.tobytes("raw", "BGRX"))
 
     screen = MagicMock()
